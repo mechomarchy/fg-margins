@@ -33,7 +33,7 @@ export const DEFAULT_SETTINGS = {
   redThreshold: 30,
   yellowThreshold: 45,
   defaultTargetMargin: 45,
-  editPin: '5313',
+  editPinHash: '',
   wipDecimals: 4,
   fgDecimals: 2,
 };
@@ -67,23 +67,123 @@ export function classifyMarginBand(margin, price, settings = DEFAULT_SETTINGS) {
 }
 
 /**
- * Extract initial non-default per-account prices from Wherefour Price Tiers
- * (non-zero adjustments), leaving US Foods linked directly to inventory `base_price`.
+ * Synchronize accounts, per-account prices, and per-account purchased catalogs
+ * from live Wherefour Price Tiers, Customer tier attachments, and incremental
+ * Customer Orders (`recentOrderItems`).
+ * Leaves US Foods (default account) linked directly to inventory `base_price`.
  */
-export function extractSeedAccountPrices(catalog, accounts = DEFAULT_ACCOUNTS) {
-  const out = {};
-  const tierToAccount = new Map();
-  for (const acc of accounts) {
-    if (!acc.isDefault && acc.wfTierId != null) {
-      tierToAccount.set(Number(acc.wfTierId), acc.id);
+export function syncAccountsFromWherefourTiers(
+  catalog,
+  existingAccounts = DEFAULT_ACCOUNTS,
+  existingAccountPrices = {},
+  existingAccountCatalogs = {},
+  recentOrderItems = []
+) {
+  const accounts = structuredClone(existingAccounts && existingAccounts.length ? existingAccounts : DEFAULT_ACCOUNTS);
+  const accountPrices = structuredClone(existingAccountPrices || {});
+  const accountCatalogs = {};
+  for (const [k, list] of Object.entries(existingAccountCatalogs || {})) {
+    accountCatalogs[k] = Array.isArray(list) ? [...new Set(list.map(Number).filter(Number.isFinite))] : [];
+  }
+
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const palette = ['#0891b2', '#7e22ce', '#157a3c', '#ea580c', '#b45309', '#c4185a', '#334155', '#0d9488', '#4f46e5'];
+
+  // Map tierName -> attached customer from catalog.customers
+  const tierNameToCustomer = new Map();
+  for (const c of catalog.customers || []) {
+    for (const tn of c.priceTierNames || []) {
+      tierNameToCustomer.set(norm(tn), c);
     }
   }
+
+  const matchOrCreateCustomerAccount = ({ customerId = null, customerName = '', tierId = null, fallbackName = '' }) => {
+    const rawName = (customerName || fallbackName || '').trim();
+    const searchNorm = norm(rawName);
+    if (!searchNorm || searchNorm === 'us foods' || searchNorm === 'usf') return null;
+
+    // 1. Direct wfTierId or wfCustomerId match
+    let acc = null;
+    if (tierId != null) {
+      acc = accounts.find((a) => !a.isDefault && Number(a.wfTierId) === Number(tierId));
+    }
+    if (!acc && customerId != null) {
+      acc = accounts.find((a) => !a.isDefault && Number(a.wfCustomerId) === Number(customerId));
+    }
+    // 2. Name / shortName / initials match (e.g. PFS <-> Professional Food Service)
+    if (!acc) {
+      const initials = searchNorm.split(' ').filter(Boolean).map((w) => w[0]).join('');
+      acc = accounts.find((a) => {
+        if (a.isDefault) return false;
+        const an = norm(a.name);
+        const sn = norm(a.shortName);
+        return (
+          an === searchNorm ||
+          sn === searchNorm ||
+          (initials.length >= 2 && (sn === initials || norm(a.id) === initials)) ||
+          an.includes(searchNorm) ||
+          searchNorm.includes(an)
+        );
+      });
+    }
+
+    if (acc) {
+      if (tierId != null) acc.wfTierId = Number(tierId);
+      if (customerId != null) acc.wfCustomerId = Number(customerId);
+      if (acc.name.includes('/') && customerName) {
+        acc.name = customerName.trim();
+      }
+      return acc;
+    }
+
+    // 3. Auto-create account for a newly discovered Wherefour Customer / Price Tier
+    const slug = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20) || `acct-${tierId || customerId || accounts.length}`;
+    const newAcc = {
+      id: slug,
+      name: rawName,
+      shortName: rawName.length > 12 ? rawName.slice(0, 11) + '…' : rawName,
+      isDefault: false,
+      color: palette[accounts.length % palette.length],
+      wfTierId: tierId != null ? Number(tierId) : null,
+      wfCustomerId: customerId != null ? Number(customerId) : null,
+    };
+    accounts.push(newAcc);
+    return newAcc;
+  };
+
+  const findAccountForTier = (tier) => {
+    const tId = Number(tier.id);
+    const tNorm = norm(tier.name);
+    if (tId === 31680 || tNorm === 'usf pricing' || tNorm === 'us foods pricing') return null;
+    const attachedCust = tierNameToCustomer.get(tNorm);
+    const fallbackName = tier.name.replace(/\s*pricing\s*$/i, '').trim() || tier.name;
+    return matchOrCreateCustomerAccount({
+      customerId: attachedCust?.id || null,
+      customerName: attachedCust?.name || '',
+      tierId: tId,
+      fallbackName,
+    });
+  };
+
   for (const t of catalog.priceTiers || []) {
-    const accId = tierToAccount.get(Number(t.id));
-    if (!accId) continue;
+    if (t.active === false) continue;
+    const acc = findAccountForTier(t);
+    if (!acc) continue;
+    if (!accountCatalogs[acc.id]) accountCatalogs[acc.id] = [];
+    const catSet = new Set(accountCatalogs[acc.id]);
+
+    // Replace stale synced tier overrides for this live-managed account so removed Wherefour adjustments clear cleanly
+    for (const fid of Object.keys(accountPrices)) {
+      if (accountPrices[fid] && Object.prototype.hasOwnProperty.call(accountPrices[fid], acc.id)) {
+        delete accountPrices[fid][acc.id];
+        if (Object.keys(accountPrices[fid]).length === 0) delete accountPrices[fid];
+      }
+    }
+
     for (const ov of t.overrides || []) {
       const it = catalog.items?.[ov.invId];
       if (!it || it.retired || it.property !== 'finished_good') continue;
+      catSet.add(it.id);
       const bp = Number(it.basePrice) || 0;
       if (bp <= 0) continue;
       let eff = bp;
@@ -92,12 +192,41 @@ export function extractSeedAccountPrices(catalog, accounts = DEFAULT_ACCOUNTS) {
       if (ov.pct) eff = eff * (1 + Number(ov.pct) / 100);
       eff = roundTo(eff, 2);
       if (eff != null && Math.abs(eff - bp) >= 0.005) {
-        if (!out[it.id]) out[it.id] = {};
-        out[it.id][accId] = eff;
+        if (!accountPrices[it.id]) accountPrices[it.id] = {};
+        accountPrices[it.id][acc.id] = eff;
       }
     }
+    accountCatalogs[acc.id] = [...catSet];
   }
-  return out;
+
+  // Merge incremental Wherefour Customer Orders into customer accounts & purchased catalogs
+  for (const ord of recentOrderItems || []) {
+    const acc = matchOrCreateCustomerAccount({
+      customerId: ord.customer_id || null,
+      customerName: ord.customer_name || '',
+    });
+    if (!acc) continue;
+    if (!accountCatalogs[acc.id]) accountCatalogs[acc.id] = [];
+    const catSet = new Set(accountCatalogs[acc.id]);
+    for (const rawId of ord.item_ids || []) {
+      const iid = Number(rawId);
+      const it = catalog.items?.[iid];
+      if (it && !it.retired && it.property === 'finished_good') {
+        catSet.add(iid);
+      }
+    }
+    accountCatalogs[acc.id] = [...catSet];
+  }
+
+  return { accounts, accountPrices, accountCatalogs };
+}
+
+/**
+ * Extract initial non-default per-account prices from Wherefour Price Tiers
+ * (non-zero adjustments), leaving US Foods linked directly to inventory `base_price`.
+ */
+export function extractSeedAccountPrices(catalog, accounts = DEFAULT_ACCOUNTS) {
+  return syncAccountsFromWherefourTiers(catalog, accounts, {}, {}).accountPrices;
 }
 
 /**
@@ -189,20 +318,39 @@ export function normalizeCatalog(raw) {
     };
   }
 
+  const nameToId = new Map();
+  for (const it of Object.values(items)) {
+    if (!it.retired && it.name) nameToId.set(it.name.toLowerCase(), it.id);
+  }
+
   const priceTiers = (raw.price_tiers || []).map((t) => ({
     id: Number(t.id),
     name: t.name || '',
     active: Boolean(t.active),
     totalItems: (t.items || []).length,
     overrides: (t.items || [])
-      .filter((ti) => (Number(ti.flat_amount) || 0) !== 0 || (Number(ti.percentage) || 0) !== 0)
       .map((ti) => ({
-        invId: Number(ti.inventory_id),
+        ...ti,
+        resolvedId:
+          ti.inventory_id != null && Number(ti.inventory_id) > 0
+            ? Number(ti.inventory_id)
+            : nameToId.get((ti.item_name || '').trim().toLowerCase()),
+      }))
+      .filter((ti) => ti.resolvedId != null && ((Number(ti.flat_amount) || 0) !== 0 || (Number(ti.percentage) || 0) !== 0))
+      .map((ti) => ({
+        invId: ti.resolvedId,
         action: ti.action || 'add',
         flat: Number(ti.flat_amount) || 0,
         pct: Number(ti.percentage) || 0,
         text: ti.adjustment_text || '',
       })),
+  }));
+
+  // Normalize customers list (with attached price tier names)
+  const customers = (raw.customers || []).map((c) => ({
+    id: Number(c.id),
+    name: (c.name || '').trim(),
+    priceTierNames: Array.isArray(c.price_tier_names) ? c.price_tier_names : (c.priceTierNames || []),
   }));
 
   return {
@@ -213,8 +361,86 @@ export function normalizeCatalog(raw) {
     boms,
     details,
     priceTiers,
+    customers,
+    lastOrderId: raw.last_order_id ? Number(raw.last_order_id) : (raw.lastOrderId ? Number(raw.lastOrderId) : null),
     errors: raw.errors || [],
   };
+}
+
+/**
+ * Merge a fast Quick Refresh payload (updated items, price_tiers, customers)
+ * onto an existing normalized catalog without losing BOMs or stock details.
+ */
+export function mergeQuickRefresh(existingCatalog, quickRaw) {
+  const next = structuredClone(existingCatalog);
+  next.generatedAt = quickRaw.generated_at || new Date().toISOString();
+  next.errors = quickRaw.errors || [];
+
+  for (const it of quickRaw.inventory_items || []) {
+    const id = Number(it.id);
+    if (!Number.isFinite(id)) continue;
+    next.items[id] = {
+      ...(next.items[id] || {}),
+      id,
+      name: (it.name || next.items[id]?.name || '').trim(),
+      sku: (it.sku || '').trim(),
+      skuRaw: it.sku || '',
+      category: it.category_name || next.items[id]?.category || '',
+      property: it.property || next.items[id]?.property || 'raw_material',
+      retired: Boolean(it.retired),
+      uom: it.unit_of_use || next.items[id]?.uom || '',
+      purchaseUom: it.unit_of_purchase || next.items[id]?.purchaseUom || '',
+      purchaseConv: Number(it.purchase_conversion) || next.items[id]?.purchaseConv || 1,
+      stdCost: it.standard_cost != null ? Number(it.standard_cost) : 0,
+      stdCostRaw: it.standard_cost_raw != null ? String(it.standard_cost_raw) : String(it.standard_cost ?? ''),
+      basePrice: it.base_price != null ? Number(it.base_price) : 0,
+      basePriceRaw: it.base_price_raw != null ? String(it.base_price_raw) : '',
+      rate: it.rate != null ? Number(it.rate) : null,
+      http502: it.source === 'detail_page_fallback_edit_502' || id === KNOWN_502_ITEM_ID,
+    };
+  }
+
+  // Resolve any price tier items missing inventory_id by matching item name
+  const nameToId = new Map();
+  for (const it of Object.values(next.items)) {
+    if (!it.retired) nameToId.set(it.name.toLowerCase(), it.id);
+  }
+
+  if (Array.isArray(quickRaw.price_tiers)) {
+    next.priceTiers = quickRaw.price_tiers.map((t) => ({
+      id: Number(t.id),
+      name: t.name || '',
+      active: Boolean(t.active),
+      totalItems: (t.items || []).length,
+      overrides: (t.items || [])
+        .map((ti) => ({
+          ...ti,
+          resolvedId: ti.inventory_id != null ? Number(ti.inventory_id) : nameToId.get((ti.item_name || '').trim().toLowerCase()),
+        }))
+        .filter((ti) => ti.resolvedId != null && ((Number(ti.flat_amount) || 0) !== 0 || (Number(ti.percentage) || 0) !== 0))
+        .map((ti) => ({
+          invId: ti.resolvedId,
+          action: ti.action || 'add',
+          flat: Number(ti.flat_amount) || 0,
+          pct: Number(ti.percentage) || 0,
+          text: ti.adjustment_text || '',
+        })),
+    }));
+  }
+
+  if (Array.isArray(quickRaw.customers)) {
+    next.customers = quickRaw.customers.map((c) => ({
+      id: Number(c.id),
+      name: (c.name || '').trim(),
+      priceTierNames: Array.isArray(c.price_tier_names) ? c.price_tier_names : [],
+    }));
+  }
+
+  if (quickRaw.last_order_id) {
+    next.lastOrderId = Math.max(Number(next.lastOrderId) || 0, Number(quickRaw.last_order_id) || 0) || next.lastOrderId || null;
+  }
+
+  return next;
 }
 
 /**
@@ -233,6 +459,8 @@ export function computeModel(catalog, options = {}) {
   const stagedChanges = options.stagedChanges || {};
   const accounts = (options.accounts && options.accounts.length) ? options.accounts : DEFAULT_ACCOUNTS;
   const accountPrices = options.accountPrices || {};
+  const accountCatalogs = options.accountCatalogs || {};
+  const ignoredSet = new Set((options.ignoredIds || []).map(Number));
   const settings = { ...DEFAULT_SETTINGS, ...(options.settings || {}) };
 
   const defaultAccount = accounts.find((a) => a.isDefault) || accounts[0];
@@ -773,6 +1001,7 @@ export function computeModel(catalog, options = {}) {
       flags,
       healthIssues,
       bucket,
+      isIgnored: ignoredSet.has(id),
       isStale: r.hasBom && Math.abs(deltaVsStored) >= 0.005,
       isStaged: staged.basePrice != null || staged.stdCost != null,
     };
@@ -862,8 +1091,9 @@ export function computeModel(catalog, options = {}) {
   }
   leafItems.sort((a, b) => b.totalCostPerCaseSum - a.totalCostPerCaseSum);
 
-  // KPIs
-  const pricedFgs = fgRows.filter((f) => f.effectivePrice > 0 && f.bomId && f.bucket !== 'RED_FLAG_REVIEW_FG');
+  // KPIs (exclude ignored experimental/inactive FGs from primary KPIs!)
+  const activeFgs = fgRows.filter((f) => !f.isIgnored);
+  const pricedFgs = activeFgs.filter((f) => f.effectivePrice > 0 && f.bomId && f.bucket !== 'RED_FLAG_REVIEW_FG');
   const avgMargin = pricedFgs.length
     ? pricedFgs.reduce((acc, f) => acc + (f.marginEffective || 0), 0) / pricedFgs.length
     : null;
@@ -871,11 +1101,11 @@ export function computeModel(catalog, options = {}) {
     ? pricedFgs.reduce((acc, f) => acc + (f.laborPctCost || 0), 0) / pricedFgs.length
     : null;
 
-  // Count custom account prices
-  const customAccountPriceCount = fgRows.reduce((acc, f) => acc + f.customAccounts.length, 0);
+  const customAccountPriceCount = activeFgs.reduce((acc, f) => acc + f.customAccounts.length, 0);
 
   const kpis = {
-    totalFgs: fgRows.length,
+    totalFgs: activeFgs.length,
+    ignoredCount: fgRows.length - activeFgs.length,
     pricedFgs: pricedFgs.length,
     avgMargin,
     avgLaborPct,
@@ -883,12 +1113,12 @@ export function computeModel(catalog, options = {}) {
     lowCount: pricedFgs.filter((f) => f.marginEffective < settings.redThreshold).length,
     watchCount: pricedFgs.filter((f) => f.marginEffective >= settings.redThreshold && f.marginEffective < settings.yellowThreshold).length,
     healthyCount: pricedFgs.filter((f) => f.marginEffective >= settings.yellowThreshold).length,
-    missingPriceCount: fgRows.filter((f) => f.basePrice <= 0).length,
+    missingPriceCount: activeFgs.filter((f) => f.basePrice <= 0).length,
     staleWipCleanCount: wipRows.filter((w) => w.bucket === 'UPDATE_WIP_CLEAN').length,
-    staleFgCleanCount: fgRows.filter((f) => f.bucket === 'UPDATE_FG_CLEAN').length,
-    redFlagFgCount: fgRows.filter((f) => f.bucket === 'RED_FLAG_REVIEW_FG').length,
-    noBomFgCount: fgRows.filter((f) => f.bucket === 'NO_ACTIVE_BOM_FG').length,
-    totalOnHandValue: fgRows.reduce((acc, f) => acc + (f.totalOnHandCost || 0), 0),
+    staleFgCleanCount: activeFgs.filter((f) => f.bucket === 'UPDATE_FG_CLEAN').length,
+    redFlagFgCount: activeFgs.filter((f) => f.bucket === 'RED_FLAG_REVIEW_FG').length,
+    noBomFgCount: activeFgs.filter((f) => f.bucket === 'NO_ACTIVE_BOM_FG').length,
+    totalOnHandValue: activeFgs.reduce((acc, f) => acc + (f.totalOnHandCost || 0), 0),
     customAccountPriceCount,
     stagedCount: Object.keys(stagedChanges).filter((k) => {
       const s = stagedChanges[k];
@@ -902,6 +1132,7 @@ export function computeModel(catalog, options = {}) {
     wipRows,
     leafItems,
     accounts,
+    accountCatalogs,
     defaultAccount,
     rollup,
     activeBomForItem,

@@ -1,6 +1,9 @@
 /* ==========================================================================
-   OFFSCREEN DOM PARSER FOR WHEREFOUR v16.0 HTML PAGES
+   OFFSCREEN DOM PARSER FOR WHEREFOUR v16.0 HTML PAGES (v2.0)
    Runs inside MV3 chrome.offscreen (`DOM_PARSER` reason) — zero visible tabs.
+   - Dynamic Price Tiers list & item-ID extraction (including edit modals)
+   - Dynamic Customer -> Price Tier attachment extraction
+   - Header-aware stock lot parsing
    ========================================================================== */
 
 const parser = new DOMParser();
@@ -88,7 +91,6 @@ function parseBomEditPage(html, bomId, bomVersionId) {
     uiBatch = parseMoney(fm[2]);
   }
 
-  // Pull items
   const pulls = [];
   const seenIdx = new Set();
   form.querySelectorAll('[name*="[bom_pull_items_attributes]"][name$="[inventory_id]"]').forEach((invInput) => {
@@ -170,7 +172,6 @@ function parseInventoryDetailPage(html, id) {
   const doc = parseDoc(html);
   const text = doc.body?.textContent?.replace(/\s+/g, ' ') || '';
 
-  // On hand & total on hand cost
   let onHandQty = 0;
   let onHandUom = '';
   let totalOnHandCost = null;
@@ -187,23 +188,32 @@ function parseInventoryDetailPage(html, id) {
     wavgCost = parseMoney(costMatch[2]);
   }
 
-  // Recent stock lots
+  // Header-aware Stock Lots parsing
   const lots = [];
-  doc.querySelectorAll('table tbody tr').forEach((tr) => {
-    const tds = [...tr.querySelectorAll('td')].map((td) => td.textContent.replace(/\s+/g, ' ').trim());
-    if (tds.length >= 10 && /\d{2}\/\d{2}\/\d{4}/.test(tds[0])) {
+  doc.querySelectorAll('table').forEach((tbl) => {
+    const ths = [...tbl.querySelectorAll('thead th')].map((th) => th.textContent.replace(/\s+/g, ' ').trim().toLowerCase());
+    const idxLot = ths.findIndex((h) => h.includes('lot code'));
+    if (idxLot < 0) return;
+    const idxCreated = ths.findIndex((h) => h.includes('created'));
+    const idxLotCost = ths.findIndex((h) => h === 'lot cost');
+    const idxOnHand = ths.findIndex((h) => h === 'on hand');
+    const idxUnitCost = ths.findIndex((h) => h === 'unit cost');
+    const idxStatus = ths.findIndex((h) => h === 'status');
+
+    tbl.querySelectorAll('tbody tr').forEach((tr) => {
+      const tds = [...tr.querySelectorAll('td')].map((td) => td.textContent.replace(/\s+/g, ' ').trim());
+      if (tds.length < ths.length - 1) return;
       lots.push({
-        created_at: tds[0],
-        lot_code: tds[1],
-        lot_cost: parseMoney(tds[7]),
-        on_hand: parseMoney(tds[8]) || 0,
-        unit_cost: parseMoney(tds[9]),
-        status: tds[tds.length - 2] || tds[tds.length - 1] || '',
+        created_at: idxCreated >= 0 ? tds[idxCreated] : tds[0],
+        lot_code: tds[idxLot] || '',
+        lot_cost: idxLotCost >= 0 ? parseMoney(tds[idxLotCost]) : null,
+        on_hand: idxOnHand >= 0 ? (parseMoney(tds[idxOnHand]) || 0) : 0,
+        unit_cost: idxUnitCost >= 0 ? parseMoney(tds[idxUnitCost]) : null,
+        status: idxStatus >= 0 ? tds[idxStatus] : '',
       });
-    }
+    });
   });
 
-  // Fallback inventory metadata (used if /edit returned HTTP 502)
   const fallbackName = doc.querySelector('h1, h2, .page-title')?.textContent?.split('::').pop()?.trim() || '';
   const stdMatch = text.match(/standard cost\s+\$([0-9,]+\.\d+)/i);
   const bpMatch = text.match(/base price\s+\$([0-9,]+\.\d+)/i);
@@ -237,72 +247,164 @@ function parseInventoryDetailPage(html, id) {
   };
 }
 
+function parsePriceTiersListPage(html) {
+  const doc = parseDoc(html);
+  const tiers = [];
+  doc.querySelectorAll('a[href*="/settings/price_tiers/"]').forEach((a) => {
+    const m = (a.getAttribute('href') || '').match(/\/settings\/price_tiers\/(\d+)\/edit/);
+    if (!m) return;
+    const id = Number(m[1]);
+    if (tiers.some((t) => t.id === id)) return;
+    const tr = a.closest('tr');
+    const name = tr?.querySelector('td')?.textContent?.trim() || `Tier ${id}`;
+    const rowText = tr?.textContent || '';
+    const active = !/\bdraft\b|\binactive\b/i.test(rowText);
+    tiers.push({ id, name, active });
+  });
+  return { tiers, maxPage: getMaxPage(doc) };
+}
+
 function parsePriceTierPage(html, tierId) {
   const doc = parseDoc(html);
   const name = doc.querySelector('#price_tier_name, input[name="price_tier[name]"]')?.value?.trim() || `Tier ${tierId}`;
-  const active = Boolean(doc.querySelector('#price_tier_active[type="checkbox"]')?.checked ?? true);
+  const statusVal = doc.querySelector('#price_tier_status')?.value || 'active';
+  const active = statusVal === 'active';
+
   const items = [];
-  doc.querySelectorAll('table tbody tr').forEach((tr) => {
-    const tds = [...tr.querySelectorAll('td')].map((td) => td.textContent.replace(/\s+/g, ' ').trim());
-    if (tds.length < 3) return;
-    const itemName = tds[0];
-    const adjText = tds[1] || '';
-    const link = tr.querySelector('a[href*="/inventory/"]');
-    const idm = (link?.getAttribute('href') || '').match(/\/inventory\/(\d+)/);
-    const invId = idm ? Number(idm[1]) : null;
-    const action = /subtract/i.test(adjText) ? 'subtract' : 'add';
-    const flatM = adjText.match(/\$([0-9,]+\.\d+)/);
-    const pctM = adjText.match(/([+-]?\d+(?:\.\d+)?)%/);
+  const seenInvIds = new Set();
+
+  // Primary structured source: Wherefour embeds a hidden form per price_tier_item with exact inventory_id & inputs
+  doc.querySelectorAll('form').forEach((f) => {
+    const invIdRaw = f.querySelector('input[type="hidden"][name="price_tier_item[inventory_id]"]')?.value;
+    if (!invIdRaw) return;
+    const invId = Number(invIdRaw);
+    if (!Number.isFinite(invId) || invId <= 0 || seenInvIds.has(invId)) return;
+    seenInvIds.add(invId);
+    const itemName = f.querySelector('input[type="text"][name="price_tier_item[inventory_id]"]')?.value?.trim() || '';
+    const action = f.querySelector('select[name="price_tier_item[action]"]')?.value || 'add';
+    const flatAmt = Number(f.querySelector('input[name="price_tier_item[unit_of_use_price]"]')?.value) || 0;
+    const pct = Number(f.querySelector('input[name="price_tier_item[percentage]"]')?.value) || 0;
+    const signWord = action === 'subtract' ? 'Subtract' : 'Add';
+    const adjParts = [];
+    if (flatAmt) adjParts.push(`${signWord} $${flatAmt.toFixed(2)}`);
+    if (pct) adjParts.push(`${pct}%`);
     items.push({
       inventory_id: invId,
       item_name: itemName,
       action,
-      flat_amount: flatM ? parseMoney(flatM[1]) : 0,
-      percentage: pctM ? Number(pctM[1]) : 0,
-      adjustment_text: adjText,
+      flat_amount: flatAmt,
+      percentage: pct,
+      adjustment_text: adjParts.join(' / ') || 'Add $0.00',
     });
   });
+
+  // Fallback to table scraping if form structure ever changes
+  if (!items.length) {
+    doc.querySelectorAll('table tbody tr').forEach((tr) => {
+      const tds = [...tr.querySelectorAll('td')].map((td) => td.textContent.replace(/\s+/g, ' ').trim());
+      if (tds.length < 2) return;
+      const itemName = tds[0];
+      if (!itemName || /no matching/i.test(itemName)) return;
+      const adjText = tds.slice(1).join(' ');
+      const link = tr.querySelector('a[href*="/inventory/"]');
+      const idm = (link?.getAttribute('href') || '').match(/\/inventory\/(\d+)/);
+      const invId = idm ? Number(idm[1]) : null;
+      const action = /subtract/i.test(adjText) ? 'subtract' : 'add';
+      const flatM = adjText.match(/\$([0-9,]+\.\d+)/);
+      const pctM = adjText.match(/([+-]?\d+(?:\.\d+)?)%/);
+      items.push({
+        inventory_id: invId,
+        item_name: itemName,
+        action,
+        flat_amount: flatM ? parseMoney(flatM[1]) : 0,
+        percentage: pctM ? Number(pctM[1]) : 0,
+        adjustment_text: tds[1] || adjText,
+      });
+    });
+  }
+
   return { id: Number(tierId), name, active, maxPage: getMaxPage(doc), items };
 }
 
-function buildPatchFormEntries(html, { newStdCostStr, newBasePriceStr }) {
+function parseOrdersListPage(html) {
   const doc = parseDoc(html);
-  const form = doc.querySelector('form#inventory_form');
-  if (!form) throw new Error('Could not find form#inventory_form');
-
-  const stdEl = form.querySelector('#inventory_standard_cost');
-  const bpEl = form.querySelector('input[name="inventory[base_prices_attributes][][price]"]');
-  const skuEl = form.querySelector('#inventory_sku');
-  const retEl = form.querySelector('input#inventory_retired[type="checkbox"]');
-
-  const before = {
-    standard_cost_raw: stdEl?.value ?? '',
-    base_price_raw: bpEl?.value ?? '',
-    sku: skuEl?.value ?? '',
-    retired: Boolean(retEl?.checked),
-  };
-
-  if (newStdCostStr != null) {
-    if (!stdEl) throw new Error('Missing #inventory_standard_cost input');
-    stdEl.value = String(newStdCostStr);
-    stdEl.setAttribute('value', String(newStdCostStr));
-  }
-  if (newBasePriceStr != null) {
-    if (!bpEl) throw new Error('Missing inventory[base_prices_attributes][][price] input');
-    bpEl.value = String(newBasePriceStr);
-    bpEl.setAttribute('value', String(newBasePriceStr));
+  // Capture current filter form inputs so Rails session filters can be restored cleanly
+  const filterForm = doc.querySelector('form[action="/customers/orders"]') || doc.querySelector('form');
+  const filterParams = [];
+  if (filterForm) {
+    filterForm.querySelectorAll('input[name], select[name]').forEach((el) => {
+      const n = el.getAttribute('name');
+      if (!n || n === 'utf8' || n === 'commit' || n === 'authenticity_token') return;
+      if (el.type === 'checkbox' && !el.checked) return;
+      filterParams.push([n, el.value ?? '']);
+    });
   }
 
-  const fd = new FormData(form);
-  const entries = [];
-  for (const [k, v] of fd.entries()) {
-    if (typeof v === 'string') entries.push([k, v]);
+  // Header-aware column indexes
+  const ths = [...doc.querySelectorAll('table thead th')].map((th) => th.textContent.replace(/\s+/g, ' ').trim().toLowerCase());
+  const idxCust = ths.findIndex((h) => h.includes('customer'));
+  const idxStatus = ths.findIndex((h) => h === 'status');
+  const idxDate = ths.findIndex((h) => h.includes('order date'));
+
+  const orders = [];
+  doc.querySelectorAll('table tbody tr').forEach((tr) => {
+    const editHref = tr.querySelector('a[href*="/customers/orders/"][href*="/edit"]')?.getAttribute('href') || '';
+    const m = editHref.match(/\/customers\/orders\/(\d+)\/edit/);
+    if (!m) return;
+    const tds = [...tr.querySelectorAll('td')].map((td) => td.textContent.replace(/\s+/g, ' ').trim());
+    orders.push({
+      order_id: Number(m[1]),
+      customer_name: idxCust >= 0 ? (tds[idxCust] || '') : (tds[7] || ''),
+      status: idxStatus >= 0 ? (tds[idxStatus] || '') : (tds[8] || ''),
+      order_date: idxDate >= 0 ? (tds[idxDate] || '') : (tds[3] || ''),
+    });
+  });
+
+  return { orders, maxPage: getMaxPage(doc), filterParams };
+}
+
+function parseOrderEditPage(html, orderId) {
+  const doc = parseDoc(html);
+  const custEl = doc.querySelector('select[name="order[customer_id]"], input[name="order[customer_id]"]');
+  const customerId = custEl?.value ? Number(custEl.value) : null;
+  let customerName = '';
+  if (custEl && custEl.tagName === 'SELECT' && custEl.selectedIndex >= 0) {
+    customerName = custEl.options[custEl.selectedIndex]?.textContent?.trim() || '';
   }
-  return {
-    action: form.getAttribute('action') || '',
-    before,
-    entries,
-  };
+
+  const itemIds = [];
+  doc.querySelectorAll('.document-item').forEach((row) => {
+    const destroyVal = row.querySelector('input[name*="[_destroy]"]')?.value;
+    if (destroyVal === 'true' || destroyVal === '1') return;
+    const invRaw = row.querySelector('input[name*="[inventory_id]"]')?.value || row.dataset?.inventoryId;
+    const invId = Number(invRaw);
+    if (Number.isFinite(invId) && invId > 0 && !itemIds.includes(invId)) {
+      itemIds.push(invId);
+    }
+  });
+
+  return { order_id: Number(orderId), customer_id: customerId, customer_name: customerName, item_ids: itemIds };
+}
+
+function parseCustomersListPage(html) {
+  const doc = parseDoc(html);
+  const ths = [...doc.querySelectorAll('table thead th')].map((th) => th.textContent.replace(/\s+/g, ' ').trim().toLowerCase());
+  const idxTier = ths.findIndex((h) => h.includes('price tier'));
+  const customers = [];
+  doc.querySelectorAll('table tbody tr').forEach((tr) => {
+    const link = tr.querySelector('a[href*="/customers/"]');
+    const m = (link?.getAttribute('href') || '').match(/\/customers\/(\d+)/);
+    if (!m) return;
+    const id = Number(m[1]);
+    const name = link.textContent.replace(/\s+/g, ' ').trim();
+    const tds = [...tr.querySelectorAll('td')].map((td) => td.textContent.replace(/\s+/g, ' ').trim());
+    const tierCell = idxTier >= 0 ? (tds[idxTier] || '') : '';
+    const tierNames = tierCell && tierCell !== '--' && tierCell !== '-'
+      ? tierCell.split(/,\s*/).map((s) => s.trim()).filter(Boolean)
+      : [];
+    customers.push({ id, name, price_tier_names: tierNames });
+  });
+  return { customers, maxPage: getMaxPage(doc) };
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -319,10 +421,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ ok: true, data: parseInventoryEditPage(msg.html, msg.id) }); break;
       case 'parseInventoryDetailPage':
         sendResponse({ ok: true, data: parseInventoryDetailPage(msg.html, msg.id) }); break;
+      case 'parsePriceTiersListPage':
+        sendResponse({ ok: true, data: parsePriceTiersListPage(msg.html) }); break;
       case 'parsePriceTierPage':
         sendResponse({ ok: true, data: parsePriceTierPage(msg.html, msg.tierId) }); break;
-      case 'buildPatchFormEntries':
-        sendResponse({ ok: true, data: buildPatchFormEntries(msg.html, msg.updates) }); break;
+      case 'parseCustomersListPage':
+        sendResponse({ ok: true, data: parseCustomersListPage(msg.html) }); break;
+      case 'parseOrdersListPage':
+        sendResponse({ ok: true, data: parseOrdersListPage(msg.html) }); break;
+      case 'parseOrderEditPage':
+        sendResponse({ ok: true, data: parseOrderEditPage(msg.html, msg.orderId) }); break;
       default:
         sendResponse({ ok: false, error: 'Unknown offscreen op: ' + msg.op });
     }

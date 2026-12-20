@@ -4,17 +4,16 @@
    ========================================================================== */
 
 import {
-  DEFAULT_ACCOUNT_ID,
   DEFAULT_ACCOUNTS,
   DEFAULT_SETTINGS,
   LABOR_BAKERY_ID,
   LABOR_PACKAGING_ID,
   normalizeCatalog,
-  extractSeedAccountPrices,
+  mergeQuickRefresh,
+  syncAccountsFromWherefourTiers,
   computeModel,
   resolveFgForAccount,
   buildBomTree,
-  buildPushPlan,
   buildHistoryEntry,
   priceForMargin,
   marginPct,
@@ -32,11 +31,11 @@ import {
 } from './data.js';
 
 import { MarginsSyncManager, DEFAULT_FIREBASE_URL } from './sync.js';
-import { WherefourBridgeClient, exportMarginsCsv, exportPushPlanJson, downloadTextFile } from './bridge.js';
+import { WherefourBridgeClient, exportMarginsCsv, downloadTextFile } from './bridge.js';
 
 /* ---------- State & Runtime ---------- */
 
-let state = null;      // Shared persisted state (catalog, accounts, accountPrices, stagedChanges, notes, settings, history, pushLogs)
+let state = null;      // Shared persisted state (catalog, accounts, accountPrices, accountCatalogs, ignoredIds, notes, settings, history, pushLogs)
 let prefs = loadLocalPrefs();
 let model = null;      // Derived computeModel(state.catalog, ...)
 let whatIfCosts = {};  // Ephemeral simulation overrides: { [invId]: number }
@@ -46,7 +45,7 @@ let auditWipFilter = 'drifted';
 let auditFgFilter = 'drifted';
 let whereUsedFilter = 'all';
 let drawerExpandedNodes = new Set();
-let floorPreviewRows = [];
+let showInactiveRows = false;
 
 const syncManager = new MarginsSyncManager({
   onRemoteState: handleRemoteState,
@@ -58,6 +57,76 @@ const bridge = new WherefourBridgeClient({
   onConnectionChange: renderBridgePill,
   onProgress: handleBridgeProgress,
 });
+
+/* ---------- PIN Hashing (SHA-256, salted, never stored in plaintext once changed) ---------- */
+
+const PIN_SALT = 'agb-fg-margins-pin-v1:';
+// Initial fallback hash only used before the owner sets a custom private PIN
+const INITIAL_PIN_HASH = 'sha256:07b29f818d0dffef71cc48c6b25f50bb49838b5a0eb17c534fd14ea99b4df43e';
+
+async function hashPin(pin) {
+  const text = PIN_SALT + String(pin).trim();
+  const data = new TextEncoder().encode(text);
+  if (globalThis.crypto?.subtle) {
+    const buf = await crypto.subtle.digest('SHA-256', data);
+    return 'sha256:' + [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  // Pure-JS SHA-256 fallback for non-secure LAN HTTP origins
+  const K = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+  ];
+  let [h0,h1,h2,h3,h4,h5,h6,h7] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const bitLen = data.length * 8;
+  const padLen = ((data.length + 9 + 63) & ~63);
+  const msg = new Uint8Array(padLen);
+  msg.set(data);
+  msg[data.length] = 0x80;
+  const view = new DataView(msg.buffer);
+  view.setUint32(padLen - 4, bitLen >>> 0, false);
+  view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  const w = new Int32Array(64);
+  const rrot = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getInt32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rrot(w[i - 15], 7) ^ rrot(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rrot(w[i - 2], 17) ^ rrot(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let [a,b,c,d,e,f,g,h] = [h0,h1,h2,h3,h4,h5,h6,h7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = rrot(e, 6) ^ rrot(e, 11) ^ rrot(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[i] + w[i]) | 0;
+      const S0 = rrot(a, 2) ^ rrot(a, 13) ^ rrot(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+    h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+  }
+  return 'sha256:' + [h0,h1,h2,h3,h4,h5,h6,h7].map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+async function verifyPin(entered) {
+  const clean = String(entered || '').trim();
+  if (!clean) return false;
+  if (state.settings?.editPinHash) {
+    return (await hashPin(clean)) === state.settings.editPinHash;
+  }
+  if (state.settings?.editPin) {
+    return clean === String(state.settings.editPin);
+  }
+  return (await hashPin(clean)) === INITIAL_PIN_HASH;
+}
 
 /* ---------- Formatting Helpers ---------- */
 
@@ -122,11 +191,14 @@ function toast(msg, kind = '') {
 /* ---------- Core Recompute & Persistence ---------- */
 
 function recompute() {
+  // Strictly read-only toward Wherefour: allows ephemeral What-If preview overrides, never staged Wherefour writes
   model = computeModel(state.catalog, {
     whatIfCosts,
-    stagedChanges: state.stagedChanges,
+    stagedChanges: {},
     accounts: state.accounts,
     accountPrices: state.accountPrices,
+    accountCatalogs: state.accountCatalogs,
+    ignoredIds: state.ignoredIds,
     settings: state.settings,
   });
 }
@@ -153,7 +225,9 @@ function handleRemoteState(remote) {
     catalog: normalizeCatalog(remote.catalog),
     accounts: Array.isArray(remote.accounts) && remote.accounts.length ? remote.accounts : structuredClone(DEFAULT_ACCOUNTS),
     accountPrices: remote.accountPrices || {},
-    stagedChanges: remote.stagedChanges || {},
+    accountCatalogs: remote.accountCatalogs || {},
+    ignoredIds: Array.isArray(remote.ignoredIds) ? remote.ignoredIds.map(Number).filter(Number.isFinite) : [],
+    stagedChanges: {},
     notes: remote.notes || {},
     settings: { ...DEFAULT_SETTINGS, ...(remote.settings || {}) },
     history: Array.isArray(remote.history) ? remote.history : [],
@@ -170,11 +244,24 @@ async function init() {
   syncManager.applyParamsFromUrl();
   const cached = loadLocalState();
   if (cached && Object.keys(cached.catalog.items).length > 0) {
-    state = cached;
+    state = { ...cached, stagedChanges: {} };
   } else {
     const localSeed = await fetchLocalSeedIfPresent();
     state = localSeed ? createInitialStateFromSeed(localSeed) : createEmptyState();
+    state.stagedChanges = {};
     if (localSeed) saveLocalState(state);
+  }
+  if (!['margins', 'audit', 'whatif', 'whereused', 'history'].includes(prefs.activeTab)) {
+    prefs.activeTab = 'margins';
+    saveLocalPrefs(prefs);
+  }
+  if (!prefs.editUnlocked && (prefs.activeTab === 'audit' || prefs.activeTab === 'history')) {
+    prefs.activeTab = 'margins';
+    saveLocalPrefs(prefs);
+  }
+  if (prefs.marginFilter === 'staged') {
+    prefs.marginFilter = 'all';
+    saveLocalPrefs(prefs);
   }
 
   recompute();
@@ -188,9 +275,9 @@ async function init() {
   bridge.ping();
   setTimeout(() => bridge.ping(), 600);
 
-  // Register offline PWA service worker (skip on localhost dev if desired, safe either way)
+  // Register offline PWA service worker (skip on localhost dev)
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('./sw.js?v=1').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=2').catch(() => {});
   }
 }
 
@@ -204,14 +291,43 @@ function renderAll() {
   if (openDrawerFgId != null) renderDrawer(openDrawerFgId);
 }
 
+const ADMIN_ONLY_FILTERS = new Set(['stale', 'wodrift', 'redflag', 'unpriced', 'ignored']);
+
 function renderTopBar() {
   const meta = document.getElementById('snapshotMeta');
   if (meta) {
     meta.textContent = `${fmtDateShort(state.catalog.generatedAt)} · ${model.kpis.totalFgs} FGs`;
   }
 
-  // Tabs active state
-  document.querySelectorAll('#navTabs .nav-tab').forEach((btn) => {
+  // Keep admin-only tabs & filters locked behind PIN
+  if (!prefs.editUnlocked) {
+    let changed = false;
+    if (prefs.activeTab === 'audit' || prefs.activeTab === 'history') {
+      prefs.activeTab = 'margins';
+      changed = true;
+    }
+    if (ADMIN_ONLY_FILTERS.has(prefs.marginFilter)) {
+      prefs.marginFilter = 'all';
+      changed = true;
+    }
+    if (changed) saveLocalPrefs(prefs);
+  }
+
+  // Show/hide separated Admin controls (Cost Audit, History, Quick Sync, WF Bridge, Live Sync, admin toolbar filters/actions)
+  const adminNav = document.getElementById('adminNavTabs');
+  if (adminNav) adminNav.hidden = !prefs.editUnlocked;
+  const quickBtn = document.getElementById('btnQuickPull');
+  if (quickBtn) quickBtn.hidden = !(bridge.connected && prefs.editUnlocked);
+  const bridgeBtn = document.getElementById('btnBridge');
+  if (bridgeBtn) bridgeBtn.hidden = !prefs.editUnlocked;
+  const syncBtn = document.getElementById('btnSync');
+  if (syncBtn) syncBtn.hidden = !prefs.editUnlocked;
+  document.querySelectorAll('[data-admin-only]').forEach((el) => {
+    el.hidden = !prefs.editUnlocked;
+  });
+
+  // Tabs active state (both primary nav & admin nav)
+  document.querySelectorAll('#navTabs .nav-tab, #adminNavTabs .nav-tab').forEach((btn) => {
     const active = btn.dataset.tab === prefs.activeTab;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', String(active));
@@ -231,21 +347,16 @@ function renderTopBar() {
   // What-If badge
   const wiBadge = document.getElementById('whatIfTabBadge');
   const wiCount = Object.keys(whatIfCosts).length;
-  wiBadge.hidden = wiCount === 0;
-  wiBadge.textContent = `${wiCount} ON`;
-
-  // Queue button
-  const plan = buildPushPlan(state.catalog, model, state.stagedChanges, state.settings);
-  const qBtn = document.getElementById('btnOpenQueue');
-  const qLbl = document.getElementById('queueBtnLabel');
-  qBtn.hidden = plan.allSteps.length === 0;
-  qLbl.textContent = `${plan.allSteps.length} Staged ↗`;
+  if (wiBadge) {
+    wiBadge.hidden = wiCount === 0;
+    wiBadge.textContent = `${wiCount} ON`;
+  }
 
   // Lock button
   const lockBtn = document.getElementById('btnLock');
   const lockLbl = document.getElementById('lockLabel');
   lockBtn.classList.toggle('unlocked', prefs.editUnlocked);
-  lockLbl.textContent = prefs.editUnlocked ? 'Editing' : 'View';
+  lockLbl.textContent = prefs.editUnlocked ? 'Admin' : 'View';
 }
 
 function renderSyncPill({ status, message }) {
@@ -263,6 +374,8 @@ function renderSyncPill({ status, message }) {
 function renderBridgePill({ connected, loggedIn }) {
   const dot = document.getElementById('bridgeDot');
   const lbl = document.getElementById('bridgeLabel');
+  const quickBtn = document.getElementById('btnQuickPull');
+  if (quickBtn) quickBtn.hidden = !(connected && prefs.editUnlocked);
   if (!dot || !lbl) return;
   if (connected) {
     dot.className = 'dot ' + (loggedIn === false ? 'dot-amber' : 'dot-green');
@@ -317,7 +430,9 @@ function renderKpis() {
 
   document.getElementById('kpiWatchCount').textContent = String(k.watchCount);
   document.getElementById('kpiHealthyCount').textContent = String(k.healthyCount);
-  document.getElementById('kpiHealthySub').textContent = `On-hand value ${fmtUsd(k.totalOnHandValue, 0)}`;
+  document.getElementById('kpiHealthySub').textContent = k.pricedFgs > 0
+    ? `${Math.round((k.healthyCount / k.pricedFgs) * 100)}% of priced items`
+    : 'Target met';
 
   const stale = k.staleWipCleanCount + k.staleFgCleanCount;
   document.getElementById('kpiStaleCount').textContent = String(stale);
@@ -340,63 +455,80 @@ function renderActiveTab() {
    TAB 1: MARGINS WORKBENCH (MULTI-ACCOUNT + INLINE PRICING)
    ========================================================================== */
 
-function renderAccountBar() {
-  const wrap = document.getElementById('accountPills');
-  const customOnlyWrap = document.getElementById('customOnlyWrap');
-  const chkCustomOnly = document.getElementById('chkCustomOnly');
-
-  // Count custom prices per account
-  const counts = {};
-  for (const fg of model.fgRows) {
-    for (const ca of fg.customAccounts) {
-      counts[ca.accountId] = (counts[ca.accountId] || 0) + 1;
+function getAccountItemIdSet(accountId) {
+  const set = new Set((state.accountCatalogs?.[accountId] || []).map(Number).filter(Number.isFinite));
+  for (const [fgIdStr, accMap] of Object.entries(state.accountPrices || {})) {
+    if (accMap && accMap[accountId] != null && Number(accMap[accountId]) > 0) {
+      set.add(Number(fgIdStr));
     }
   }
+  return set;
+}
+
+function isInactiveDraftFg(fg) {
+  return (
+    !(fg.effectivePrice > 0) ||
+    !fg.bomId ||
+    fg.bucket === 'NO_ACTIVE_BOM_FG' ||
+    fg.flags.includes('NO_INGREDIENTS')
+  );
+}
+
+function renderAccountBar() {
+  const wrap = document.getElementById('accountPills');
 
   const pills = [];
   const defAcc = model.defaultAccount;
+  const activeAllAcctCount = model.accountMarginRows.filter((ar) => !ar.fg.isIgnored && !isInactiveDraftFg(ar.fg)).length;
+  pills.push(`
+    <button type="button" class="acct-pill ${prefs.accountView === 'all' ? 'active' : ''}" data-acct="all" title="Show all active finished goods and every customer-specific price">
+      <span>All Accounts</span>
+      <span class="acct-cnt">${activeAllAcctCount}</span>
+    </button>
+  `);
   pills.push(`
     <button type="button" class="acct-pill ${prefs.accountView === defAcc.id ? 'active' : ''}" data-acct="${esc(defAcc.id)}">
       <span class="acct-dot" style="background:${esc(defAcc.color)}"></span>
-      <span>${esc(defAcc.name)} (Default)</span>
-    </button>
-  `);
-  pills.push(`
-    <button type="button" class="acct-pill ${prefs.accountView === 'all' ? 'active' : ''}" data-acct="all" title="Show each customer-specific price as its own margin row">
-      <span>All Accounts</span>
-      <span class="acct-cnt">${model.accountMarginRows.length}</span>
+      <span>${esc(defAcc.name)}</span>
     </button>
   `);
 
+  const ignoredList = state.ignoredIds || [];
+  const fgById = new Map(model.fgRows.map((f) => [f.id, f]));
   for (const acc of state.accounts) {
     if (acc.isDefault) continue;
-    const cnt = counts[acc.id] || 0;
+    const itemSet = getAccountItemIdSet(acc.id);
+    const activeCnt = [...itemSet].filter((id) => {
+      const f = fgById.get(id);
+      return f && !ignoredList.includes(id) && !isInactiveDraftFg(f);
+    }).length;
     pills.push(`
-      <button type="button" class="acct-pill ${prefs.accountView === acc.id ? 'active' : ''}" data-acct="${esc(acc.id)}">
+      <button type="button" class="acct-pill ${prefs.accountView === acc.id ? 'active' : ''}" data-acct="${esc(acc.id)}" title="Show the ${activeCnt} products ${esc(acc.name)} buys">
         <span class="acct-dot" style="background:${esc(acc.color || '#334155')}"></span>
         <span>${esc(acc.shortName || acc.name)}</span>
-        ${cnt > 0 ? `<span class="acct-cnt">${cnt}</span>` : ''}
+        <span class="acct-cnt">${activeCnt}</span>
       </button>
     `);
   }
 
   wrap.innerHTML = pills.join('');
-  const isSpecificNonDefault = prefs.accountView !== defAcc.id && prefs.accountView !== 'all';
-  customOnlyWrap.hidden = !isSpecificNonDefault;
-  chkCustomOnly.checked = Boolean(prefs.customOnlyForAccount);
 
   // Table headers
   const thAcct = document.getElementById('thAccount');
   const thPrice = document.getElementById('thPrice');
+  const thInactAcct = document.getElementById('thInactiveAccount');
+  const thInactPrice = document.getElementById('thInactivePrice');
   thAcct.hidden = prefs.accountView !== 'all';
-  if (prefs.accountView === 'all') {
-    thPrice.textContent = 'Selling Price';
-  } else if (prefs.accountView === defAcc.id) {
-    thPrice.textContent = 'Price (USF)';
-  } else {
+  if (thInactAcct) thInactAcct.hidden = prefs.accountView !== 'all';
+  let priceHdrText = 'Selling Price';
+  if (prefs.accountView === defAcc.id) {
+    priceHdrText = 'Price (USF)';
+  } else if (prefs.accountView !== 'all') {
     const curAcc = state.accounts.find((a) => a.id === prefs.accountView);
-    thPrice.textContent = `Price (${curAcc?.shortName || 'Acct'})`;
+    priceHdrText = `Price (${curAcc?.shortName || 'Acct'})`;
   }
+  thPrice.textContent = priceHdrText;
+  if (thInactPrice) thInactPrice.textContent = priceHdrText;
 }
 
 function buildMixBarHtml(fg) {
@@ -409,9 +541,8 @@ function buildMixBarHtml(fg) {
   const lb = pct(c.laborBakery);
   const lp = pct(c.laborPackaging);
   const oh = pct(c.overhead);
-  const title = `Ing: ${fmtUsd(c.ingredients)} (${ing.toFixed(0)}%) | Pkg: ${fmtUsd(c.packaging)} (${pkg.toFixed(0)}%) | Bakery Labor: ${fmtUsd(c.laborBakery)} (${lb.toFixed(0)}%) | Pkg Labor: ${fmtUsd(c.laborPackaging)} (${lp.toFixed(0)}%)`;
   return `
-    <div class="mix-cell" title="${esc(title)}">
+    <div class="mix-cell" data-mix-fg="${fg.id}">
       <div class="mix-bar">
         <div class="mix-seg mix-ing" style="width:${ing.toFixed(1)}%"></div>
         <div class="mix-seg mix-pkg" style="width:${pkg.toFixed(1)}%"></div>
@@ -419,13 +550,114 @@ function buildMixBarHtml(fg) {
         <div class="mix-seg mix-lp" style="width:${lp.toFixed(1)}%"></div>
         <div class="mix-seg mix-oh" style="width:${oh.toFixed(1)}%"></div>
       </div>
-      <span class="labor-lbl">${fg.laborPctCost != null ? Math.round(fg.laborPctCost) + '%' : '—'}</span>
     </div>
   `;
 }
 
+let activePopoverFgId = null;
+
+function showCostPopover(fgId, anchorEl) {
+  const pop = document.getElementById('costPopover');
+  if (!pop || !model) return;
+  const fg = model.fgRows.find((f) => f.id === Number(fgId));
+  if (!fg) return;
+
+  const total = fg.whatIfUnit || fg.cascadedUnit || 0;
+  if (!(total > 0)) return;
+
+  const c = fg.components;
+  const segments = [
+    { label: 'Ingredients', value: c.ingredients + c.unresolved, color: 'var(--mix-ing)' },
+    { label: 'Packaging', value: c.packaging, color: 'var(--mix-pkg)' },
+    {
+      label: fg.laborBakeryHrs > 0 ? `Bakery Labor (${fg.laborBakeryHrs.toFixed(2)}h)` : 'Bakery Labor',
+      value: c.laborBakery,
+      color: 'var(--mix-lb)',
+    },
+    {
+      label: fg.laborPackagingHrs > 0 ? `Pkg Labor (${fg.laborPackagingHrs.toFixed(2)}h)` : 'Pkg Labor',
+      value: c.laborPackaging,
+      color: 'var(--mix-lp)',
+    },
+  ];
+  if (c.overhead > 0.004) {
+    segments.push({ label: 'Overhead', value: c.overhead, color: 'var(--mix-oh)' });
+  }
+
+  const totalLabor = c.laborBakery + c.laborPackaging;
+  const laborPct = total > 0 ? (totalLabor / total) * 100 : 0;
+
+  if (activePopoverFgId !== fg.id) {
+    activePopoverFgId = fg.id;
+    pop.innerHTML = `
+      <div class="cp-head">
+        <span class="cp-title">${esc(fg.name)}</span>
+        <span class="cp-total">${fmtUsd(total)} / ${esc(fg.uom || 'unit')}</span>
+      </div>
+      <div class="cp-rows">
+        ${segments.map((s) => {
+          const p = (s.value / total) * 100;
+          return `
+            <div class="cp-row">
+              <div class="cp-row-top">
+                <span class="cp-row-lbl"><i class="cp-dot" style="background:${s.color}"></i>${esc(s.label)}</span>
+                <span class="cp-row-vals">${fmtUsd(s.value)}<span class="cp-row-pct">(${p.toFixed(1)}%)</span></span>
+              </div>
+              <div class="cp-bar-track">
+                <div class="cp-bar-fill" style="width:${Math.max(0, Math.min(100, p)).toFixed(1)}%;background:${s.color}"></div>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+      <div class="cp-foot">
+        <span>Total Labor: <strong>${fmtUsd(totalLabor)} (${laborPct.toFixed(1)}%)</strong></span>
+        <span>Click row for BOM</span>
+      </div>
+    `;
+  }
+
+  pop.hidden = false;
+  pop.setAttribute('aria-hidden', 'false');
+
+  // Position cleanly near the hovered bar without overflowing viewport edges
+  const rect = anchorEl.getBoundingClientRect();
+  const pw = pop.offsetWidth || 288;
+  const ph = pop.offsetHeight || 195;
+  const margin = 12;
+
+  let left = rect.right - pw;
+  if (left < margin) left = Math.min(rect.left, window.innerWidth - pw - margin);
+  left = Math.max(margin, Math.min(left, window.innerWidth - pw - margin));
+
+  let top = rect.bottom + 8;
+  if (top + ph > window.innerHeight - margin) {
+    top = rect.top - ph - 8;
+  }
+  top = Math.max(margin, Math.min(top, window.innerHeight - ph - margin));
+
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function hideCostPopover() {
+  const pop = document.getElementById('costPopover');
+  if (!pop) return;
+  pop.hidden = true;
+  pop.setAttribute('aria-hidden', 'true');
+  activePopoverFgId = null;
+}
+
 function renderMarginsTab() {
   renderAccountBar();
+
+  // Hidden / ignored pill badge (Admin only)
+  const ignPill = document.getElementById('pillIgnoredFilter');
+  if (ignPill) {
+    const ignCnt = model.kpis.ignoredCount || 0;
+    ignPill.hidden = !prefs.editUnlocked || (ignCnt === 0 && prefs.marginFilter !== 'ignored');
+    ignPill.textContent = `Hidden (${ignCnt})`;
+  }
 
   // Sync filter pills active state
   document.querySelectorAll('#marginFilters .fpill').forEach((b) => {
@@ -442,6 +674,7 @@ function renderMarginsTab() {
   const q = (document.getElementById('marginsSearch')?.value || '').trim().toLowerCase();
   const isAllMode = prefs.accountView === 'all';
   const defId = model.defaultAccount.id;
+  const mf = prefs.marginFilter;
 
   // Build normalized row list for current account view
   let rows = [];
@@ -465,9 +698,10 @@ function renderMarginsTab() {
     }));
   } else {
     const activeAcc = state.accounts.find((a) => a.id === prefs.accountView) || model.defaultAccount;
+    const boughtSet = activeAcc.isDefault ? null : getAccountItemIdSet(activeAcc.id);
     for (const fg of model.fgRows) {
+      if (boughtSet && !boughtSet.has(fg.id)) continue;
       const res = resolveFgForAccount(fg, activeAcc.id, state.settings);
-      if (!activeAcc.isDefault && prefs.customOnlyForAccount && !res.isCustom) continue;
       rows.push({
         rowKey: `${fg.id}:${activeAcc.id}`,
         fg,
@@ -486,6 +720,13 @@ function renderMarginsTab() {
         vsDefault: res.vsDefault,
       });
     }
+  }
+
+  // Exclude ignored experimental items unless viewing Hidden filter
+  if (mf === 'ignored') {
+    rows = rows.filter((r) => r.fg.isIgnored);
+  } else {
+    rows = rows.filter((r) => !r.fg.isIgnored);
   }
 
   // Search filter (matches name, sku, account name, OR pull ingredient names!)
@@ -507,7 +748,6 @@ function renderMarginsTab() {
   }
 
   // Margin / status filter
-  const mf = prefs.marginFilter;
   if (mf === 'negative') rows = rows.filter((r) => r.margin != null && r.margin < 0);
   else if (mf === 'low') rows = rows.filter((r) => r.margin != null && r.margin < state.settings.redThreshold);
   else if (mf === 'watch') rows = rows.filter((r) => r.margin != null && r.margin >= state.settings.redThreshold && r.margin < state.settings.yellowThreshold);
@@ -534,8 +774,6 @@ function renderMarginsTab() {
         va = a.profit ?? -9999; vb = b.profit ?? -9999; break;
       case 'labor':
         va = a.fg.laborPctCost ?? -1; vb = b.fg.laborPctCost ?? -1; break;
-      case 'onhand':
-        va = a.fg.onHand || 0; vb = b.fg.onHand || 0; break;
       case 'margin':
       default:
         va = a.margin ?? (dir === 1 ? 9999 : -9999);
@@ -545,15 +783,35 @@ function renderMarginsTab() {
     return (va - vb) * dir;
   });
 
+  // Split inactive/unpriced/no-BOM/draft items out of the main list into the collapsible bottom section
+  // (when viewing 'All' with no search query; explicit filters like 'No Price', 'Red Flags', 'Hidden', or search show matches directly)
+  let mainRows = rows;
+  let inactiveRows = [];
+  const shouldSeparateDrafts = mf === 'all' && !q;
+  if (shouldSeparateDrafts) {
+    mainRows = [];
+    for (const r of rows) {
+      if (isInactiveDraftFg(r.fg)) inactiveRows.push(r);
+      else mainRows.push(r);
+    }
+  }
+
   document.getElementById('marginsCountNote').textContent =
-    `Showing ${rows.length} ${isAllMode ? 'account-margin lines' : 'finished goods'}` +
-    (prefs.editUnlocked ? ' · Edit mode active (click any Price or Target % to edit)' : ' · View mode (click Lock to edit)');
+    `Showing ${mainRows.length} ${isAllMode ? 'active account-margin lines' : 'active finished goods'}` +
+    (inactiveRows.length ? ` (+ ${inactiveRows.length} unpriced/draft below)` : '') +
+    ' · Click any row for full recipe & customer pricing';
 
   const tbody = document.getElementById('marginsTbody');
+  const inactiveSec = document.getElementById('inactiveSection');
+  const inactiveTbody = document.getElementById('inactiveTbody');
+  const inactiveWrap = document.getElementById('inactiveTableWrap');
+  const btnTogInact = document.getElementById('btnToggleInactive');
+
   if (Object.keys(state.catalog.items).length === 0) {
+    if (inactiveSec) inactiveSec.hidden = true;
     tbody.innerHTML = `
       <tr>
-        <td colspan="${isAllMode ? 9 : 8}" style="text-align:center;padding:34px 18px;">
+        <td colspan="${isAllMode ? 7 : 6}" style="text-align:center;padding:34px 18px;">
           <div style="max-width:480px;margin:0 auto">
             <h3 style="margin:0 0 6px;font-size:16px">Connect Your Wherefour Catalog</h3>
             <p class="muted" style="margin:0 0 14px">
@@ -571,12 +829,8 @@ function renderMarginsTab() {
       </tr>`;
     return;
   }
-  if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="${isAllMode ? 9 : 8}" class="muted" style="text-align:center;padding:28px;">No finished goods match your current filters.</td></tr>`;
-    return;
-  }
 
-  const html = rows.map((r) => {
+  const renderRowHtml = (r) => {
     const f = r.fg;
     const isStagedPrice = r.isDefaultAccount && f.stagedPrice != null;
     const trClass = [
@@ -636,7 +890,6 @@ function renderMarginsTab() {
     }
 
     const priceValStr = r.price > 0 ? r.price.toFixed(2) : '';
-    const disabledAttr = prefs.editUnlocked ? '' : 'disabled';
 
     return `
       <tr class="${trClass}" data-fg-id="${f.id}">
@@ -655,31 +908,8 @@ function renderMarginsTab() {
             </span>
           </td>` : ''}
         <td class="num">
-          ${prefs.editUnlocked ? `
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              class="inline-input ${isStagedPrice ? 'is-staged' : ''}"
-              value="${priceValStr}"
-              placeholder="0.00"
-              data-inline-price="${f.id}"
-              data-acct-id="${esc(r.accountId)}"
-            />` : `<strong class="num">${r.price > 0 ? fmtUsd(r.price) : '—'}</strong>`}
+          <strong class="num ${isStagedPrice ? 'sub-val indigo' : ''}" style="${isStagedPrice ? 'display:inline;font-size:inherit;margin:0' : ''}">${r.price > 0 ? fmtUsd(r.price) : '—'}</strong>
           ${priceSub}
-        </td>
-        <td class="num col-target">
-          ${prefs.editUnlocked ? `
-            <input
-              type="number"
-              step="0.5"
-              min="1"
-              max="95"
-              class="inline-input target-in"
-              placeholder="${r.margin != null ? r.margin.toFixed(0) + '%' : '45%'}"
-              data-inline-target="${f.id}"
-              data-acct-id="${esc(r.accountId)}"
-            />` : `<span class="muted">${r.margin != null ? r.margin.toFixed(0) + '%' : '—'}</span>`}
         </td>
         <td class="num">
           <strong>${r.cost > 0 ? fmtUsd(r.cost) : '—'}</strong>
@@ -693,15 +923,31 @@ function renderMarginsTab() {
           <strong>${r.profit != null ? fmtSignedUsd(r.profit) : '—'}</strong>
         </td>
         <td>${buildMixBarHtml(f)}</td>
-        <td class="num">
-          <span>${f.onHand > 0 ? f.onHand.toLocaleString() : '0'}</span>
-          ${f.totalOnHandCost ? `<span class="sub-val">${fmtUsd(f.totalOnHandCost, 0)}</span>` : ''}
-        </td>
       </tr>
     `;
-  });
+  };
 
-  tbody.innerHTML = html.join('');
+  if (!mainRows.length) {
+    tbody.innerHTML = `<tr><td colspan="${isAllMode ? 7 : 6}" class="muted" style="text-align:center;padding:28px;">No finished goods match your current filters.</td></tr>`;
+  } else {
+    tbody.innerHTML = mainRows.map(renderRowHtml).join('');
+  }
+
+  // Collapsible Unpriced / Draft / No-BOM section below the main table
+  if (inactiveSec && inactiveTbody && inactiveWrap && btnTogInact) {
+    if (inactiveRows.length > 0) {
+      inactiveSec.hidden = false;
+      document.getElementById('inactiveCountChip').textContent = String(inactiveRows.length);
+      document.getElementById('inactiveChevron').textContent = showInactiveRows ? '▾' : '▸';
+      document.getElementById('inactiveActionLbl').textContent = showInactiveRows ? 'Hide items' : `Show ${inactiveRows.length} items`;
+      btnTogInact.setAttribute('aria-expanded', String(showInactiveRows));
+      inactiveWrap.hidden = !showInactiveRows;
+      inactiveTbody.innerHTML = showInactiveRows ? inactiveRows.map(renderRowHtml).join('') : '';
+    } else {
+      inactiveSec.hidden = true;
+      inactiveTbody.innerHTML = '';
+    }
+  }
 }
 
 /* ==========================================================================
@@ -737,8 +983,8 @@ function renderAuditTab() {
     });
   }
 
-  // Red Flag FGs
-  for (const f of model.fgRows.filter((x) => x.bucket === 'RED_FLAG_REVIEW_FG')) {
+  // Red Flag FGs (skip ignored experimental items)
+  for (const f of model.fgRows.filter((x) => !x.isIgnored && x.bucket === 'RED_FLAG_REVIEW_FG')) {
     const reasons = [];
     if (f.flags.includes('BOM_OVERRIDE')) reasons.push(`Manual override ${fmtUsd(f.overrideUnit)} vs natural BOM ${fmtUsd(f.cascadedUnit)}`);
     if (f.flags.includes('NO_INGREDIENTS')) reasons.push('Packaging only (0 ingredients, 0 labor)');
@@ -753,11 +999,12 @@ function renderAuditTab() {
       desc: `${reasons.join('; ')}. Stored ${fmtUsd(f.storedStd)} · BOM ${fmtUsd(f.cascadedUnit)}.`,
       invId: f.id,
       bomId: f.bomId,
+      canIgnore: true,
     });
   }
 
-  // 0-Labor callout (e.g. Tiramisu)
-  for (const f of model.fgRows.filter((x) => x.bucket !== 'RED_FLAG_REVIEW_FG' && x.flags.includes('NO_LABOR'))) {
+  // 0-Labor callout
+  for (const f of model.fgRows.filter((x) => !x.isIgnored && x.bucket !== 'RED_FLAG_REVIEW_FG' && x.flags.includes('NO_LABOR'))) {
     rfCards.push({
       tone: 'amber',
       title: `${f.name}${f.sku ? ' (' + f.sku + ')' : ''}`,
@@ -765,6 +1012,7 @@ function renderAuditTab() {
       desc: `BOM + sub-WIPs currently contain 0 Bakery/Packaging labor hours (cost ${fmtUsd(f.cascadedUnit)}). Verify if labor should be added.`,
       invId: f.id,
       bomId: f.bomId,
+      canIgnore: true,
     });
   }
 
@@ -777,7 +1025,10 @@ function renderAuditTab() {
       </div>
       <div class="rf-desc">${esc(c.desc)}</div>
       <div class="rf-foot">
-        <button type="button" class="btn-xs" data-inspect-id="${c.invId}">Inspect</button>
+        <div style="display:flex;gap:5px">
+          <button type="button" class="btn-xs" data-inspect-id="${c.invId}">Inspect</button>
+          ${c.canIgnore ? `<button type="button" class="btn-xs" data-toggle-ignore="${c.invId}" title="Hide experimental/inactive item from Margins &amp; Audit">Hide</button>` : ''}
+        </div>
         <div>
           <a class="ext-link" href="${wfEditUrl(c.invId)}" target="_blank" rel="noopener">Item ↗</a>
           ${c.bomId ? ` · <a class="ext-link" href="${wfBomUrl(c.bomId)}" target="_blank" rel="noopener">BOM ↗</a>` : ''}
@@ -791,17 +1042,15 @@ function renderAuditTab() {
     .filter((w) => auditWipFilter === 'all' || w.bucket !== 'ALIGNED_WIP')
     .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
 
-  document.getElementById('auditWipCount').textContent = `${model.kpis.staleWipCleanCount} clean to update`;
+  document.getElementById('auditWipCount').textContent = `${model.kpis.staleWipCleanCount} drifted`;
   document.getElementById('auditWipTbody').innerHTML = wipFiltered.map((w) => {
-    const staged = state.stagedChanges[w.id]?.stdCost != null;
-    const badge = w.bucket === 'UPDATE_WIP_CLEAN' ? '<span class="flag-pill fp-indigo">Clean Update</span>' :
+    const badge = w.bucket === 'UPDATE_WIP_CLEAN' ? '<span class="flag-pill fp-indigo">Drifted</span>' :
                   w.bucket === 'ALIGNED_WIP' ? '<span class="flag-pill fp-green">Aligned</span>' :
                   w.bucket === 'BLOCKED_HTTP_502_WIP' ? '<span class="flag-pill fp-red">HTTP 502</span>' :
                   w.bucket === 'NO_ACTIVE_BOM_WIP' ? '<span class="flag-pill fp-gray">No BOM</span>' :
                   '<span class="flag-pill fp-amber">Review</span>';
-    const canStage = w.bucket === 'UPDATE_WIP_CLEAN' || w.bucket === 'REVIEW_WIP';
     return `
-      <tr class="${staged ? 'row-staged' : ''}">
+      <tr>
         <td>
           <strong>${esc(w.name)}</strong>
           <span class="sub-val">${esc(w.uom)} · depth ${w.depth}${w.bomId ? ` · BOM #${w.bomId}` : ''}</span>
@@ -812,7 +1061,7 @@ function renderAuditTab() {
         <td class="num"><span class="${w.delta > 0 ? 'sub-val up' : w.delta < 0 ? 'sub-val down' : ''}">${fmtSignedUsd(w.delta, 4)}</span></td>
         <td class="num" title="${esc(w.usedInNames.join(', '))}">${w.usedInCount} BOMs</td>
         <td class="num">
-          ${canStage ? `<button type="button" class="btn-xs" data-stage-std="${w.id}" data-std-val="${w.proposedStd}">${staged ? '✓ Staged' : 'Stage'}</button>` : '<span class="muted">—</span>'}
+          <a class="ext-link" href="${wfEditUrl(w.id)}" target="_blank" rel="noopener">Open ↗</a>
         </td>
       </tr>
     `;
@@ -821,23 +1070,22 @@ function renderAuditTab() {
   // Phase 2 FGs table
   const fgFiltered = model.fgRows
     .filter((f) => {
+      if (f.isIgnored) return false;
       if (auditFgFilter === 'wipcascade') return Math.abs(f.deltaVs1Lvl) >= 0.05;
       if (auditFgFilter === 'drifted') return f.isStale || f.bucket === 'RED_FLAG_REVIEW_FG';
       return true;
     })
     .sort((a, b) => Math.abs(b.deltaVsStored) - Math.abs(a.deltaVsStored));
 
-  document.getElementById('auditFgCount').textContent = `${model.kpis.staleFgCleanCount} clean to update`;
+  document.getElementById('auditFgCount').textContent = `${model.kpis.staleFgCleanCount} drifted`;
   document.getElementById('auditFgTbody').innerHTML = fgFiltered.map((f) => {
-    const staged = state.stagedChanges[f.id]?.stdCost != null;
-    const badge = f.bucket === 'UPDATE_FG_CLEAN' ? '<span class="flag-pill fp-indigo">Clean Update</span>' :
+    const badge = f.bucket === 'UPDATE_FG_CLEAN' ? '<span class="flag-pill fp-indigo">Drifted</span>' :
                   f.bucket === 'ALIGNED_FG' ? '<span class="flag-pill fp-green">Aligned</span>' :
                   f.bucket === 'RED_FLAG_REVIEW_FG' ? '<span class="flag-pill fp-red">Red Flag</span>' :
                   f.bucket === 'AFFECTED_BY_502_WIP_FG' ? '<span class="flag-pill fp-amber">502 WIP</span>' :
                   '<span class="flag-pill fp-gray">No BOM</span>';
-    const canStage = f.bomId != null && Math.abs(f.deltaVsStored) >= 0.005;
     return `
-      <tr class="clickable ${staged ? 'row-staged' : ''}" data-fg-id="${f.id}">
+      <tr class="clickable" data-fg-id="${f.id}">
         <td>
           <div class="prod-name"><span>${esc(f.name)}</span>${f.sku ? `<span class="sku-tag">${esc(f.sku)}</span>` : ''}</div>
           ${f.staleWipNames.length ? `<span class="sub-val indigo">WIP cascade (${fmtSignedUsd(f.deltaVs1Lvl)}): ${esc(f.staleWipNames.slice(0, 2).join(', '))}</span>` : ''}
@@ -849,7 +1097,7 @@ function renderAuditTab() {
         <td class="num"><span class="${f.deltaVsStored > 0 ? 'sub-val up' : f.deltaVsStored < 0 ? 'sub-val down' : ''}">${fmtSignedUsd(f.deltaVsStored)}</span></td>
         <td class="num">${f.marginStored != null ? `${fmtPct(f.marginStored)} → <strong>${fmtPct(f.marginTrue)}</strong>` : '—'}</td>
         <td class="num" data-stop-drawer="1">
-          ${canStage ? `<button type="button" class="btn-xs" data-stage-std="${f.id}" data-std-val="${f.proposedStd}">${staged ? '✓ Staged' : 'Stage'}</button>` : '<span class="muted">—</span>'}
+          <a class="ext-link" href="${wfEditUrl(f.id)}" target="_blank" rel="noopener">Open ↗</a>
         </td>
       </tr>
     `;
@@ -857,7 +1105,7 @@ function renderAuditTab() {
 }
 
 /* ==========================================================================
-   TAB 3: WHAT-IF SIMULATOR
+   TAB: WHAT-IF SIMULATOR (READ-ONLY SANDBOX)
    ========================================================================== */
 
 function renderWhatIfTab() {
@@ -899,9 +1147,8 @@ function renderWhatIfTab() {
     </div>
   `).join('');
 
-  // Impact table
   const impacted = model.fgRows
-    .filter((f) => f.bomId && Math.abs(f.whatIfDelta) >= 0.005)
+    .filter((f) => !f.isIgnored && !isInactiveDraftFg(f) && f.bomId && Math.abs(f.whatIfDelta) >= 0.005)
     .sort((a, b) => Math.abs(b.whatIfDelta) - Math.abs(a.whatIfDelta));
 
   const sumLine = document.getElementById('simSummaryLine');
@@ -909,7 +1156,7 @@ function renderWhatIfTab() {
 
   if (!impacted.length) {
     sumLine.textContent = 'No simulated overrides active yet.';
-    tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">Adjust Labor rates or any Raw Material cost on the left to preview live BOM cascades across all 132 Finished Goods.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">Adjust Labor rates or any Raw Material cost on the left to preview live BOM cascades across all active Finished Goods.</td></tr>';
     return;
   }
 
@@ -925,7 +1172,7 @@ function renderWhatIfTab() {
     return `
       <tr class="clickable" data-fg-id="${f.id}">
         <td><strong>${esc(f.name)}</strong> ${f.sku ? `<span class="sku-tag">${esc(f.sku)}</span>` : ''}</td>
-        <td class="num">${refPrice > 0 ? fmtUsd(refPrice) : '—'}${f.stagedPrice != null ? '<span class="sub-val indigo">staged</span>' : ''}</td>
+        <td class="num">${refPrice > 0 ? fmtUsd(refPrice) : '—'}</td>
         <td class="num">${fmtUsd(f.cascadedUnit)}</td>
         <td class="num"><strong>${fmtUsd(f.whatIfUnit)}</strong></td>
         <td class="num"><span class="${f.whatIfDelta > 0 ? 'sub-val up' : 'sub-val down'}">${fmtSignedUsd(f.whatIfDelta)}</span></td>
@@ -937,7 +1184,7 @@ function renderWhatIfTab() {
 }
 
 /* ==========================================================================
-   TAB 4: WHERE-USED EXPLORER
+   TAB 3: WHERE-USED EXPLORER
    ========================================================================== */
 
 function renderWhereUsedTab() {
@@ -1143,6 +1390,7 @@ function renderSnapshotComparison() {
    ========================================================================== */
 
 function openDrawer(fgId) {
+  hideCostPopover();
   openDrawerFgId = Number(fgId);
   drawerExpandedNodes = new Set();
   renderDrawer(openDrawerFgId);
@@ -1233,9 +1481,16 @@ function renderDrawer(fgId) {
 
   const cost = f.whatIfUnit;
   const c = f.components;
+  const costShare = (v) => (cost > 0 ? `<span class="stat-pct">(${((v / cost) * 100).toFixed(1)}%)</span>` : '');
+  const woDiffTag = (f.wavgCost != null && cost > 0)
+    ? (() => {
+        const dp = ((f.wavgCost - cost) / cost) * 100;
+        const cls = dp > 5 ? 'pct-up' : dp < -5 ? 'pct-down' : '';
+        return `<span class="stat-pct ${cls}">(${dp >= 0 ? '+' : ''}${dp.toFixed(1)}%)</span>`;
+      })()
+    : '';
   const sliderInit = f.marginEffective != null ? Math.max(15, Math.min(75, Math.round(f.marginEffective))) : 45;
   const sliderPrice = priceForMargin(cost, sliderInit);
-  const availableAddAccounts = state.accounts.filter((a) => !a.isDefault && !f.customAccounts.some((ca) => ca.accountId === a.id));
   const tree = f.bomId ? buildBomTree(state.catalog, model, f.id) : null;
   const noteVal = state.notes?.[f.id] || '';
   const disabledAttr = prefs.editUnlocked ? '' : 'disabled';
@@ -1249,7 +1504,9 @@ function renderDrawer(fgId) {
         <a class="btn-xs" href="${wfEditUrl(f.id)}" target="_blank" rel="noopener">Edit in Wherefour ↗</a>
         ${f.bomId ? `<a class="btn-xs" href="${wfBomUrl(f.bomId)}" target="_blank" rel="noopener">Formula BOM #${f.bomId} ↗</a>` : ''}
       </div>
-      ${f.isStale && f.bomId ? `<button type="button" class="btn-xs" style="background:var(--accent-soft);color:var(--accent);border-color:var(--accent-border)" data-stage-std="${f.id}" data-std-val="${f.proposedStd}">${state.stagedChanges[f.id]?.stdCost != null ? '✓ Std Cost Staged' : `Stage Std Cost → ${fmtUsd(f.proposedStd)}`}</button>` : ''}
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn-xs" data-toggle-ignore="${f.id}">${f.isIgnored ? 'Restore Item' : 'Hide Item'}</button>
+      </div>
     </div>
 
     ${f.flags.length ? `
@@ -1270,7 +1527,6 @@ function renderDrawer(fgId) {
             <th class="num">Price</th>
             <th class="num">Profit</th>
             <th class="num">Margin</th>
-            <th class="num"></th>
           </tr>
         </thead>
         <tbody>
@@ -1281,50 +1537,28 @@ function renderDrawer(fgId) {
                   <span class="acct-dot" style="background:${esc(ae.color)}"></span>
                   ${esc(ae.accountName)}${ae.isDefault ? ' (Default)' : ''}
                 </span>
-                ${ae.isDefault ? '<span class="sub-val">Syncs to Wherefour Base Price</span>' : `<span class="sub-val">${fmtSignedUsd(ae.vsDefault)} vs USF</span>`}
+                ${ae.isDefault ? '<span class="sub-val">Synced from Wherefour Base Price</span>' : `<span class="sub-val">${fmtSignedUsd(ae.vsDefault)} vs USF</span>`}
               </td>
               <td class="num">
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  class="inline-input ${ae.isDefault && f.stagedPrice != null ? 'is-staged' : ''}"
-                  value="${ae.price > 0 ? ae.price.toFixed(2) : ''}"
-                  data-drawer-price="${f.id}"
-                  data-acct-id="${esc(ae.accountId)}"
-                  ${disabledAttr}
-                />
+                <strong class="num">${ae.price > 0 ? fmtUsd(ae.price) : '—'}</strong>
               </td>
               <td class="num"><strong>${ae.profit != null ? fmtSignedUsd(ae.profit) : '—'}</strong></td>
               <td class="num"><span class="margin-pill mp-${ae.band}">${fmtPct(ae.margin)}</span></td>
-              <td class="num">
-                ${!ae.isDefault && prefs.editUnlocked ? `<button type="button" class="btn-xs" data-remove-acct-price="${f.id}" data-acct-id="${esc(ae.accountId)}" title="Remove custom price (fall back to US Foods)">&times;</button>` : ''}
-              </td>
             </tr>
           `).join('')}
         </tbody>
       </table>
 
       ${f.tierOverrides.length ? `
-        <div class="sub-val" style="margin-top:7px">
-          Wherefour Settings Price Tier note: ${f.tierOverrides.map((t) => `${esc(t.tierName)} (${esc(t.text)})`).join(' · ')}
-        </div>` : ''}
-
-      ${prefs.editUnlocked && availableAddAccounts.length ? `
-        <div class="add-acct-row">
-          <select id="drawerAddAcctSel" class="select-sm">
-            ${availableAddAccounts.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')}
-          </select>
-          <input type="number" step="0.01" min="0" id="drawerAddAcctPrice" class="inline-input" style="width:88px" placeholder="Price $" />
-          <button type="button" class="btn-xs" id="btnDrawerAddAcctPrice">+ Add Account Price</button>
+        <div class="sub-val" style="margin-top:7px;white-space:normal;line-height:1.45">
+          Wherefour Price Tiers: ${f.tierOverrides.map((t) => `${esc(t.tierName)} (${esc(t.text)})`).join(' · ')}
         </div>` : ''}
 
       ${cost > 0 ? `
         <div class="slider-row">
-          <span style="font-size:12px;font-weight:700;white-space:nowrap">Target Margin:</span>
+          <span style="font-size:12px;font-weight:700;white-space:nowrap">What-If Margin:</span>
           <input type="range" id="drawerMarginSlider" min="15" max="75" step="1" value="${sliderInit}" />
           <strong class="num" id="drawerSliderOut" style="min-width:118px;text-align:right">${sliderInit}% &rarr; ${fmtUsd(sliderPrice)}</strong>
-          ${prefs.editUnlocked ? `<button type="button" class="btn-xs" id="btnApplySliderUsf">Set USF</button>` : ''}
         </div>` : ''}
     </div>
 
@@ -1335,35 +1569,17 @@ function renderDrawer(fgId) {
         <span>${f.yieldQty ? `Batch Yield: ${f.yieldQty} ${esc(f.resultUom)}` : 'No Active BOM'}</span>
       </h4>
       <div class="stat-row">
-        <div class="stat-mini"><span>Ingredients</span><strong>${fmtUsd(c.ingredients)}</strong></div>
-        <div class="stat-mini"><span>Packaging</span><strong>${fmtUsd(c.packaging)}</strong></div>
-        <div class="stat-mini"><span>Bakery Labor (${f.laborBakeryHrs.toFixed(2)}h)</span><strong>${fmtUsd(c.laborBakery)}</strong></div>
-        <div class="stat-mini"><span>Pkg Labor (${f.laborPackagingHrs.toFixed(2)}h)</span><strong>${fmtUsd(c.laborPackaging)}</strong></div>
+        <div class="stat-mini"><span>Ingredients</span><strong>${fmtUsd(c.ingredients)}${costShare(c.ingredients)}</strong></div>
+        <div class="stat-mini"><span>Packaging</span><strong>${fmtUsd(c.packaging)}${costShare(c.packaging)}</strong></div>
+        <div class="stat-mini"><span>Bakery Labor (${f.laborBakeryHrs.toFixed(2)}h)</span><strong>${fmtUsd(c.laborBakery)}${costShare(c.laborBakery)}</strong></div>
+        <div class="stat-mini"><span>Pkg Labor (${f.laborPackagingHrs.toFixed(2)}h)</span><strong>${fmtUsd(c.laborPackaging)}${costShare(c.laborPackaging)}</strong></div>
       </div>
       <div class="stat-row" style="margin-top:8px">
         <div class="stat-mini"><span>Stored WF Cost</span><strong>${fmtUsd(f.storedStd)}</strong></div>
         <div class="stat-mini"><span>WF 1-Lvl BOM</span><strong>${fmtUsd(f.wf1LvlUnit)}</strong></div>
         <div class="stat-mini"><span>True Cascaded</span><strong style="color:var(--accent)">${fmtUsd(f.cascadedUnit)}</strong></div>
-        <div class="stat-mini"><span>Actual WO Avg</span><strong>${f.wavgCost != null ? fmtUsd(f.wavgCost) : '—'}</strong></div>
+        <div class="stat-mini"><span>Actual WO Avg</span><strong>${f.wavgCost != null ? fmtUsd(f.wavgCost) + woDiffTag : '—'}</strong></div>
       </div>
-      ${f.lots.length ? `
-        <div style="margin-top:10px">
-          <div style="font-size:11.5px;font-weight:700;color:var(--fg-muted);margin-bottom:4px">Recent Work Order Stock Lots (Actual Batch Costs)</div>
-          <table class="data-table">
-            <thead><tr><th>Lot</th><th>Date</th><th class="num">Actual Unit</th><th class="num">On Hand</th><th>Status</th></tr></thead>
-            <tbody>
-              ${f.lots.map((l) => `
-                <tr>
-                  <td class="mono">${esc(l.lotCode)}</td>
-                  <td style="font-size:11.5px">${esc(l.date)}</td>
-                  <td class="num"><strong>${fmtUsd(l.unitCost)}</strong></td>
-                  <td class="num">${l.onHand}</td>
-                  <td><span class="flag-pill ${l.status === 'Active' ? 'fp-green' : 'fp-gray'}">${esc(l.status)}</span></td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>` : ''}
     </div>
 
     <!-- Section 3: Multi-Level BOM Explorer -->
@@ -1388,59 +1604,8 @@ function renderDrawer(fgId) {
 }
 
 /* ==========================================================================
-   MODALS: PUSH QUEUE, BRIDGE, SYNC, PIN, BULK FLOOR, ACCOUNTS
+   MODALS: BRIDGE, SYNC, PIN (STRICTLY READ-ONLY TOWARD WHEREFOUR)
    ========================================================================== */
-
-function openQueueModal() {
-  const plan = buildPushPlan(state.catalog, model, state.stagedChanges, state.settings);
-  const body = document.getElementById('queueModalBody');
-
-  if (!plan.allSteps.length) {
-    body.innerHTML = '<p class="muted">No staged Wherefour updates in the queue.</p>';
-  } else {
-    const renderPhase = (title, rows) => {
-      if (!rows.length) return '';
-      return `
-        <h3 style="margin:12px 0 6px;font-size:13px">${title} (${rows.length})</h3>
-        <table class="data-table">
-          <thead><tr><th>Item</th><th class="num">Std Cost</th><th class="num">Base Price (USF)</th><th class="num">Remove</th></tr></thead>
-          <tbody>
-            ${rows.map((s) => `
-              <tr>
-                <td><strong>${esc(s.name)}</strong> ${s.sku ? `<span class="sku-tag">${esc(s.sku)}</span>` : ''} <span class="sub-val">/inventory/${s.id}/edit</span></td>
-                <td class="num">${s.newStdCostStr != null ? `${fmtUsd(s.oldStdCost, s.phase === 1 ? 4 : 2)} → <strong>$${s.newStdCostStr}</strong>` : '<span class="muted">unchanged</span>'}</td>
-                <td class="num">${s.newBasePriceStr != null ? `${fmtUsd(s.oldBasePrice)} → <strong>$${s.newBasePriceStr}</strong>` : '<span class="muted">unchanged</span>'}</td>
-                <td class="num"><button type="button" class="btn-xs" data-unstage-id="${s.id}">&times;</button></td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      `;
-    };
-
-    body.innerHTML = `
-      <div style="background:#eef2ff;border:1px solid #c7d2fe;border-radius:9px;padding:10px 12px;font-size:12.5px;margin-bottom:10px">
-        <strong>${plan.allSteps.length} Wherefour items queued</strong> (${plan.phase1WipStd.length} Phase 1 WIPs → ${plan.phase2FgStd.length} Phase 2 FG Std Costs → ${plan.phase3FgPrice.length} Phase 3 FG Base Prices).
-        Each item is fetched fresh from <code>/inventory/{id}/edit</code>, updated with its Rails CSRF token preserving all untouched fields, and read back to verify.
-      </div>
-      ${renderPhase('Phase 1: WIP Standard Costs (4 decimals, topological order)', plan.phase1WipStd)}
-      ${renderPhase('Phase 2: Finished Goods Standard Costs (2 decimals)', plan.phase2FgStd)}
-      ${renderPhase('Phase 3: Finished Goods Base Prices — US Foods Default (2 decimals)', plan.phase3FgPrice)}
-      <div style="margin-top:14px;padding:11px 13px;background:#fef2f2;border:1px solid var(--red-bd);border-radius:9px">
-        <label class="toggle-inline">
-          <input type="checkbox" id="chkConfirmLiveWrite" />
-          <span><strong>I reviewed every row above and confirm writing ${plan.allSteps.length} updates to live Wherefour production.</strong></span>
-        </label>
-      </div>
-    `;
-  }
-
-  const pushBtn = document.getElementById('btnExecutePush');
-  pushBtn.disabled = !plan.allSteps.length || !bridge.connected;
-  pushBtn.title = bridge.connected ? 'Execute confirmed writes via Wherefour Bridge Extension' : 'Install/enable the Wherefour Companion Extension, or use Export Plan JSON';
-
-  document.getElementById('queueModal').hidden = false;
-}
 
 function openBridgeModal() {
   const body = document.getElementById('bridgeModalBody');
@@ -1450,27 +1615,26 @@ function openBridgeModal() {
 
   body.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
-      <strong>Companion Chromium Extension</strong>
+      <strong>Companion Chromium Extension (Read-Only)</strong>
       ${statusBadge}
     </div>
     <p class="muted" style="margin-top:0">
-      Authentic Gourmet&rsquo;s Wherefour plan uses browser session access (no REST API). Load the unpacked
-      <code>wherefour-bridge-extension</code> folder in Chromium (<code>chrome://extensions</code> &rarr; Developer Mode &rarr; Load Unpacked)
-      to enable 1-click Live Pull &amp; Confirmed Push using your logged-in Wherefour tab.
+      Pulls live inventory prices, standard costs, formulas, Price Tiers, and new Customer Orders from your logged-in Wherefour tab.
+      <strong>Read-only:</strong> this tool never writes to or modifies Wherefour.
     </p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0">
-      <button type="button" class="btn-primary" id="btnModalPullLive" ${bridge.connected ? '' : 'disabled'}>Pull Live Snapshot from Wherefour</button>
+      <button type="button" class="btn-primary" id="btnModalQuickRefresh" ${bridge.connected ? '' : 'disabled'}>&#9889; Quick Sync (~10s · Prices, Costs, Tiers &amp; Orders)</button>
+      <button type="button" class="btn-outline" id="btnModalPullLive" ${bridge.connected ? '' : 'disabled'}>Full Pull (~25s · Incl. All BOMs &amp; WO Avg)</button>
       <button type="button" class="btn-outline" id="btnModalCheckSession" ${bridge.connected ? '' : 'disabled'}>Check Wherefour Login</button>
     </div>
     <hr style="border:0;border-top:1px solid var(--border-card);margin:14px 0" />
-    <h3 style="margin:0 0 8px;font-size:13.5px">Zero-Extension Fallback (Works on Any Device)</h3>
+    <h3 style="margin:0 0 8px;font-size:13.5px">Import / Export</h3>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <label class="btn-outline file-btn">
         Import Snapshot JSON
         <input type="file" id="fileModalImport" accept=".json,application/json" hidden />
       </label>
       <button type="button" class="btn-outline" id="btnModalExportCsv">Export All-Accounts Margins CSV</button>
-      <button type="button" class="btn-outline" id="btnModalExportPlan">Export Staged Push Plan JSON</button>
     </div>
   `;
   document.getElementById('bridgeModal').hidden = false;
@@ -1489,7 +1653,7 @@ function openSyncModal() {
 }`;
   body.innerHTML = `
     <p class="muted" style="margin-top:0">
-      Syncs catalog snapshots, customer/account prices, staged changes, notes, and history across desktop &amp; phone via Firebase Realtime Database.
+      Syncs catalog snapshots, customer pricing, notes, and history across desktop &amp; phone via Firebase Realtime Database.
       Status: <strong>${esc(syncManager.statusMessage)}</strong>
     </p>
     <div style="display:flex;flex-direction:column;gap:9px;margin:12px 0">
@@ -1511,19 +1675,31 @@ function openSyncModal() {
         <pre class="code-block">${esc(rulesSnippet)}</pre>
       </div>` : ''}
     <hr style="border:0;border-top:1px solid var(--border-card);margin:14px 0" />
-    <h3 style="margin:0 0 8px;font-size:13.5px">Margin Thresholds &amp; Edit PIN</h3>
-    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
-      <label style="font-size:11.5px;font-weight:700">Red Under %
-        <input type="number" id="inpRedThresh" class="search-input" style="padding-left:10px;margin-top:3px" value="${state.settings.redThreshold}" />
-      </label>
-      <label style="font-size:11.5px;font-weight:700">Green From %
-        <input type="number" id="inpGreenThresh" class="search-input" style="padding-left:10px;margin-top:3px" value="${state.settings.yellowThreshold}" />
-      </label>
-      <label style="font-size:11.5px;font-weight:700">Edit PIN
-        <input type="text" id="inpEditPin" class="search-input" style="padding-left:10px;margin-top:3px" value="${esc(state.settings.editPin)}" />
-      </label>
-    </div>
-    <button type="button" class="btn-outline" id="btnSaveSettings" style="margin-top:9px">Save Thresholds &amp; PIN</button>
+    <h3 style="margin:0 0 8px;font-size:13.5px">Margin Thresholds &amp; Private Edit PIN</h3>
+    ${prefs.editUnlocked ? `
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <label style="font-size:11.5px;font-weight:700">Red Under %
+          <input type="number" id="inpRedThresh" class="search-input" style="padding-left:10px;margin-top:3px" value="${state.settings.redThreshold}" />
+        </label>
+        <label style="font-size:11.5px;font-weight:700">Green From %
+          <input type="number" id="inpGreenThresh" class="search-input" style="padding-left:10px;margin-top:3px" value="${state.settings.yellowThreshold}" />
+        </label>
+      </div>
+      <button type="button" class="btn-outline" id="btnSaveSettings" style="margin-top:9px">Save Thresholds</button>
+
+      <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border-card)">
+        <div style="font-size:12px;font-weight:700;margin-bottom:6px">
+          Change Edit PIN ${state.settings.editPinHash ? '<span class="flag-pill fp-green" style="margin-left:6px">Custom PIN Set</span>' : ''}
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <input type="password" inputmode="numeric" id="inpNewPin" class="search-input" style="padding-left:10px" placeholder="New PIN (4+ digits)" autocomplete="new-password" />
+          <input type="password" inputmode="numeric" id="inpConfirmPin" class="search-input" style="padding-left:10px" placeholder="Confirm new PIN" autocomplete="new-password" />
+        </div>
+        <button type="button" class="btn-primary" id="btnChangePin" style="margin-top:9px">Save New PIN</button>
+      </div>
+    ` : `
+      <p class="muted" style="margin:0">Unlock Edit Mode (Lock button in top right) to adjust margin thresholds or change your private PIN.</p>
+    `}
   `;
   document.getElementById('syncModal').hidden = false;
 }
@@ -1535,100 +1711,44 @@ function openPinModal() {
   setTimeout(() => document.getElementById('pinInput').focus(), 40);
 }
 
-function openFloorModal() {
-  if (!requireEditUnlocked()) return;
-  renderFloorModalBody(35);
-  document.getElementById('floorModal').hidden = false;
-}
-
-function renderFloorModalBody(targetFloorPct) {
-  floorPreviewRows = model.fgRows
-    .filter((f) => f.bomId && f.bucket !== 'RED_FLAG_REVIEW_FG' && f.effectivePrice > 0 && f.marginEffective != null && f.marginEffective < targetFloorPct)
-    .map((f) => {
-      const newPrice = priceForMargin(f.whatIfUnit, targetFloorPct);
-      return {
-        id: f.id,
-        name: f.name,
-        sku: f.sku,
-        curPrice: f.effectivePrice,
-        curMargin: f.marginEffective,
-        cost: f.whatIfUnit,
-        newPrice,
-        delta: newPrice - f.effectivePrice,
-      };
-    })
-    .filter((r) => r.newPrice != null && r.delta >= 0.01);
-
-  document.getElementById('floorModalBody').innerHTML = `
-    <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap">
-      <label style="font-weight:700">Target Minimum Margin (%):</label>
-      <input type="number" id="inpFloorPct" min="5" max="80" step="1" class="inline-input" style="width:76px" value="${targetFloorPct}" />
-      <span class="muted"><strong>${floorPreviewRows.length}</strong> US Foods items below ${targetFloorPct}%</span>
-    </div>
-    <table class="data-table">
-      <thead><tr><th>Finished Good</th><th class="num">True Cost</th><th class="num">Current Price</th><th class="num">Current Margin</th><th class="num">New Price</th><th class="num">&Delta; Price</th></tr></thead>
-      <tbody>
-        ${floorPreviewRows.length ? floorPreviewRows.map((r) => `
-          <tr>
-            <td><strong>${esc(r.name)}</strong> ${r.sku ? `<span class="sku-tag">${esc(r.sku)}</span>` : ''}</td>
-            <td class="num">${fmtUsd(r.cost)}</td>
-            <td class="num">${fmtUsd(r.curPrice)}</td>
-            <td class="num">${fmtPct(r.curMargin)}</td>
-            <td class="num"><strong>${fmtUsd(r.newPrice)}</strong></td>
-            <td class="num"><span class="sub-val indigo">${fmtSignedUsd(r.delta)}</span></td>
-          </tr>
-        `).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:18px">All priced items already meet this margin floor!</td></tr>'}
-      </tbody>
-    </table>
-  `;
-}
-
-function openAccountsModal() {
-  const body = document.getElementById('accountsModalBody');
-  const counts = {};
-  for (const fg of model.fgRows) {
-    for (const ca of fg.customAccounts) counts[ca.accountId] = (counts[ca.accountId] || 0) + 1;
-  }
-
-  body.innerHTML = `
-    <table class="data-table" style="margin-bottom:14px">
-      <thead><tr><th>Account</th><th>Role</th><th class="num">Custom Prices</th><th class="num">Action</th></tr></thead>
-      <tbody>
-        ${state.accounts.map((a) => `
-          <tr>
-            <td><span class="acct-badge"><span class="acct-dot" style="background:${esc(a.color)}"></span>${esc(a.name)}</span></td>
-            <td>${a.isDefault ? '<span class="flag-pill fp-indigo">Default · Wherefour Base Price</span>' : '<span class="muted">Individual margin calc</span>'}</td>
-            <td class="num">${a.isDefault ? model.kpis.pricedFgs : (counts[a.id] || 0)}</td>
-            <td class="num">
-              ${!a.isDefault && prefs.editUnlocked ? `<button type="button" class="btn-xs" data-del-account="${esc(a.id)}">Remove</button>` : '<span class="muted">—</span>'}
-            </td>
-          </tr>
-        `).join('')}
-      </tbody>
-    </table>
-    <form id="addAccountForm" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      <input type="text" id="inpNewAcctName" class="search-input" style="padding-left:10px;flex:1" placeholder="New customer/distributor name (e.g., Lunds &amp; Byerlys)" required />
-      <input type="color" id="inpNewAcctColor" value="#0d9488" style="width:36px;height:34px;border:1px solid var(--border-card);border-radius:7px;background:#fff;cursor:pointer" />
-      <button type="submit" class="btn-primary">Add Account</button>
-    </form>
-  `;
-  document.getElementById('accountsModal').hidden = false;
-}
-
 /* ==========================================================================
-   ACTIONS: LIVE PULL, CONFIRMED PUSH, IMPORT, INLINE EDITS
+   ACTIONS: LIVE READ-ONLY PULL & IMPORT
    ========================================================================== */
 
+async function runQuickRefresh() {
+  if (!requireEditUnlocked()) return;
+  if (!bridge.connected) {
+    openBridgeModal();
+    return;
+  }
+  const existingIds = Object.keys(state.catalog.items || {}).map(Number);
+  if (!existingIds.length) {
+    return runLivePull();
+  }
+  try {
+    handleBridgeProgress({ current: 2, total: 100, message: 'Quick Sync: refreshing prices, standard costs, Price Tiers & new orders…' });
+    const raw = await bridge.quickRefresh(existingIds, state.catalog.lastOrderId || null);
+    const merged = mergeQuickRefresh(state.catalog, raw);
+    applyCatalogUpdate(merged, 'Quick Sync from Wherefour', raw.recent_order_items || []);
+    toast('Quick Sync complete — prices, costs, Price Tiers & orders refreshed!', 'green');
+  } catch (err) {
+    toast('Quick Sync failed: ' + err.message, 'red');
+  } finally {
+    handleBridgeProgress({ done: true });
+  }
+}
+
 async function runLivePull() {
+  if (!requireEditUnlocked()) return;
   if (!bridge.connected) {
     openBridgeModal();
     return;
   }
   try {
-    handleBridgeProgress({ current: 1, total: 100, message: 'Connecting to Wherefour via Companion Extension…' });
-    const raw = await bridge.pullSnapshot();
-    applyImportedSnapshot(raw, 'Live Wherefour Pull');
-    toast('Live Wherefour snapshot imported & recalculated!', 'green');
+    handleBridgeProgress({ current: 1, total: 100, message: 'Full Pull (5x concurrent): connecting to Wherefour…' });
+    const raw = await bridge.pullSnapshot(state.catalog.lastOrderId || null);
+    applyImportedSnapshot(raw, 'Live Wherefour Full Pull');
+    toast('Full Wherefour pull imported & recalculated!', 'green');
   } catch (err) {
     toast('Pull failed: ' + err.message, 'red');
   } finally {
@@ -1636,152 +1756,80 @@ async function runLivePull() {
   }
 }
 
-function applyImportedSnapshot(raw, label = 'Imported Wherefour Snapshot') {
-  const newCatalog = normalizeCatalog(raw);
+function applyCatalogUpdate(newCatalog, label, recentOrderItems = []) {
+  const prevLastOrd = Number(state.catalog?.lastOrderId) || 0;
+  const nextLastOrd = Number(newCatalog.lastOrderId) || 0;
+  newCatalog.lastOrderId = Math.max(prevLastOrd, nextLastOrd) || null;
   state.catalog = newCatalog;
-  // Clear any staged changes that already match the newly pulled Wherefour values!
-  for (const [k, st] of Object.entries(state.stagedChanges || {})) {
-    const it = newCatalog.items[Number(k)];
-    if (!it) { delete state.stagedChanges[k]; continue; }
-    if (st.stdCost != null && Math.abs(st.stdCost - it.stdCost) < 0.005) delete st.stdCost;
-    if (st.basePrice != null && Math.abs(st.basePrice - it.basePrice) < 0.005) delete st.basePrice;
-    if (st.stdCost == null && st.basePrice == null) delete state.stagedChanges[k];
-  }
+
+  // Auto-sync all Wherefour Price Tiers, Customer tier attachments & incremental Customer Orders
+  const synced = syncAccountsFromWherefourTiers(
+    newCatalog,
+    state.accounts,
+    state.accountPrices,
+    state.accountCatalogs,
+    recentOrderItems
+  );
+  state.accounts = synced.accounts;
+  state.accountPrices = synced.accountPrices;
+  state.accountCatalogs = synced.accountCatalogs;
+  state.stagedChanges = {};
+
   recompute();
   const entry = buildHistoryEntry(newCatalog, model, label);
   state.history = [...(state.history || []).slice(-51), entry];
   commitSharedChange(true);
 }
 
-async function runConfirmedPush() {
-  const chk = document.getElementById('chkConfirmLiveWrite');
-  if (!chk || !chk.checked) {
-    toast('Please check the live-write confirmation box first.', 'red');
-    return;
-  }
-  const plan = buildPushPlan(state.catalog, model, state.stagedChanges, state.settings);
-  if (!plan.allSteps.length) return;
-  if (!bridge.connected) {
-    toast('Extension not connected — use Export Plan JSON instead.', 'red');
-    return;
-  }
-
-  document.getElementById('queueModal').hidden = true;
-  try {
-    handleBridgeProgress({ current: 1, total: plan.allSteps.length, message: `Pushing ${plan.allSteps.length} verified updates to Wherefour…` });
-    const result = await bridge.pushConfirmedPlan(plan);
-    const verified = result.verifiedCount || 0;
-    const failed = result.failedCount || 0;
-
-    // Apply verified values immediately into local catalog & unstage verified items
-    for (const r of result.results || []) {
-      if (r.verified && state.catalog.items[r.id]) {
-        if (r.newStdCost != null) {
-          state.catalog.items[r.id].stdCost = r.newStdCost;
-          state.catalog.items[r.id].stdCostRaw = r.newStdCostStr;
-        }
-        if (r.newBasePrice != null) {
-          state.catalog.items[r.id].basePrice = r.newBasePrice;
-          state.catalog.items[r.id].basePriceRaw = r.newBasePriceStr;
-        }
-        delete state.stagedChanges[r.id];
-      }
-    }
-
-    state.pushLogs = [
-      ...(state.pushLogs || []).slice(-39),
-      {
-        at: new Date().toISOString(),
-        summary: `Pushed ${plan.phase1WipStd.length} WIP + ${plan.phase2FgStd.length} FG std cost + ${plan.phase3FgPrice.length} base price`,
-        updatedCount: result.updatedCount || 0,
-        verifiedCount: verified,
-        failedCount: failed,
-      },
-    ];
-    recompute();
-    state.history = [...(state.history || []).slice(-51), buildHistoryEntry(state.catalog, model, `After Push (${verified} verified)`)];
-    commitSharedChange(true);
-    toast(`Wherefour Push complete: ${verified}/${plan.allSteps.length} verified${failed ? `, ${failed} failed` : ''}!`, failed ? 'red' : 'green');
-  } catch (err) {
-    toast('Wherefour Push failed: ' + err.message, 'red');
-  } finally {
-    handleBridgeProgress({ done: true });
-  }
+function applyImportedSnapshot(raw, label = 'Imported Wherefour Snapshot') {
+  applyCatalogUpdate(normalizeCatalog(raw), label, raw?.recent_order_items || []);
 }
 
-function setItemPriceForAccount(fgId, accountId, newPriceRaw) {
-  if (!requireEditUnlocked()) return;
-  const id = Number(fgId);
-  const it = state.catalog.items[id];
-  if (!it) return;
-  const val = roundTo(Number(newPriceRaw), 2);
-  if (val == null || val < 0) return;
-
-  if (accountId === model.defaultAccount.id) {
-    // Default account (US Foods) -> stages a Wherefour base_price update!
-    if (Math.abs(val - (it.basePrice || 0)) < 0.005) {
-      if (state.stagedChanges[id]) {
-        delete state.stagedChanges[id].basePrice;
-        if (state.stagedChanges[id].stdCost == null) delete state.stagedChanges[id];
-      }
-    } else {
-      state.stagedChanges[id] = { ...(state.stagedChanges[id] || {}), basePrice: val };
-    }
-  } else {
-    // Customer-specific price -> saved directly in accountPrices (same std cost, individual margin!)
-    if (!state.accountPrices[id]) state.accountPrices[id] = {};
-    if (val === 0) {
-      delete state.accountPrices[id][accountId];
-    } else {
-      state.accountPrices[id][accountId] = val;
-    }
-  }
-  commitSharedChange(true);
-}
-
-function toggleStageStdCost(invId, proposedVal) {
+function toggleIgnoreItem(invId) {
   if (!requireEditUnlocked()) return;
   const id = Number(invId);
-  if (state.stagedChanges[id]?.stdCost != null) {
-    delete state.stagedChanges[id].stdCost;
-    if (state.stagedChanges[id].basePrice == null) delete state.stagedChanges[id];
-  } else {
-    state.stagedChanges[id] = { ...(state.stagedChanges[id] || {}), stdCost: Number(proposedVal) };
-  }
+  const set = new Set((state.ignoredIds || []).map(Number));
+  const wasIgnored = set.has(id);
+  if (wasIgnored) set.delete(id);
+  else set.add(id);
+  state.ignoredIds = [...set];
   commitSharedChange(true);
-}
-
-function stageAllClean(kind = 'both') {
-  if (!requireEditUnlocked()) return;
-  let count = 0;
-  if (kind === 'both' || kind === 'wip') {
-    for (const w of model.wipRows) {
-      if (w.bucket === 'UPDATE_WIP_CLEAN' && w.proposedStd != null) {
-        state.stagedChanges[w.id] = { ...(state.stagedChanges[w.id] || {}), stdCost: w.proposedStd };
-        count++;
-      }
-    }
-  }
-  if (kind === 'both' || kind === 'fg') {
-    for (const f of model.fgRows) {
-      if (f.bucket === 'UPDATE_FG_CLEAN' && f.proposedStd != null) {
-        state.stagedChanges[f.id] = { ...(state.stagedChanges[f.id] || {}), stdCost: f.proposedStd };
-        count++;
-      }
-    }
-  }
-  commitSharedChange(true);
-  toast(`Staged ${count} clean standard cost updates (Red Flags & HTTP-502 skipped).`, 'green');
+  toast(wasIgnored ? 'Restored item to Margins & Audit.' : 'Hidden item from Margins & Audit (find under Hidden filter).');
 }
 
 function handleFileImport(file) {
   if (!file) return;
+  if (!requireEditUnlocked()) return;
   const reader = new FileReader();
   reader.onload = () => {
     try {
       const parsed = JSON.parse(String(reader.result));
-      // Full workbench bundle (e.g. local-seed-bundle.json or exported backup)
-      if (parsed && parsed.catalog && parsed.catalog.items && Array.isArray(parsed.accounts)) {
+      // Lightweight customer accounts / catalogs merge bundle (preserves live Wherefour catalog, BOMs, notes & history)
+      if (parsed && parsed.format === 'fg-margins-accounts-merge-v1') {
+        if (Array.isArray(parsed.accounts) && parsed.accounts.length) {
+          state.accounts = parsed.accounts;
+        }
+        if (parsed.accountCatalogs && typeof parsed.accountCatalogs === 'object') {
+          state.accountCatalogs = { ...(state.accountCatalogs || {}), ...parsed.accountCatalogs };
+        }
+        if (parsed.accountPrices && typeof parsed.accountPrices === 'object') {
+          state.accountPrices = parsed.accountPrices;
+        }
+        if (Array.isArray(parsed.ignoredIds)) {
+          state.ignoredIds = [...new Set([...(state.ignoredIds || []), ...parsed.ignoredIds.map(Number).filter(Number.isFinite)])];
+        }
+        if (Array.isArray(parsed.priceTiers) && state.catalog) {
+          state.catalog.priceTiers = parsed.priceTiers;
+        }
+        if (Array.isArray(parsed.customers) && state.catalog) {
+          state.catalog.customers = parsed.customers;
+        }
+        if (parsed.lastOrderId && state.catalog) {
+          state.catalog.lastOrderId = Math.max(Number(state.catalog.lastOrderId) || 0, Number(parsed.lastOrderId) || 0);
+        }
+        commitSharedChange(true);
+      } else if (parsed && parsed.catalog && parsed.catalog.items && Array.isArray(parsed.accounts)) {
+        // Full workbench bundle (e.g. local-seed-bundle.json or exported backup)
         const imported = createInitialStateFromSeed(parsed);
         state = {
           ...imported,
@@ -1805,22 +1853,29 @@ function handleFileImport(file) {
    ========================================================================== */
 
 function bindEvents() {
-  // Navigation tabs
-  document.getElementById('navTabs').addEventListener('click', (e) => {
+  // Navigation tabs (public + PIN-gated admin tabs)
+  const onNavClick = (e) => {
     const btn = e.target.closest('.nav-tab');
     if (!btn) return;
-    prefs.activeTab = btn.dataset.tab;
+    const tab = btn.dataset.tab;
+    if ((tab === 'audit' || tab === 'history') && !requireEditUnlocked()) return;
+    prefs.activeTab = tab;
     saveLocalPrefs(prefs);
     renderAll();
-  });
+  };
+  document.getElementById('navTabs').addEventListener('click', onNavClick);
+  document.getElementById('adminNavTabs')?.addEventListener('click', onNavClick);
 
   // Top bar utility buttons
-  document.getElementById('btnOpenQueue').addEventListener('click', openQueueModal);
+  document.getElementById('btnQuickPull').addEventListener('click', runQuickRefresh);
   document.getElementById('btnBridge').addEventListener('click', openBridgeModal);
   document.getElementById('btnSync').addEventListener('click', openSyncModal);
   document.getElementById('btnLock').addEventListener('click', () => {
     if (prefs.editUnlocked) {
       prefs.editUnlocked = false;
+      if (prefs.activeTab === 'audit' || prefs.activeTab === 'history') {
+        prefs.activeTab = 'margins';
+      }
       saveLocalPrefs(prefs);
       renderAll();
       toast('Locked back into View-only mode.');
@@ -1835,6 +1890,7 @@ function bindEvents() {
     if (!card) return;
     const act = card.dataset.kpiAction;
     if (act === 'audit') {
+      if (!prefs.editUnlocked) return;
       prefs.activeTab = 'audit';
     } else if (act === 'accounts') {
       prefs.activeTab = 'margins';
@@ -1856,12 +1912,6 @@ function bindEvents() {
     saveLocalPrefs(prefs);
     renderMarginsTab();
   });
-  document.getElementById('chkCustomOnly').addEventListener('change', (e) => {
-    prefs.customOnlyForAccount = e.target.checked;
-    saveLocalPrefs(prefs);
-    renderMarginsTab();
-  });
-  document.getElementById('btnManageAccounts').addEventListener('click', openAccountsModal);
 
   // Margins toolbar
   document.getElementById('marginsSearch').addEventListener('input', renderMarginsTab);
@@ -1886,58 +1936,47 @@ function bindEvents() {
     });
   });
 
-  document.getElementById('btnBulkFloor').addEventListener('click', openFloorModal);
   document.getElementById('btnExportCsv').addEventListener('click', () => {
     exportMarginsCsv(model, prefs.accountView);
     toast('Downloaded margins CSV.', 'green');
   });
   document.getElementById('btnPrint').addEventListener('click', () => window.print());
 
-  // Inline edits & row click inside Margins Table
+  // Hover chart popover & empty-state import inside Margins Table (main + collapsible inactive table)
   const marginsTbody = document.getElementById('marginsTbody');
-  marginsTbody.addEventListener('click', (e) => {
-    if (e.target.id === 'btnEmptyPull') runLivePull();
-  });
+  const inactiveTbody = document.getElementById('inactiveTbody');
+  const handleMixHover = (e) => {
+    const cell = e.target.closest('.mix-cell[data-mix-fg]');
+    if (cell) showCostPopover(cell.dataset.mixFg, cell);
+    else if (activePopoverFgId != null) hideCostPopover();
+  };
+
+  for (const tb of [marginsTbody, inactiveTbody]) {
+    if (!tb) continue;
+    tb.addEventListener('mouseover', handleMixHover);
+    tb.addEventListener('mouseleave', hideCostPopover);
+  }
   marginsTbody.addEventListener('change', (e) => {
     if (e.target.id === 'fileEmptyImport') {
       handleFileImport(e.target.files?.[0]);
       e.target.value = '';
-      return;
-    }
-    const priceIn = e.target.closest('input[data-inline-price]');
-    if (priceIn) {
-      setItemPriceForAccount(priceIn.dataset.inlinePrice, priceIn.dataset.acctId, priceIn.value);
-      return;
-    }
-    const targetIn = e.target.closest('input[data-inline-target]');
-    if (targetIn && targetIn.value !== '') {
-      const id = Number(targetIn.dataset.inlineTarget);
-      const fg = model.fgRows.find((x) => x.id === id);
-      const tPct = Number(targetIn.value);
-      if (fg && fg.whatIfUnit > 0 && Number.isFinite(tPct)) {
-        const calcPrice = priceForMargin(fg.whatIfUnit, tPct);
-        if (calcPrice != null) {
-          setItemPriceForAccount(id, targetIn.dataset.acctId, calcPrice);
-          toast(`Set ${fg.name} to ${fmtUsd(calcPrice)} for ${tPct}% margin.`, 'green');
-        }
-      }
     }
   });
+  window.addEventListener('scroll', hideCostPopover, { passive: true });
+  marginsTbody.addEventListener('click', (e) => {
+    if (e.target.id === 'btnEmptyPull') runLivePull();
+  });
+  document.getElementById('btnToggleInactive')?.addEventListener('click', () => {
+    showInactiveRows = !showInactiveRows;
+    renderMarginsTab();
+  });
 
-  // Global delegated click handlers for rows, stage buttons, drawer controls, modals
+  // Global delegated click handlers for rows, drawer controls, and modals
   document.addEventListener('click', (e) => {
     // Close modal button
     const closeM = e.target.closest('[data-close-modal]');
     if (closeM) {
       document.getElementById(closeM.dataset.closeModal).hidden = true;
-      return;
-    }
-
-    // Stage std cost button
-    const stageBtn = e.target.closest('[data-stage-std]');
-    if (stageBtn) {
-      e.stopPropagation();
-      toggleStageStdCost(stageBtn.dataset.stageStd, stageBtn.dataset.stdVal);
       return;
     }
 
@@ -1950,6 +1989,14 @@ function bindEvents() {
       return;
     }
 
+    // Ignore / Restore experimental item toggle
+    const ignBtn = e.target.closest('[data-toggle-ignore]');
+    if (ignBtn) {
+      e.stopPropagation();
+      toggleIgnoreItem(ignBtn.dataset.toggleIgnore);
+      return;
+    }
+
     // Toggle BOM tree node inside drawer
     const bomTog = e.target.closest('[data-toggle-bom-node]');
     if (bomTog) {
@@ -1957,42 +2004,6 @@ function bindEvents() {
       if (drawerExpandedNodes.has(nid)) drawerExpandedNodes.delete(nid);
       else drawerExpandedNodes.add(nid);
       if (openDrawerFgId != null) renderDrawer(openDrawerFgId);
-      return;
-    }
-
-    // Remove custom account price in drawer
-    const remAccP = e.target.closest('[data-remove-acct-price]');
-    if (remAccP) {
-      if (!requireEditUnlocked()) return;
-      const fid = Number(remAccP.dataset.removeAcctPrice);
-      const aid = remAccP.dataset.acctId;
-      if (state.accountPrices[fid]) {
-        delete state.accountPrices[fid][aid];
-        commitSharedChange(true);
-      }
-      return;
-    }
-
-    // Unstage item from Queue modal
-    const unstageBtn = e.target.closest('[data-unstage-id]');
-    if (unstageBtn) {
-      delete state.stagedChanges[Number(unstageBtn.dataset.unstageId)];
-      commitSharedChange(true);
-      openQueueModal();
-      return;
-    }
-
-    // Remove custom account from Accounts modal
-    const delAcc = e.target.closest('[data-del-account]');
-    if (delAcc) {
-      const aid = delAcc.dataset.delAccount;
-      state.accounts = state.accounts.filter((a) => a.id !== aid);
-      for (const fid of Object.keys(state.accountPrices || {})) {
-        delete state.accountPrices[fid][aid];
-      }
-      if (prefs.accountView === aid) prefs.accountView = DEFAULT_ACCOUNT_ID;
-      commitSharedChange(true);
-      openAccountsModal();
       return;
     }
 
@@ -2017,11 +2028,6 @@ function bindEvents() {
   document.getElementById('btnCloseDrawer').addEventListener('click', closeDrawer);
   document.getElementById('drawerBackdrop').addEventListener('click', closeDrawer);
   document.getElementById('drawerBody').addEventListener('change', (e) => {
-    const pIn = e.target.closest('input[data-drawer-price]');
-    if (pIn) {
-      setItemPriceForAccount(pIn.dataset.drawerPrice, pIn.dataset.acctId, pIn.value);
-      return;
-    }
     if (e.target.id === 'drawerNoteInput' && openDrawerFgId != null) {
       if (!requireEditUnlocked()) return;
       state.notes[openDrawerFgId] = e.target.value;
@@ -2036,34 +2042,8 @@ function bindEvents() {
       document.getElementById('drawerSliderOut').textContent = `${pct}% → ${fmtUsd(p)}`;
     }
   });
-  document.getElementById('drawerBody').addEventListener('click', (e) => {
-    if (e.target.id === 'btnApplySliderUsf' && openDrawerFgId != null) {
-      const f = model.fgRows.find((x) => x.id === openDrawerFgId);
-      const pct = Number(document.getElementById('drawerMarginSlider').value);
-      const p = priceForMargin(f.whatIfUnit, pct);
-      if (p != null) {
-        setItemPriceForAccount(f.id, model.defaultAccount.id, p);
-        toast(`Staged US Foods price ${fmtUsd(p)} (${pct}% margin).`, 'green');
-      }
-    }
-    if (e.target.id === 'btnDrawerAddAcctPrice' && openDrawerFgId != null) {
-      if (!requireEditUnlocked()) return;
-      const sel = document.getElementById('drawerAddAcctSel');
-      const pin = document.getElementById('drawerAddAcctPrice');
-      const val = Number(pin.value);
-      if (!sel.value || !(val > 0)) {
-        toast('Enter a valid price greater than $0.', 'red');
-        return;
-      }
-      setItemPriceForAccount(openDrawerFgId, sel.value, val);
-      toast('Added custom account price!', 'green');
-    }
-  });
 
-  // Cost Audit buttons & filters
-  document.getElementById('btnStageAllClean').addEventListener('click', () => stageAllClean('both'));
-  document.getElementById('btnStageCleanWips').addEventListener('click', () => stageAllClean('wip'));
-  document.getElementById('btnStageCleanFgs').addEventListener('click', () => stageAllClean('fg'));
+  // Cost Audit filters
   document.getElementById('auditWipFilter').addEventListener('click', (e) => {
     const b = e.target.closest('.fpill');
     if (!b) return;
@@ -2079,7 +2059,7 @@ function bindEvents() {
     renderAuditTab();
   });
 
-  // What-If Simulator events
+  // What-If Simulator events (read-only preview only — zero Wherefour writes)
   document.getElementById('panel-whatif').addEventListener('change', (e) => {
     const inp = e.target.closest('input[data-sim-id]');
     if (!inp) return;
@@ -2135,21 +2115,6 @@ function bindEvents() {
     saveLocalPrefs(prefs);
     renderAll();
   });
-  document.getElementById('btnSimHoldMargins').addEventListener('click', () => {
-    if (!requireEditUnlocked()) return;
-    let cnt = 0;
-    for (const f of model.fgRows) {
-      if (f.bomId && f.basePrice > 0 && f.whatIfDelta > 0.01 && f.marginTrue != null && f.marginTrue > 0) {
-        const p = priceForMargin(f.whatIfUnit, f.marginTrue);
-        if (p != null && p > f.basePrice) {
-          state.stagedChanges[f.id] = { ...(state.stagedChanges[f.id] || {}), basePrice: p };
-          cnt++;
-        }
-      }
-    }
-    commitSharedChange(true);
-    toast(`Staged ${cnt} US Foods price updates to hold current margins under simulation.`, 'green');
-  });
 
   // Where-Used events
   document.getElementById('whereUsedSearch').addEventListener('input', renderWhereUsedTab);
@@ -2177,23 +2142,12 @@ function bindEvents() {
   document.getElementById('selCompareFrom').addEventListener('change', renderSnapshotComparison);
   document.getElementById('selCompareTo').addEventListener('change', renderSnapshotComparison);
 
-  // Queue Modal events
-  document.getElementById('btnClearQueue').addEventListener('click', () => {
-    state.stagedChanges = {};
-    commitSharedChange(true);
-    document.getElementById('queueModal').hidden = true;
-    toast('Cleared staged Wherefour queue.');
-  });
-  document.getElementById('btnDownloadPlan').addEventListener('click', () => {
-    const plan = buildPushPlan(state.catalog, model, state.stagedChanges, state.settings);
-    exportPushPlanJson(plan);
-    toast('Exported wherefour-update-plan.json (ready for Antigravity /browser).', 'green');
-  });
-  document.getElementById('btnExecutePush').addEventListener('click', runConfirmedPush);
-
   // Bridge Modal delegated events
   document.getElementById('bridgeModalBody').addEventListener('click', async (e) => {
-    if (e.target.id === 'btnModalPullLive') {
+    if (e.target.id === 'btnModalQuickRefresh') {
+      document.getElementById('bridgeModal').hidden = true;
+      runQuickRefresh();
+    } else if (e.target.id === 'btnModalPullLive') {
       document.getElementById('bridgeModal').hidden = true;
       runLivePull();
     } else if (e.target.id === 'btnModalCheckSession') {
@@ -2207,10 +2161,6 @@ function bindEvents() {
     } else if (e.target.id === 'btnModalExportCsv') {
       exportMarginsCsv(model, 'all');
       toast('Exported All-Accounts Margins CSV.', 'green');
-    } else if (e.target.id === 'btnModalExportPlan') {
-      const plan = buildPushPlan(state.catalog, model, state.stagedChanges, state.settings);
-      exportPushPlanJson(plan);
-      toast('Exported Staged Push Plan JSON.', 'green');
     }
   });
   document.getElementById('bridgeModalBody').addEventListener('change', (e) => {
@@ -2239,66 +2189,41 @@ function bindEvents() {
       if (!requireEditUnlocked()) return;
       state.settings.redThreshold = Number(document.getElementById('inpRedThresh').value) || 30;
       state.settings.yellowThreshold = Number(document.getElementById('inpGreenThresh').value) || 45;
-      state.settings.editPin = (document.getElementById('inpEditPin').value || '5313').trim();
       commitSharedChange(true);
-      toast('Saved thresholds & PIN!', 'green');
+      toast('Saved margin thresholds!', 'green');
+    } else if (e.target.id === 'btnChangePin') {
+      if (!requireEditUnlocked()) return;
+      const p1 = (document.getElementById('inpNewPin')?.value || '').trim();
+      const p2 = (document.getElementById('inpConfirmPin')?.value || '').trim();
+      if (p1.length < 4) {
+        toast('New PIN must be at least 4 characters.', 'red');
+        return;
+      }
+      if (p1 !== p2) {
+        toast('PINs do not match — please re-enter.', 'red');
+        return;
+      }
+      state.settings.editPinHash = await hashPin(p1);
+      delete state.settings.editPin;
+      commitSharedChange(true);
+      openSyncModal();
+      toast('Private PIN updated & synced across devices!', 'green');
     }
   });
 
   // PIN Form
-  document.getElementById('pinForm').addEventListener('submit', (e) => {
+  document.getElementById('pinForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const entered = document.getElementById('pinInput').value.trim();
-    if (entered === String(state.settings.editPin || '5313')) {
+    if (await verifyPin(entered)) {
       prefs.editUnlocked = true;
       saveLocalPrefs(prefs);
       document.getElementById('pinModal').hidden = true;
       renderAll();
-      toast('Edit mode unlocked!', 'green');
+      toast('Admin mode unlocked!', 'green');
     } else {
       document.getElementById('pinError').hidden = false;
     }
-  });
-
-  // Bulk Floor Modal
-  document.getElementById('floorModalBody').addEventListener('change', (e) => {
-    if (e.target.id === 'inpFloorPct') {
-      renderFloorModalBody(Math.max(5, Math.min(80, Number(e.target.value) || 35)));
-    }
-  });
-  document.getElementById('btnApplyFloor').addEventListener('click', () => {
-    for (const r of floorPreviewRows) {
-      state.stagedChanges[r.id] = { ...(state.stagedChanges[r.id] || {}), basePrice: r.newPrice };
-    }
-    commitSharedChange(true);
-    document.getElementById('floorModal').hidden = true;
-    toast(`Staged ${floorPreviewRows.length} US Foods price updates to meet margin floor.`, 'green');
-  });
-
-  // Add Account Form
-  document.getElementById('accountsModalBody').addEventListener('submit', (e) => {
-    if (e.target.id !== 'addAccountForm') return;
-    e.preventDefault();
-    if (!requireEditUnlocked()) return;
-    const name = document.getElementById('inpNewAcctName').value.trim();
-    const color = document.getElementById('inpNewAcctColor').value || '#0d9488';
-    if (!name) return;
-    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20) || ('acct-' + Date.now().toString(36));
-    if (state.accounts.some((a) => a.id === slug)) {
-      toast('An account with that name already exists.', 'red');
-      return;
-    }
-    state.accounts.push({
-      id: slug,
-      name,
-      shortName: name.length > 12 ? name.slice(0, 11) + '…' : name,
-      isDefault: false,
-      color,
-      wfTierId: null,
-    });
-    commitSharedChange(true);
-    openAccountsModal();
-    toast(`Added account "${name}"!`, 'green');
   });
 
   // Escape closes drawer or open modals

@@ -28,10 +28,14 @@ export function createEmptyState() {
       boms: {},
       details: {},
       priceTiers: [],
+      customers: [],
+      lastOrderId: null,
       errors: [],
     },
     accounts: structuredClone(DEFAULT_ACCOUNTS),
     accountPrices: {},
+    accountCatalogs: {},
+    ignoredIds: [],
     stagedChanges: {},
     notes: {},
     settings: { ...DEFAULT_SETTINGS },
@@ -59,11 +63,13 @@ export function createInitialStateFromSeed(seedBundle) {
     ? seedBundle.accounts
     : structuredClone(DEFAULT_ACCOUNTS);
   const accountPrices = seedBundle.accountPrices || extractSeedAccountPrices(catalog, accounts);
+  const accountCatalogs = seedBundle.accountCatalogs || {};
+  const ignoredIds = Array.isArray(seedBundle.ignoredIds) ? seedBundle.ignoredIds.map(Number).filter(Number.isFinite) : [];
   const settings = { ...DEFAULT_SETTINGS, ...(seedBundle.settings || {}) };
 
   let history = Array.isArray(seedBundle.history) ? seedBundle.history : [];
   if (!history.length && Object.keys(catalog.items).length > 0) {
-    const model = computeModel(catalog, { accounts, accountPrices, settings });
+    const model = computeModel(catalog, { accounts, accountPrices, accountCatalogs, ignoredIds, settings });
     history = [buildHistoryEntry(catalog, model, 'Initial Wherefour Snapshot')];
   }
 
@@ -72,6 +78,8 @@ export function createInitialStateFromSeed(seedBundle) {
     catalog,
     accounts,
     accountPrices,
+    accountCatalogs,
+    ignoredIds,
     stagedChanges: seedBundle.stagedChanges || {},
     notes: seedBundle.notes || {},
     settings,
@@ -91,6 +99,8 @@ export function loadLocalState() {
       catalog: normalizeCatalog(parsed.catalog),
       accounts: Array.isArray(parsed.accounts) && parsed.accounts.length ? parsed.accounts : structuredClone(DEFAULT_ACCOUNTS),
       accountPrices: parsed.accountPrices || {},
+      accountCatalogs: parsed.accountCatalogs || {},
+      ignoredIds: Array.isArray(parsed.ignoredIds) ? parsed.ignoredIds.map(Number).filter(Number.isFinite) : [],
       stagedChanges: parsed.stagedChanges || {},
       notes: parsed.notes || {},
       settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
@@ -115,12 +125,11 @@ export function loadLocalPrefs() {
   const defaults = {
     editUnlocked: false,
     activeTab: 'margins',
-    accountView: 'usf',
+    accountView: 'all',
     marginFilter: 'all',
     sortBy: 'margin',
     sortDir: 'asc',
     showUnpriced: true,
-    customOnlyForAccount: false,
   };
   try {
     const raw = localStorage.getItem(LOCAL_PREFS_KEY);

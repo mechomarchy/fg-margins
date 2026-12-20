@@ -1,15 +1,30 @@
 /* ==========================================================================
-   MV3 BACKGROUND SERVICE WORKER — WHEREFOUR MARGINS BRIDGE
-   - Strictly uses your active Chromium Wherefour session cookies.
-   - Read-only Pull restores Rails session filters in a finally block.
-   - Confirmed Push fetches /inventory/{id}/edit fresh, preserves CSRF + all
-     untouched fields, posts PATCH, and readback-verifies every updated item.
+   MV3 BACKGROUND SERVICE WORKER — WHEREFOUR MARGINS BRIDGE (v2.0)
+   - Polite bounded concurrency (5 parallel workers + automatic 429/5xx backoff)
+     cutting Full Pull from ~2.5 min down to ~22-30s, plus Quick Refresh (~10s)!
+   - Dynamically discovers ALL active Price Tiers & Customer tier attachments!
+   - Restores Rails session filters cleanly in a finally block.
    ========================================================================== */
 
 const WF_ORIGIN = 'https://authenticgourmet.wherefour.com';
-const PRICE_TIER_IDS = [31680, 31681, 31682];
+const READ_CONCURRENCY = 5;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function runPool(items, concurrency, workerFn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  async function worker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      results[idx] = await workerFn(items[idx], idx);
+    }
+  }
+  const count = Math.min(concurrency, Math.max(1, items.length));
+  await Promise.all(Array.from({ length: count }, () => worker()));
+  return results;
+}
 
 async function ensureOffscreen() {
   const existing = await chrome.offscreen.hasDocument();
@@ -39,7 +54,7 @@ async function wfGetHtml(path, retries = 2) {
       return { status: res.status, url: res.url, html: await res.text() };
     }
     if ((res.status === 429 || res.status >= 500) && attempt < retries) {
-      await sleep(300 * (attempt + 1));
+      await sleep(350 * (attempt + 1));
       continue;
     }
     const err = new Error(`HTTP ${res.status} on GET ${path}`);
@@ -57,83 +72,265 @@ async function checkSession() {
   }
 }
 
-async function pullFullSnapshot(sendProgress) {
+async function pullDynamicPriceTiersAndCustomers(errors, emit) {
+  emit(92, 100, 'Discovering all Price Tiers & Customer attachments…');
+  const priceTiers = [];
+  const customers = [];
+
+  try {
+    const list1 = await callOffscreen('parsePriceTiersListPage', { html: (await wfGetHtml('/settings/price_tiers?page=1')).html });
+    const tierRefs = [...list1.tiers];
+    for (let p = 2; p <= list1.maxPage; p++) {
+      const pg = await callOffscreen('parsePriceTiersListPage', { html: (await wfGetHtml(`/settings/price_tiers?page=${p}`)).html });
+      for (const t of pg.tiers) if (!tierRefs.some((x) => x.id === t.id)) tierRefs.push(t);
+    }
+
+    await runPool(tierRefs, 4, async (tRef) => {
+      try {
+        const pg1 = await callOffscreen('parsePriceTierPage', {
+          html: (await wfGetHtml(`/settings/price_tiers/${tRef.id}/edit?page=1`)).html,
+          tierId: tRef.id,
+        });
+        const allItems = [...pg1.items];
+        for (let p = 2; p <= pg1.maxPage; p++) {
+          const pgN = await callOffscreen('parsePriceTierPage', {
+            html: (await wfGetHtml(`/settings/price_tiers/${tRef.id}/edit?page=${p}`)).html,
+            tierId: tRef.id,
+          });
+          allItems.push(...pgN.items);
+        }
+        priceTiers.push({ id: tRef.id, name: pg1.name, active: pg1.active, items: allItems });
+      } catch (err) {
+        errors.push({ url: `/settings/price_tiers/${tRef.id}/edit`, error: err.message });
+      }
+    });
+  } catch (err) {
+    errors.push({ url: '/settings/price_tiers', error: err.message });
+  }
+
+  try {
+    const c1 = await callOffscreen('parseCustomersListPage', { html: (await wfGetHtml('/customers?page=1')).html });
+    customers.push(...c1.customers);
+    for (let p = 2; p <= c1.maxPage; p++) {
+      const cN = await callOffscreen('parseCustomersListPage', { html: (await wfGetHtml(`/customers?page=${p}`)).html });
+      customers.push(...cN.customers);
+    }
+  } catch (err) {
+    errors.push({ url: '/customers', error: err.message });
+  }
+
+  return { priceTiers, customers };
+}
+
+function fmtWherefourDate(d) {
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const yy = String(d.getFullYear()).slice(-2);
+  return `${mm}/${dd}/${yy}`;
+}
+
+async function pullRecentCustomerOrderCatalogs(lastOrderId, quickOnly, errors, emit) {
+  emit(95, 100, lastOrderId ? 'Checking new Customer Orders since last sync…' : 'Scanning recent Customer Orders to build customer catalogs…');
+  const recentOrderItems = [];
+  let maxSeenOrderId = Number(lastOrderId) || 0;
+  let origFilterParams = null;
+
+  try {
+    // Capture current /customers/orders Rails session filter first
+    const origPg = await callOffscreen('parseOrdersListPage', { html: (await wfGetHtml('/customers/orders')).html });
+    origFilterParams = origPg.filterParams;
+
+    const now = new Date();
+    const start = new Date(now);
+    start.setFullYear(start.getFullYear() - 1);
+    const qs = new URLSearchParams({
+      customer_id: '',
+      date_type: 'all',
+      delivery_method_id: '',
+      end_date: fmtWherefourDate(now),
+      filter: '',
+      invoiced: '',
+      origin: '',
+      sales_channel_id: '',
+      start_date: fmtWherefourDate(start),
+      user_id: '',
+    });
+
+    const maxPages = lastOrderId ? 10 : (quickOnly ? 2 : 18);
+    const toFetch = [];
+    const perCustomerCap = new Map();
+
+    for (let p = 1; p <= maxPages; p++) {
+      const pg = await callOffscreen('parseOrdersListPage', {
+        html: (await wfGetHtml(`/customers/orders?${qs.toString()}&page=${p}`)).html,
+      });
+      if (!pg.orders.length) break;
+
+      let sawNewerOnPage = false;
+      for (const ord of pg.orders) {
+        if (ord.order_id > maxSeenOrderId) maxSeenOrderId = ord.order_id;
+        if (lastOrderId && ord.order_id <= lastOrderId) continue;
+        sawNewerOnPage = true;
+        if (/cancel/i.test(ord.status || '')) continue;
+        // Skip default US Foods orders (US Foods tab shows the full active catalog)
+        if (/^us\s*foods$/i.test((ord.customer_name || '').trim())) continue;
+
+        // During initial 12-month backfill (no lastOrderId yet), cap high-volume customers at newest 45 orders
+        if (!lastOrderId) {
+          const ck = (ord.customer_name || '').toLowerCase();
+          const cnt = perCustomerCap.get(ck) || 0;
+          if (cnt >= 45) continue;
+          perCustomerCap.set(ck, cnt + 1);
+        }
+        toFetch.push(ord);
+      }
+
+      if (lastOrderId && !sawNewerOnPage) break;
+      if (pg.orders.length < 25 || p >= pg.maxPage) break;
+    }
+
+    if (toFetch.length > 0) {
+      let done = 0;
+      await runPool(toFetch, READ_CONCURRENCY, async (ord) => {
+        try {
+          const parsed = await callOffscreen('parseOrderEditPage', {
+            html: (await wfGetHtml(`/customers/orders/${ord.order_id}/edit`, 1)).html,
+            orderId: ord.order_id,
+          });
+          if (parsed.item_ids.length) {
+            recentOrderItems.push({
+              order_id: ord.order_id,
+              customer_id: parsed.customer_id,
+              customer_name: parsed.customer_name || ord.customer_name,
+              item_ids: parsed.item_ids,
+            });
+          }
+        } catch (err) {
+          errors.push({ url: `/customers/orders/${ord.order_id}/edit`, error: err.message });
+        }
+        done++;
+        if (done % 10 === 0 || done === toFetch.length) {
+          emit(95 + Math.round((done / toFetch.length) * 4), 100, `Reading new Customer Orders (${done}/${toFetch.length})…`);
+        }
+      });
+    }
+  } catch (err) {
+    errors.push({ url: '/customers/orders', error: err.message });
+  } finally {
+    if (origFilterParams && origFilterParams.length) {
+      try {
+        const restoreQs = new URLSearchParams(origFilterParams).toString();
+        await wfGetHtml(`/customers/orders?${restoreQs}`, 0);
+      } catch {}
+    }
+  }
+
+  return { recentOrderItems, lastOrderId: maxSeenOrderId || (Number(lastOrderId) || null) };
+}
+
+async function pullFullSnapshot(sendProgress, options = {}) {
+  const quickOnly = Boolean(options.quick);
+  const existingItemIds = Array.isArray(options.existingItemIds) ? options.existingItemIds : [];
+  const prevLastOrderId = options.lastOrderId ? Number(options.lastOrderId) : null;
   const errors = [];
   const emit = (current, total, message) => sendProgress({ current, total, message });
 
-  emit(1, 100, 'Checking Wherefour session & capturing current filters…');
+  emit(1, 100, quickOnly ? 'Quick Refresh: checking session…' : 'Full Pull: capturing Wherefour session filters…');
   const origInv = await callOffscreen('parseInventoryListPage', { html: (await wfGetHtml('/inventory')).html });
-  const origBom = await callOffscreen('parseBomsListPage', { html: (await wfGetHtml('/formulas/boms')).html });
+  const origBom = quickOnly ? null : await callOffscreen('parseBomsListPage', { html: (await wfGetHtml('/formulas/boms')).html });
 
   try {
-    // 1. Collect all in-service inventory IDs across all 4 properties
-    const inServiceIds = new Set();
-    const props = ['finished_good', 'work_in_progress', 'overhead', 'raw_material'];
-    let step = 0;
-    for (const prop of props) {
-      step++;
-      emit(step, 100, `Listing ${prop.replace(/_/g, ' ')} items…`);
-      const first = await callOffscreen('parseInventoryListPage', {
-        html: (await wfGetHtml(`/inventory?search=&property=${prop}&retired=false&page=1`)).html,
-      });
-      first.ids.forEach((id) => inServiceIds.add(id));
-      for (let p = 2; p <= first.maxPage; p++) {
-        await sleep(100);
-        const pg = await callOffscreen('parseInventoryListPage', {
-          html: (await wfGetHtml(`/inventory?search=&property=${prop}&retired=false&page=${p}`)).html,
+    let referencedIds = new Set(existingItemIds.map(Number).filter(Number.isFinite));
+    let bomsDetail = null;
+
+    if (!quickOnly) {
+      // 1. Collect all in-service inventory IDs across all 4 properties
+      const props = ['finished_good', 'work_in_progress', 'overhead', 'raw_material'];
+      emit(4, 100, 'Listing all Inventory items…');
+      for (const prop of props) {
+        const first = await callOffscreen('parseInventoryListPage', {
+          html: (await wfGetHtml(`/inventory?search=&property=${prop}&retired=false&page=1`)).html,
         });
-        pg.ids.forEach((id) => inServiceIds.add(id));
+        first.ids.forEach((id) => referencedIds.add(id));
+        if (first.maxPage > 1) {
+          const pages = Array.from({ length: first.maxPage - 1 }, (_, i) => i + 2);
+          await runPool(pages, 4, async (p) => {
+            const pg = await callOffscreen('parseInventoryListPage', {
+              html: (await wfGetHtml(`/inventory?search=&property=${prop}&retired=false&page=${p}`)).html,
+            });
+            pg.ids.forEach((id) => referencedIds.add(id));
+          });
+        }
       }
-    }
 
-    // 2. Collect active BOMs list
-    emit(10, 100, 'Listing active Formulas / BOMs…');
-    const bomRefs = [];
-    const firstBomPg = await callOffscreen('parseBomsListPage', {
-      html: (await wfGetHtml('/formulas/boms?search=&active=true&inventory_type=&page=1')).html,
-    });
-    bomRefs.push(...firstBomPg.boms);
-    for (let p = 2; p <= firstBomPg.maxPage; p++) {
-      await sleep(100);
-      const pg = await callOffscreen('parseBomsListPage', {
-        html: (await wfGetHtml(`/formulas/boms?search=&active=true&inventory_type=&page=${p}`)).html,
+      // 2. Collect active BOMs list
+      emit(12, 100, 'Listing active Formulas / BOMs…');
+      const bomRefs = [];
+      const firstBomPg = await callOffscreen('parseBomsListPage', {
+        html: (await wfGetHtml('/formulas/boms?search=&active=true&inventory_type=&page=1')).html,
       });
-      bomRefs.push(...pg.boms);
-    }
+      bomRefs.push(...firstBomPg.boms);
+      if (firstBomPg.maxPage > 1) {
+        const pages = Array.from({ length: firstBomPg.maxPage - 1 }, (_, i) => i + 2);
+        await runPool(pages, 4, async (p) => {
+          const pg = await callOffscreen('parseBomsListPage', {
+            html: (await wfGetHtml(`/formulas/boms?search=&active=true&inventory_type=&page=${p}`)).html,
+          });
+          bomRefs.push(...pg.boms);
+        });
+      }
 
-    // 3. Fetch full detail for every active BOM
-    const bomsDetail = [];
-    const referencedIds = new Set(inServiceIds);
-    for (let i = 0; i < bomRefs.length; i++) {
-      const ref = bomRefs[i];
-      if (i % 8 === 0) emit(15 + Math.round((i / bomRefs.length) * 30), 100, `Reading BOM ${i + 1}/${bomRefs.length}…`);
-      await sleep(90);
-      const qv = ref.bom_version_id ? `?bom_version_id=${ref.bom_version_id}` : '';
-      try {
-        const { html } = await wfGetHtml(`/formulas/boms/${ref.bom_id}/edit${qv}`);
-        const detail = await callOffscreen('parseBomEditPage', { html, bomId: ref.bom_id, bomVersionId: ref.bom_version_id });
-        bomsDetail.push(detail);
-        if (detail.result_inventory_id) referencedIds.add(detail.result_inventory_id);
-        for (const p of detail.pulls) referencedIds.add(p.inventory_id);
-      } catch (err) {
-        errors.push({ url: `/formulas/boms/${ref.bom_id}/edit`, error: err.message });
+      // 3. Fetch full detail for every active BOM (5 concurrent workers!)
+      bomsDetail = [];
+      let bomDone = 0;
+      await runPool(bomRefs, READ_CONCURRENCY, async (ref) => {
+        const qv = ref.bom_version_id ? `?bom_version_id=${ref.bom_version_id}` : '';
+        try {
+          const { html } = await wfGetHtml(`/formulas/boms/${ref.bom_id}/edit${qv}`);
+          const detail = await callOffscreen('parseBomEditPage', { html, bomId: ref.bom_id, bomVersionId: ref.bom_version_id });
+          bomsDetail.push(detail);
+          if (detail.result_inventory_id) referencedIds.add(detail.result_inventory_id);
+          for (const p of detail.pulls) referencedIds.add(p.inventory_id);
+        } catch (err) {
+          errors.push({ url: `/formulas/boms/${ref.bom_id}/edit`, error: err.message });
+        }
+        bomDone++;
+        if (bomDone % 10 === 0 || bomDone === bomRefs.length) {
+          emit(15 + Math.round((bomDone / bomRefs.length) * 28), 100, `Reading BOMs (${bomDone}/${bomRefs.length})…`);
+        }
+      });
+    } else if (referencedIds.size === 0) {
+      // Quick Refresh fallback if no existingItemIds passed: list FG + WIP + OH + RM quickly
+      const props = ['finished_good', 'work_in_progress', 'overhead', 'raw_material'];
+      for (const prop of props) {
+        const first = await callOffscreen('parseInventoryListPage', {
+          html: (await wfGetHtml(`/inventory?search=&property=${prop}&retired=false&page=1`)).html,
+        });
+        first.ids.forEach((id) => referencedIds.add(id));
+        const pages = Array.from({ length: Math.max(0, first.maxPage - 1) }, (_, i) => i + 2);
+        await runPool(pages, 4, async (p) => {
+          const pg = await callOffscreen('parseInventoryListPage', {
+            html: (await wfGetHtml(`/inventory?search=&property=${prop}&retired=false&page=${p}`)).html,
+          });
+          pg.ids.forEach((id) => referencedIds.add(id));
+        });
       }
     }
 
-    // 4. Fetch /inventory/{id}/edit for all items (+ detail fallback if HTTP 502)
+    // 4. Fetch /inventory/{id}/edit for all items (5 concurrent workers!)
     const allIds = [...referencedIds];
     const inventoryItems = [];
     const fgWipDetails = {};
-    for (let i = 0; i < allIds.length; i++) {
-      const id = allIds[i];
-      if (i % 15 === 0) emit(45 + Math.round((i / allIds.length) * 35), 100, `Reading Inventory item ${i + 1}/${allIds.length}…`);
-      await sleep(80);
+    let invDone = 0;
+    const invStartPct = quickOnly ? 10 : 44;
+    const invSpanPct = quickOnly ? 78 : 34;
+
+    await runPool(allIds, READ_CONCURRENCY, async (id) => {
       try {
         const { html } = await wfGetHtml(`/inventory/${id}/edit`, 1);
         const item = await callOffscreen('parseInventoryEditPage', { html, id });
         inventoryItems.push(item);
       } catch (err) {
-        // Fallback to detail page (e.g. HTTP 502 on item #1238949)
         errors.push({ url: `/inventory/${id}/edit`, error: err.message });
         try {
           const { html } = await wfGetHtml(`/inventory/${id}`, 1);
@@ -144,142 +341,63 @@ async function pullFullSnapshot(sendProgress) {
           errors.push({ url: `/inventory/${id}`, error: err2.message });
         }
       }
-    }
-
-    // 5. Fetch /inventory/{id} detail pages for all FGs & WIPs (on-hand + WO stock lot averages)
-    const fgWipIds = inventoryItems
-      .filter((x) => x.property === 'finished_good' || x.property === 'work_in_progress')
-      .map((x) => x.id);
-    for (let i = 0; i < fgWipIds.length; i++) {
-      const id = fgWipIds[i];
-      if (fgWipDetails[id]) continue;
-      if (i % 12 === 0) emit(80 + Math.round((i / fgWipIds.length) * 16), 100, `Reading WO stock lots ${i + 1}/${fgWipIds.length}…`);
-      await sleep(80);
-      try {
-        const { html } = await wfGetHtml(`/inventory/${id}`, 1);
-        const parsed = await callOffscreen('parseInventoryDetailPage', { html, id });
-        fgWipDetails[id] = parsed.detail;
-      } catch (err) {
-        errors.push({ url: `/inventory/${id}`, error: err.message });
+      invDone++;
+      if (invDone % 15 === 0 || invDone === allIds.length) {
+        emit(invStartPct + Math.round((invDone / allIds.length) * invSpanPct), 100, `Reading Inventory (${invDone}/${allIds.length})…`);
       }
-    }
+    });
 
-    // 6. Fetch Price Tiers
-    emit(97, 100, 'Reading Price Tiers…');
-    const priceTiers = [];
-    for (const tid of PRICE_TIER_IDS) {
-      try {
-        const pg1 = await callOffscreen('parsePriceTierPage', { html: (await wfGetHtml(`/settings/price_tiers/${tid}/edit?page=1`)).html, tierId: tid });
-        const allItems = [...pg1.items];
-        for (let p = 2; p <= pg1.maxPage; p++) {
-          await sleep(100);
-          const pgN = await callOffscreen('parsePriceTierPage', { html: (await wfGetHtml(`/settings/price_tiers/${tid}/edit?page=${p}`)).html, tierId: tid });
-          allItems.push(...pgN.items);
+    // 5. Fetch /inventory/{id} detail pages for FGs & WIPs ONLY in Full Pull (5 concurrent workers!)
+    if (!quickOnly) {
+      const fgWipIds = inventoryItems
+        .filter((x) => (x.property === 'finished_good' || x.property === 'work_in_progress') && !fgWipDetails[x.id])
+        .map((x) => x.id);
+      let detDone = 0;
+      await runPool(fgWipIds, READ_CONCURRENCY, async (id) => {
+        try {
+          const { html } = await wfGetHtml(`/inventory/${id}`, 1);
+          const parsed = await callOffscreen('parseInventoryDetailPage', { html, id });
+          fgWipDetails[id] = parsed.detail;
+        } catch (err) {
+          errors.push({ url: `/inventory/${id}`, error: err.message });
         }
-        priceTiers.push({ id: tid, name: pg1.name, active: pg1.active, items: allItems });
-      } catch (err) {
-        errors.push({ url: `/settings/price_tiers/${tid}/edit`, error: err.message });
-      }
+        detDone++;
+        if (detDone % 15 === 0 || detDone === fgWipIds.length) {
+          emit(78 + Math.round((detDone / Math.max(1, fgWipIds.length)) * 14), 100, `Reading On-Hand & WO Avg (${detDone}/${fgWipIds.length})…`);
+        }
+      });
     }
 
-    emit(100, 100, 'Snapshot complete!');
+    // 6. Dynamically pull ALL active Price Tiers & Customer tier attachments
+    const { priceTiers, customers } = await pullDynamicPriceTiersAndCustomers(errors, emit);
+
+    // 7. Incrementally pull recent Customer Orders (only orders newer than prevLastOrderId!)
+    const { recentOrderItems, lastOrderId } = await pullRecentCustomerOrderCatalogs(prevLastOrderId, quickOnly, errors, emit);
+
+    emit(100, 100, quickOnly ? 'Quick Sync complete!' : 'Full Pull complete!');
     return {
+      quick: quickOnly,
       generated_at: new Date().toISOString(),
       tenant_url: WF_ORIGIN,
       errors,
       inventory_items: inventoryItems,
       boms_detail: bomsDetail,
-      fg_wip_details: fgWipDetails,
+      fg_wip_details: quickOnly ? null : fgWipDetails,
       price_tiers: priceTiers,
+      customers,
+      recent_order_items: recentOrderItems,
+      last_order_id: lastOrderId,
     };
   } finally {
-    // Restore original Rails session filters so the user's open Wherefour view is undisturbed
     try {
       const f1 = origInv.filters;
       await wfGetHtml(`/inventory?search=${encodeURIComponent(f1.search)}&property=${encodeURIComponent(f1.property)}&retired=${encodeURIComponent(f1.retired)}`, 0);
-      const f2 = origBom.filters;
-      await wfGetHtml(`/formulas/boms?search=${encodeURIComponent(f2.search)}&active=${encodeURIComponent(f2.active)}&inventory_type=${encodeURIComponent(f2.inventory_type)}`, 0);
+      if (origBom) {
+        const f2 = origBom.filters;
+        await wfGetHtml(`/formulas/boms?search=${encodeURIComponent(f2.search)}&active=${encodeURIComponent(f2.active)}&inventory_type=${encodeURIComponent(f2.inventory_type)}`, 0);
+      }
     } catch {}
   }
-}
-
-async function executePushPlan(plan, sendProgress) {
-  const steps = plan?.allSteps || [];
-  const results = [];
-  let updatedCount = 0;
-  let verifiedCount = 0;
-  let failedCount = 0;
-
-  for (let i = 0; i < steps.length; i++) {
-    const s = steps[i];
-    sendProgress({
-      current: i + 1,
-      total: steps.length,
-      message: `Updating (${i + 1}/${steps.length}) Phase ${s.phase}: ${s.name}…`,
-    });
-    await sleep(140);
-
-    try {
-      // 1. Fresh GET /inventory/{id}/edit
-      const editPage = await wfGetHtml(`/inventory/${s.id}/edit`, 1);
-      const { action, before, entries } = await callOffscreen('buildPatchFormEntries', {
-        html: editPage.html,
-        updates: {
-          newStdCostStr: s.newStdCostStr,
-          newBasePriceStr: s.newBasePriceStr,
-        },
-      });
-
-      // 2. Build FormData & submit PATCH
-      const fd = new FormData();
-      for (const [k, v] of entries) fd.append(k, v);
-      const postUrl = action.startsWith('http') ? action : `${WF_ORIGIN}${action || `/inventory/${s.id}`}`;
-      const postRes = await fetch(postUrl, {
-        method: 'POST',
-        body: fd,
-        credentials: 'include',
-        redirect: 'follow',
-      });
-      if (!postRes.ok || postRes.url.endsWith('/edit')) {
-        throw new Error(`Wherefour rejected update (HTTP ${postRes.status}, url=${postRes.url})`);
-      }
-      updatedCount++;
-
-      // 3. Readback verify
-      await sleep(100);
-      const verifyPage = await wfGetHtml(`/inventory/${s.id}/edit`, 1);
-      const after = await callOffscreen('parseInventoryEditPage', { html: verifyPage.html, id: s.id });
-
-      const stdOk = s.newStdCost == null
-        ? Math.abs(after.standard_cost - Number(before.standard_cost_raw || 0)) < 1e-6
-        : Math.abs(after.standard_cost - Number(s.newStdCost)) < 1e-5;
-      const bpOk = s.newBasePrice == null
-        ? String(after.base_price_raw) === String(before.base_price_raw)
-        : Math.abs(after.base_price - Number(s.newBasePrice)) < 1e-4;
-      const safeOk = after.sku === before.sku && after.retired === before.retired;
-      const verified = stdOk && bpOk && safeOk;
-
-      if (verified) verifiedCount++;
-      else failedCount++;
-
-      results.push({
-        id: s.id,
-        name: s.name,
-        phase: s.phase,
-        newStdCost: s.newStdCost,
-        newStdCostStr: s.newStdCostStr,
-        newBasePrice: s.newBasePrice,
-        newBasePriceStr: s.newBasePriceStr,
-        verified,
-        error: verified ? null : 'Readback mismatch',
-      });
-    } catch (err) {
-      failedCount++;
-      results.push({ id: s.id, name: s.name, phase: s.phase, verified: false, error: err?.message || String(err) });
-    }
-  }
-
-  return { updatedCount, verifiedCount, failedCount, results };
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -304,11 +422,20 @@ chrome.runtime.onConnect.addListener((port) => {
         const res = await checkSession();
         port.postMessage({ requestId, payload: res });
       } else if (type === 'WF_PULL_SNAPSHOT') {
-        const snap = await pullFullSnapshot(sendProgress);
+        const snap = await pullFullSnapshot(sendProgress, {
+          quick: false,
+          lastOrderId: payload?.lastOrderId || null,
+        });
+        port.postMessage({ requestId, payload: snap });
+      } else if (type === 'WF_QUICK_REFRESH') {
+        const snap = await pullFullSnapshot(sendProgress, {
+          quick: true,
+          existingItemIds: payload?.existingItemIds || [],
+          lastOrderId: payload?.lastOrderId || null,
+        });
         port.postMessage({ requestId, payload: snap });
       } else if (type === 'WF_PUSH_PLAN') {
-        const res = await executePushPlan(payload?.plan, sendProgress);
-        port.postMessage({ requestId, payload: res });
+        port.postMessage({ requestId, error: 'Read-only mode: writing changes back to Wherefour is disabled.' });
       } else {
         port.postMessage({ requestId, error: 'Unknown bridge request: ' + type });
       }

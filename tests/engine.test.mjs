@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {
   normalizeCatalog,
+  mergeQuickRefresh,
+  syncAccountsFromWherefourTiers,
   computeModel,
   buildBomTree,
   buildPushPlan,
@@ -118,5 +120,77 @@ assert.equal(plan.phase1WipStd.length, 1);
 assert.equal(plan.phase2FgStd.length, 1);
 assert.equal(plan.allSteps.find((s) => s.id === KNOWN_502_ITEM_ID), undefined);
 assert.equal(priceForMargin(8.9, 50), 17.8);
+
+// v2 Tests: mergeQuickRefresh + item-name tier fallback + syncAccountsFromWherefourTiers + ignoredIds
+const quickMerged = mergeQuickRefresh(catalog, {
+  generated_at: '2026-12-20T15:00:00Z',
+  inventory_items: [
+    { id: 300, name: 'Sample Pastry Case', sku: 'FG-100', category_name: 'Finished Goods', property: 'finished_good', retired: false, unit_of_use: 'case', standard_cost: 8.9, standard_cost_raw: '8.90', base_price: 20.0, base_price_raw: '20.00' },
+  ],
+  price_tiers: [
+    {
+      id: 9901,
+      name: 'Alpha Wholesale Pricing',
+      active: true,
+      items: [
+        // Missing inventory_id, resolved by item_name!
+        { inventory_id: null, item_name: 'Sample Pastry Case', action: 'add', flat_amount: 3.5, percentage: 0, adjustment_text: 'Add $3.50' },
+      ],
+    },
+    {
+      id: 9902,
+      name: 'Beta Bistro Pricing',
+      active: true,
+      items: [
+        { inventory_id: 300, item_name: 'Sample Pastry Case', action: 'subtract', flat_amount: 1.5, percentage: 0, adjustment_text: 'Subtract $1.50' },
+      ],
+    },
+  ],
+  customers: [
+    { id: 5001, name: 'Alpha Wholesale', price_tier_names: ['Alpha Wholesale Pricing'] },
+    { id: 5002, name: 'Beta Bistro', price_tier_names: ['Beta Bistro Pricing'] },
+  ],
+});
+assert.equal(quickMerged.items[300].stdCost, 8.9);
+assert.ok(quickMerged.boms[902], 'Quick refresh must preserve existing BOMs');
+assert.equal(quickMerged.priceTiers[0].overrides[0].invId, 300);
+
+const synced = syncAccountsFromWherefourTiers(
+  quickMerged,
+  [
+    { id: 'usf', name: 'Default Account', shortName: 'DEF', isDefault: true, color: '#1d4ed8', wfTierId: 31680 },
+    { id: 'aw', name: 'AW / Legacy', shortName: 'AW', isDefault: false, color: '#ea580c', wfTierId: null },
+  ],
+  { 300: { aw: 99.99 } }, // stale override should be replaced by live Wherefour tier
+  { aw: [300] },
+  [
+    // Incremental customer order from a brand-new customer buying FG 300 at Base Price!
+    { order_id: 900001, customer_id: 7777, customer_name: 'Gamma Cafe', item_ids: [300, 100] },
+    // US Foods order should be skipped (already default account)
+    { order_id: 900002, customer_id: 1747880, customer_name: 'US Foods', item_ids: [300] },
+  ]
+);
+const awAcc = synced.accounts.find((a) => a.id === 'aw');
+assert.equal(awAcc.wfTierId, 9901, 'Initials AW should match Alpha Wholesale');
+assert.equal(synced.accountPrices[300].aw, 23.5, 'Stale price $99.99 should be replaced by live tier $23.50');
+const betaAcc = synced.accounts.find((a) => a.wfTierId === 9902);
+assert.ok(betaAcc, 'New active tier should auto-create account');
+assert.equal(synced.accountPrices[300][betaAcc.id], 18.5);
+assert.ok(synced.accountCatalogs[betaAcc.id].includes(300));
+const gammaAcc = synced.accounts.find((a) => a.wfCustomerId === 7777);
+assert.ok(gammaAcc, 'Incremental order should auto-create new customer account');
+assert.deepEqual(synced.accountCatalogs[gammaAcc.id], [300], 'Only active FG items should be added to customer catalog');
+assert.equal(synced.accounts.filter((a) => a.name === 'US Foods').length, 0, 'Default US Foods must not be duplicated');
+
+// Ignored IDs excluded from KPIs
+const ignModel = computeModel(quickMerged, {
+  accounts: synced.accounts,
+  accountPrices: synced.accountPrices,
+  accountCatalogs: synced.accountCatalogs,
+  ignoredIds: [300],
+});
+assert.equal(ignModel.kpis.totalFgs, 0);
+assert.equal(ignModel.kpis.ignoredCount, 1);
+assert.equal(ignModel.fgRows[0].isIgnored, true);
 
 console.log('ALL SYNTHETIC ENGINE UNIT TESTS PASSED 100%!');

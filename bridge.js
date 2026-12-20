@@ -92,8 +92,12 @@ export class WherefourBridgeClient {
     return res;
   }
 
-  async pullSnapshot() {
-    return this._request('WF_PULL_SNAPSHOT', {}, 600000);
+  async pullSnapshot(lastOrderId = null) {
+    return this._request('WF_PULL_SNAPSHOT', { lastOrderId }, 600000);
+  }
+
+  async quickRefresh(existingItemIds = [], lastOrderId = null) {
+    return this._request('WF_QUICK_REFRESH', { existingItemIds, lastOrderId }, 300000);
   }
 
   async pushConfirmedPlan(plan) {
@@ -145,7 +149,6 @@ export function exportMarginsCsv(model, accountMode = 'all') {
     'Labor Packaging ($)',
     'Labor Hours / Case',
     'Actual WO Avg Cost',
-    'On Hand',
     'BOM Status / Flags',
   ];
 
@@ -153,6 +156,7 @@ export function exportMarginsCsv(model, accountMode = 'all') {
   if (accountMode === 'all') {
     for (const r of model.accountMarginRows) {
       const f = r.fg;
+      if (f.isIgnored) continue;
       rows.push([
         f.name,
         f.sku,
@@ -170,19 +174,28 @@ export function exportMarginsCsv(model, accountMode = 'all') {
         f.components.laborPackaging.toFixed(2),
         f.totalLaborHrs.toFixed(3),
         f.wavgCost != null ? f.wavgCost.toFixed(2) : '',
-        f.onHand,
         f.flags.join('; '),
       ]);
     }
   } else {
+    const activeAcc = (model.accounts || []).find((a) => a.id === accountMode) || model.defaultAccount;
+    const isDef = !activeAcc || activeAcc.isDefault;
+    const boughtSet = isDef
+      ? null
+      : new Set([
+          ...((model.accountCatalogs?.[activeAcc.id] || []).map(Number)),
+          ...model.fgRows.filter((f) => f.customAccounts.some((ca) => ca.accountId === activeAcc.id)).map((f) => f.id),
+        ]);
     for (const f of model.fgRows) {
-      const accEntry = accountMode === 'usf'
-        ? f.accountEntries[0]
-        : (f.customAccounts.find((a) => a.accountId === accountMode) || f.accountEntries[0]);
+      if (f.isIgnored) continue;
+      if (boughtSet && !boughtSet.has(f.id)) continue;
+      const custom = isDef ? null : f.customAccounts.find((a) => a.accountId === activeAcc.id);
+      const accEntry = custom || f.accountEntries[0];
+      const acctLabel = isDef ? accEntry.accountName : (custom ? activeAcc.name : `${activeAcc.name} (Base Price)`);
       rows.push([
         f.name,
         f.sku,
-        accEntry.accountName,
+        acctLabel,
         accEntry.price > 0 ? accEntry.price.toFixed(2) : '',
         f.cascadedUnit.toFixed(2),
         f.storedStd.toFixed(2),
@@ -196,7 +209,6 @@ export function exportMarginsCsv(model, accountMode = 'all') {
         f.components.laborPackaging.toFixed(2),
         f.totalLaborHrs.toFixed(3),
         f.wavgCost != null ? f.wavgCost.toFixed(2) : '',
-        f.onHand,
         f.flags.join('; '),
       ]);
     }
