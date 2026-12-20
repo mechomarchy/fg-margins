@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FG Margins — Authentic Gourmet BakeShop</title>
+  <meta name="description" content="Finished Goods margins workbench, multi-account pricing tracker, multi-level BOM cost audit, and What-If simulator synced with Wherefour ERP." />
+  <meta name="theme-color" content="#f5f5f5" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="FG Margins" />
+  <link rel="manifest" href="./manifest.json?v=1" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=1" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=1" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css?v=1" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Unified Sticky Top Navigation Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">%</span>
+          <div class="brand-text">
+            <h1 class="brand-title">FG Margins</h1>
+            <span class="brand-sub" id="snapshotMeta">Loading snapshot…</span>
+          </div>
+        </div>
+
+        <nav class="nav-tabs" id="navTabs" role="tablist" aria-label="Workbench views">
+          <button type="button" class="nav-tab active" data-tab="margins" role="tab" aria-selected="true">
+            Margins
+          </button>
+          <button type="button" class="nav-tab" data-tab="audit" role="tab" aria-selected="false">
+            Cost Audit <span class="tab-badge" id="auditTabBadge" hidden>0</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="whatif" role="tab" aria-selected="false">
+            What-If <span class="tab-badge badge-amber" id="whatIfTabBadge" hidden>ON</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="whereused" role="tab" aria-selected="false">
+            Where-Used
+          </button>
+          <button type="button" class="nav-tab" data-tab="history" role="tab" aria-selected="false">
+            History
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" class="btn-pill btn-queue" id="btnOpenQueue" hidden title="Review and push staged Wherefour changes">
+          <span class="dot dot-indigo"></span>
+          <span id="queueBtnLabel">0 Staged</span>
+        </button>
+
+        <button type="button" class="btn-pill btn-bridge" id="btnBridge" title="Wherefour Companion Extension & Import/Export">
+          <span class="dot dot-muted" id="bridgeDot"></span>
+          <span id="bridgeLabel">Wherefour</span>
+        </button>
+
+        <button type="button" class="btn-pill btn-sync" id="btnSync" title="Firebase multi-device live sync">
+          <span class="dot dot-muted" id="syncDot"></span>
+          <span id="syncLabel">Sync</span>
+        </button>
+
+        <button type="button" class="btn-pill btn-lock" id="btnLock" title="Unlock editing with PIN">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" id="lockIcon"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span id="lockLabel">View</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Active What-If Banner (visible globally when simulation overrides exist) -->
+    <div class="sim-banner" id="simBanner" hidden>
+      <div class="sim-banner-inner">
+        <strong>What-If Simulation Active:</strong>
+        <span id="simBannerText"></span>
+      </div>
+      <div class="sim-banner-actions">
+        <button type="button" class="btn-sm btn-ghost" id="btnJumpWhatIf">Edit Simulation</button>
+        <button type="button" class="btn-sm btn-danger-soft" id="btnResetWhatIf">Reset Simulation</button>
+      </div>
+    </div>
+
+    <!-- Active Sync / Bridge Progress Strip -->
+    <div class="progress-banner" id="progressBanner" hidden>
+      <div class="progress-info">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="progressText">Working…</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+      </div>
+    </div>
+
+    <!-- KPI Summary Strip -->
+    <section class="kpi-strip" id="kpiStrip" aria-label="Key margin metrics">
+      <button type="button" class="kpi-card" data-kpi-action="all">
+        <span class="kpi-label">Avg Margin (US Foods)</span>
+        <span class="kpi-value" id="kpiAvgMargin">—</span>
+        <span class="kpi-sub" id="kpiAvgSub">—</span>
+      </button>
+      <button type="button" class="kpi-card kpi-danger" data-kpi-action="low">
+        <span class="kpi-label">Under 30% Alert</span>
+        <span class="kpi-value" id="kpiLowCount">—</span>
+        <span class="kpi-sub" id="kpiLowSub">—</span>
+      </button>
+      <button type="button" class="kpi-card kpi-amber" data-kpi-action="watch">
+        <span class="kpi-label">Watch (30–45%)</span>
+        <span class="kpi-value" id="kpiWatchCount">—</span>
+        <span class="kpi-sub">Target band review</span>
+      </button>
+      <button type="button" class="kpi-card kpi-green" data-kpi-action="healthy">
+        <span class="kpi-label">Healthy (&ge; 45%)</span>
+        <span class="kpi-value" id="kpiHealthyCount">—</span>
+        <span class="kpi-sub" id="kpiHealthySub">—</span>
+      </button>
+      <button type="button" class="kpi-card kpi-indigo" data-kpi-action="audit">
+        <span class="kpi-label">Stale Std Costs</span>
+        <span class="kpi-value" id="kpiStaleCount">—</span>
+        <span class="kpi-sub" id="kpiStaleSub">—</span>
+      </button>
+      <button type="button" class="kpi-card kpi-cyan" data-kpi-action="accounts">
+        <span class="kpi-label">Multi-Account Prices</span>
+        <span class="kpi-value" id="kpiAccountCount">—</span>
+        <span class="kpi-sub">Same std cost · own margin</span>
+      </button>
+    </section>
+
+    <!-- Main Workbench Body -->
+    <main class="main-content">
+
+      <!-- ================================================================
+           TAB 1: MARGINS WORKBENCH
+           ================================================================ -->
+      <section class="tab-panel active" id="panel-margins" role="tabpanel">
+        <!-- Account / Customer Pricing Bar -->
+        <div class="account-bar">
+          <div class="account-pills" id="accountPills" role="group" aria-label="Customer pricing account">
+            <!-- Populated dynamically -->
+          </div>
+          <div class="account-bar-right">
+            <label class="toggle-inline" id="customOnlyWrap" hidden>
+              <input type="checkbox" id="chkCustomOnly" />
+              <span>Custom prices only</span>
+            </label>
+            <button type="button" class="btn-sm btn-outline" id="btnManageAccounts" title="Add or manage customer pricing accounts">
+              + Account
+            </button>
+          </div>
+        </div>
+
+        <!-- Search, Margin Filters & Bulk Actions -->
+        <div class="toolbar">
+          <div class="search-wrap">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="search" id="marginsSearch" class="search-input" placeholder="Search product, SKU, or ingredient…" autocomplete="off" />
+          </div>
+
+          <div class="filter-pills" id="marginFilters">
+            <button type="button" class="fpill active" data-filter="all">All</button>
+            <button type="button" class="fpill fpill-red" data-filter="negative">Negative</button>
+            <button type="button" class="fpill fpill-red" data-filter="low">&lt; 30%</button>
+            <button type="button" class="fpill fpill-amber" data-filter="watch">30–45%</button>
+            <button type="button" class="fpill fpill-green" data-filter="healthy">&ge; 45%</button>
+            <button type="button" class="fpill" data-filter="multi">Multi-Acct</button>
+            <button type="button" class="fpill" data-filter="stale">Stale Cost</button>
+            <button type="button" class="fpill" data-filter="wodrift">WO Drift</button>
+            <button type="button" class="fpill" data-filter="redflag">Red Flags</button>
+            <button type="button" class="fpill" data-filter="unpriced">No Price</button>
+            <button type="button" class="fpill" data-filter="staged">Staged</button>
+          </div>
+
+          <div class="toolbar-actions">
+            <button type="button" class="btn-sm btn-outline" id="btnBulkFloor" title="Raise prices for all items below a target margin floor">
+              Margin Floor
+            </button>
+            <button type="button" class="btn-sm btn-outline" id="btnExportCsv" title="Download Excel-ready CSV">
+              CSV
+            </button>
+            <button type="button" class="btn-sm btn-outline" id="btnPrint" title="Print margin worksheet">
+              Print
+            </button>
+          </div>
+        </div>
+
+        <div class="table-meta-bar">
+          <span id="marginsCountNote">Showing 0 items</span>
+          <span class="legend-inline">
+            <span class="leg"><i class="sw sw-ing"></i>Ingredients</span>
+            <span class="leg"><i class="sw sw-pkg"></i>Packaging</span>
+            <span class="leg"><i class="sw sw-lb"></i>Bakery Labor</span>
+            <span class="leg"><i class="sw sw-lp"></i>Pkg Labor</span>
+          </span>
+        </div>
+
+        <div class="table-card">
+          <div class="table-scroll">
+            <table class="data-table" id="marginsTable">
+              <thead>
+                <tr>
+                  <th class="sortable" data-sort="name">Finished Good / SKU</th>
+                  <th class="col-acct" id="thAccount" hidden>Account</th>
+                  <th class="num sortable" data-sort="price" id="thPrice">Price (USF)</th>
+                  <th class="num col-target" title="Type target margin % to compute price">Target %</th>
+                  <th class="num sortable" data-sort="cost">True Cost</th>
+                  <th class="num sortable active-sort" data-sort="margin">Margin %</th>
+                  <th class="num sortable" data-sort="profit">Profit / Unit</th>
+                  <th class="sortable" data-sort="labor">Cost Mix &amp; % Labor</th>
+                  <th class="num sortable" data-sort="onhand">On Hand</th>
+                </tr>
+              </thead>
+              <tbody id="marginsTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           TAB 2: STANDARD COST AUDIT & SYNC
+           ================================================================ -->
+      <section class="tab-panel" id="panel-audit" role="tabpanel" hidden>
+        <div class="audit-hero">
+          <div>
+            <h2>Multi-Level Standard Cost Audit (WIP &rarr; FG Cascade)</h2>
+            <p class="muted">
+              Wherefour computes each BOM strictly 1-level from pull items&rsquo; stored <code>standard_cost</code>.
+              Always sync <strong>Phase 1 (WIPs at 4 decimals)</strong> before <strong>Phase 2 (Finished Goods at 2 decimals)</strong>
+              so multi-level formulas (up to depth 3) match to the exact penny.
+            </p>
+          </div>
+          <div class="audit-hero-actions">
+            <button type="button" class="btn-primary" id="btnStageAllClean">Stage All Clean Updates</button>
+            <button type="button" class="btn-outline" id="btnStageCleanWips">Stage Clean WIPs</button>
+            <button type="button" class="btn-outline" id="btnStageCleanFgs">Stage Clean FGs</button>
+          </div>
+        </div>
+
+        <!-- Red Flags & BOM Health Panel -->
+        <div class="card-section" id="redFlagsSection">
+          <div class="section-head">
+            <h3>Red Flags &amp; BOM Health Review <span class="count-chip chip-red" id="redFlagsCount">0</span></h3>
+            <span class="muted">Never auto-staged — inspect in Wherefour before updating standard cost.</span>
+          </div>
+          <div class="redflag-grid" id="redFlagsGrid"></div>
+        </div>
+
+        <!-- Phase 1: WIP Standard Costs -->
+        <div class="card-section">
+          <div class="section-head">
+            <h3>Phase 1: Work In Progress (WIP) Standard Costs <span class="count-chip" id="auditWipCount">0</span></h3>
+            <div class="filter-pills" id="auditWipFilter">
+              <button type="button" class="fpill active" data-wfilter="drifted">Drifted Only</button>
+              <button type="button" class="fpill" data-wfilter="all">All 60 WIPs</button>
+            </div>
+          </div>
+          <div class="table-card">
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>WIP Item</th>
+                    <th>Status</th>
+                    <th class="num">Stored</th>
+                    <th class="num">True BOM (4 dec)</th>
+                    <th class="num">&Delta; Cost</th>
+                    <th class="num">Used In</th>
+                    <th class="num">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="auditWipTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Phase 2: Finished Goods Standard Costs -->
+        <div class="card-section">
+          <div class="section-head">
+            <h3>Phase 2: Finished Goods Standard Costs <span class="count-chip" id="auditFgCount">0</span></h3>
+            <div class="filter-pills" id="auditFgFilter">
+              <button type="button" class="fpill active" data-ffilter="drifted">Drifted Only</button>
+              <button type="button" class="fpill" data-ffilter="wipcascade">WIP-Impacted</button>
+              <button type="button" class="fpill" data-ffilter="all">All 132 FGs</button>
+            </div>
+          </div>
+          <div class="table-card">
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Finished Good / SKU</th>
+                    <th>Status</th>
+                    <th class="num">Stored</th>
+                    <th class="num">WF 1-Lvl</th>
+                    <th class="num">True Cascaded</th>
+                    <th class="num">&Delta; vs Stored</th>
+                    <th class="num">Margin Shift</th>
+                    <th class="num">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="auditFgTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           TAB 3: WHAT-IF COST & LABOR SIMULATOR
+           ================================================================ -->
+      <section class="tab-panel" id="panel-whatif" role="tabpanel" hidden>
+        <div class="audit-hero">
+          <div>
+            <h2>What-If Ingredient &amp; Labor Rate Simulator</h2>
+            <p class="muted">
+              Tweak hourly labor rates or any raw material cost to immediately recalculate all 189 multi-level BOMs in real time — zero Wherefour writes.
+            </p>
+          </div>
+          <div class="audit-hero-actions">
+            <button type="button" class="btn-outline" id="btnSimHoldMargins">Stage Prices to Hold Margins</button>
+            <button type="button" class="btn-danger-soft" id="btnSimResetAll">Reset All</button>
+          </div>
+        </div>
+
+        <div class="whatif-layout">
+          <div class="whatif-controls">
+            <div class="card-box">
+              <h3>Quick Labor &amp; Category Shocks</h3>
+              <div class="shock-grid" id="laborControls"></div>
+              <div class="quick-shocks">
+                <span class="muted">Quick shock:</span>
+                <button type="button" class="btn-xs" data-shock="dairy:+10">Dairy/Eggs +10%</button>
+                <button type="button" class="btn-xs" data-shock="packaging:+10">Packaging +10%</button>
+                <button type="button" class="btn-xs" data-shock="dry:+5">Dry Goods +5%</button>
+                <button type="button" class="btn-xs" data-shock="labor:+2">All Labor +$2/hr</button>
+              </div>
+            </div>
+
+            <div class="card-box">
+              <div class="section-head">
+                <h3>Raw Materials (Ranked by Impact)</h3>
+                <input type="search" id="whatIfSearch" class="search-input compact" placeholder="Filter 274 RMs…" />
+              </div>
+              <div class="rm-sim-list" id="rmSimList"></div>
+            </div>
+          </div>
+
+          <div class="whatif-results">
+            <div class="card-box">
+              <div class="section-head">
+                <h3>Simulated Margin Impact</h3>
+                <span class="muted" id="simSummaryLine">Adjust any rate or ingredient on the left.</span>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Finished Good</th>
+                      <th class="num">Base Price</th>
+                      <th class="num">Current Cost</th>
+                      <th class="num">Sim Cost</th>
+                      <th class="num">Cost &Delta;</th>
+                      <th class="num">Margin Shift</th>
+                      <th class="num">Price to Hold</th>
+                    </tr>
+                  </thead>
+                  <tbody id="whatIfImpactTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           TAB 4: WHERE-USED EXPLORER (RMs, OHs, WIPs)
+           ================================================================ -->
+      <section class="tab-panel" id="panel-whereused" role="tabpanel" hidden>
+        <div class="toolbar">
+          <div class="search-wrap">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="search" id="whereUsedSearch" class="search-input" placeholder="Search raw materials, labor, packaging, or WIPs…" />
+          </div>
+          <div class="filter-pills" id="whereUsedFilter">
+            <button type="button" class="fpill active" data-wu="all">All Inputs</button>
+            <button type="button" class="fpill" data-wu="raw_material">Raw Materials</button>
+            <button type="button" class="fpill" data-wu="packaging">Packaging</button>
+            <button type="button" class="fpill" data-wu="overhead">Labor &amp; OH</button>
+            <button type="button" class="fpill" data-wu="work_in_progress">WIPs</button>
+          </div>
+        </div>
+
+        <div class="whereused-layout">
+          <div class="table-card wu-list-card">
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Input Item</th>
+                    <th>Category</th>
+                    <th class="num">Std Cost</th>
+                    <th class="num">FGs Used In</th>
+                  </tr>
+                </thead>
+                <tbody id="whereUsedTbody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card-box wu-detail-card" id="whereUsedDetail">
+            <p class="muted">Select any Raw Material, Labor item, or WIP on the left to inspect every Finished Good that depends on it (including indirect WIP usage).</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================
+           TAB 5: SNAPSHOT HISTORY & PUSH LOG
+           ================================================================ -->
+      <section class="tab-panel" id="panel-history" role="tabpanel" hidden>
+        <div class="audit-hero">
+          <div>
+            <h2>Snapshot History, Drift Comparison &amp; Wherefour Push Log</h2>
+            <p class="muted">Track how Finished Goods costs, selling prices, and margins evolve across Wherefour syncs.</p>
+          </div>
+          <div class="audit-hero-actions">
+            <button type="button" class="btn-primary" id="btnHistPull">Pull Live from Wherefour</button>
+            <label class="btn-outline file-btn">
+              Import Snapshot JSON
+              <input type="file" id="fileImportSnapshot" accept=".json,application/json" hidden />
+            </label>
+            <button type="button" class="btn-outline" id="btnDownloadCatalog">Export Backup JSON</button>
+          </div>
+        </div>
+
+        <div class="history-grid">
+          <div class="card-box">
+            <h3>Recorded Snapshots</h3>
+            <div id="snapshotList" class="snapshot-list"></div>
+          </div>
+
+          <div class="card-box">
+            <div class="section-head">
+              <h3>Compare Two Snapshots</h3>
+              <div class="compare-selects">
+                <select id="selCompareFrom" class="select-sm"></select>
+                <span>&rarr;</span>
+                <select id="selCompareTo" class="select-sm"></select>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Finished Good</th>
+                    <th class="num">Cost Change</th>
+                    <th class="num">Price Change</th>
+                    <th class="num">Margin Shift</th>
+                  </tr>
+                </thead>
+                <tbody id="compareTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card-box" style="margin-top: 16px;">
+          <h3>Wherefour Push &amp; Audit Log</h3>
+          <div id="pushLogList" class="push-log-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ====================================================================
+       SLIDE-OVER BOM & MULTI-ACCOUNT PRICING INSPECTOR DRAWER
+       ==================================================================== -->
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+  <aside class="inspector-drawer" id="inspectorDrawer" aria-hidden="true">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-eyebrow" id="drawerEyebrow">Finished Good</div>
+        <h2 class="drawer-title" id="drawerTitle">—</h2>
+      </div>
+      <button type="button" class="icon-close" id="btnCloseDrawer" aria-label="Close inspector">&times;</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- ====================================================================
+       MODAL: DRY-RUN PUSH CONFIRMATION QUEUE
+       ==================================================================== -->
+  <div class="modal-backdrop" id="queueModal" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="queueModalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="queueModalTitle">Wherefour Push Queue — Dry-Run Preview</h2>
+          <p class="muted">Live production guardrail: review every exact field before writing to Wherefour.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="queueModal">&times;</button>
+      </div>
+      <div class="modal-body" id="queueModalBody"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn-danger-soft" id="btnClearQueue">Clear Queue</button>
+        <div class="modal-footer-right">
+          <button type="button" class="btn-outline" id="btnDownloadPlan">Export Plan JSON (Antigravity /browser)</button>
+          <button type="button" class="btn-primary" id="btnExecutePush">Push Confirmed Changes to Wherefour</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================
+       MODAL: WHEREFOUR COMPANION EXTENSION & IMPORT/EXPORT
+       ==================================================================== -->
+  <div class="modal-backdrop" id="bridgeModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="bridgeModalTitle">
+      <div class="modal-header">
+        <h2 id="bridgeModalTitle">Wherefour Live Bridge &amp; Data Tools</h2>
+        <button type="button" class="icon-close" data-close-modal="bridgeModal">&times;</button>
+      </div>
+      <div class="modal-body" id="bridgeModalBody"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn-outline" data-close-modal="bridgeModal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================
+       MODAL: FIREBASE LIVE SYNC SETTINGS
+       ==================================================================== -->
+  <div class="modal-backdrop" id="syncModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="syncModalTitle">
+      <div class="modal-header">
+        <h2 id="syncModalTitle">Multi-Device Live Sync (Firebase)</h2>
+        <button type="button" class="icon-close" data-close-modal="syncModal">&times;</button>
+      </div>
+      <div class="modal-body" id="syncModalBody"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn-outline" data-close-modal="syncModal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================
+       MODAL: PIN UNLOCK (EDIT MODE)
+       ==================================================================== -->
+  <div class="modal-backdrop" id="pinModal" hidden>
+    <div class="modal modal-narrow" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle">
+      <div class="modal-header">
+        <h2 id="pinModalTitle">Unlock Edit Mode</h2>
+        <button type="button" class="icon-close" data-close-modal="pinModal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">Enter the Bakery PIN to edit prices, add customer accounts, stage Wherefour changes, or adjust thresholds.</p>
+        <form id="pinForm" class="pin-form">
+          <input type="password" inputmode="numeric" id="pinInput" class="input-lg" placeholder="PIN (default 5313)" autocomplete="off" />
+          <div class="form-error" id="pinError" hidden>Incorrect PIN.</div>
+          <button type="submit" class="btn-primary full-w">Unlock Editing</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================
+       MODAL: BULK MARGIN FLOOR CALCULATOR
+       ==================================================================== -->
+  <div class="modal-backdrop" id="floorModal" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="floorModalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="floorModalTitle">Bulk Margin Floor Calculator</h2>
+          <p class="muted">Preview US Foods (Wherefour Base Price) adjustments needed to bring low-margin items up to your floor.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="floorModal">&times;</button>
+      </div>
+      <div class="modal-body" id="floorModalBody"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn-outline" data-close-modal="floorModal">Cancel</button>
+        <button type="button" class="btn-primary" id="btnApplyFloor">Stage These Price Updates</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================
+       MODAL: MANAGE CUSTOMER ACCOUNTS
+       ==================================================================== -->
+  <div class="modal-backdrop" id="accountsModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="accountsModalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="accountsModalTitle">Customer / Distributor Pricing Accounts</h2>
+          <p class="muted">US Foods is the default account synced to Wherefour&rsquo;s Inventory Base Price. Add any other customer that pays different prices — all share the same Standard Cost.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="accountsModal">&times;</button>
+      </div>
+      <div class="modal-body" id="accountsModalBody"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn-outline" data-close-modal="accountsModal">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="./app.js?v=1"></script>
+</body>
+</html>

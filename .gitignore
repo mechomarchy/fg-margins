@@ -1,0 +1,7 @@
+# Never commit live ERP snapshots, recipes, or pricing data to public GitHub Pages
+local-seed-bundle.json
+seed-catalog.json
+*snapshot*.json
+*audit*.json
+*audit*.csv
+.DS_Store

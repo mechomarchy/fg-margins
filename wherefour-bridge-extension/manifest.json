@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "Wherefour Margins Bridge — Authentic Gourmet",
+  "version": "1.0.0",
+  "description": "Private local bridge connecting the Authentic Gourmet FG Margins web app to your logged-in Wherefour ERP session for read-only pulls and explicitly confirmed updates.",
+  "permissions": [
+    "offscreen"
+  ],
+  "host_permissions": [
+    "https://authenticgourmet.wherefour.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://mechomarchy.github.io/fg-margins/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Wherefour Margins Bridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

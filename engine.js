@@ -1,0 +1,1134 @@
+/* ==========================================================================
+   FINISHED GOODS MARGINS & MULTI-LEVEL BOM ROLLUP ENGINE
+   Pure, deterministic JavaScript module (works in Browser + Node.js tests).
+
+   - Verifies 1-level BOM standard costs against Wherefour UI values.
+   - Solves multi-level BOM graphs (RM/OH -> WIP -> WIP -> FG) bottom-up
+     via Kahn's topological sort, detecting cycles, overrides, and BOM anomalies.
+   - Decomposes every WIP and FG cost into exact additive buckets:
+     Ingredients, Packaging, Labor-Bakery, Labor-Packaging, Overhead, Unresolved.
+   - Supports multi-account / per-customer selling prices (US Foods = Default
+     linked to Wherefour `base_price`, plus per-account custom prices sharing
+     the exact same Standard Cost and computing individual margins per account).
+   - Supports live What-If overrides on ANY Raw Material or Overhead rate
+     (recalculates all 189 BOMs in < 2ms) + staged Price & Cost edits.
+   ========================================================================== */
+
+export const LABOR_BAKERY_ID = 1238702;
+export const LABOR_PACKAGING_ID = 1238704;
+export const OVERHEAD_EXPENSES_ID = 1238752;
+export const WATER_ID = 1238847;
+export const KNOWN_502_ITEM_ID = 1238949;
+
+export const DEFAULT_ACCOUNT_ID = 'usf';
+
+export const DEFAULT_ACCOUNTS = [
+  { id: 'usf', name: 'US Foods', shortName: 'USF', isDefault: true, color: '#1d4ed8', wfTierId: 31680 },
+  { id: 'sysco', name: 'Sysco', shortName: 'Sysco', isDefault: false, color: '#0891b2', wfTierId: 31682 },
+  { id: 'pfg', name: 'PFG', shortName: 'PFG', isDefault: false, color: '#7e22ce', wfTierId: null },
+  { id: 'distributor-a', name: 'Local Retail / Direct', shortName: 'Direct', isDefault: false, color: '#157a3c', wfTierId: 31681 },
+];
+
+export const DEFAULT_SETTINGS = {
+  redThreshold: 30,
+  yellowThreshold: 45,
+  defaultTargetMargin: 45,
+  editPin: '5313',
+  wipDecimals: 4,
+  fgDecimals: 2,
+};
+
+export function roundTo(val, decimals = 2) {
+  if (val == null || !Number.isFinite(val)) return null;
+  const factor = Math.pow(10, decimals);
+  return Math.round((val + Math.sign(val) * 1e-12) * factor) / factor;
+}
+
+export function priceForMargin(cost, targetMarginPct) {
+  if (cost == null || !Number.isFinite(cost) || cost <= 0) return null;
+  if (targetMarginPct == null || !Number.isFinite(targetMarginPct) || targetMarginPct >= 99.5) return null;
+  const p = cost / (1 - targetMarginPct / 100);
+  return roundTo(p, 2);
+}
+
+export function marginPct(price, cost) {
+  if (price == null || cost == null || !Number.isFinite(price) || !Number.isFinite(cost) || price <= 0) {
+    return null;
+  }
+  return ((price - cost) / price) * 100;
+}
+
+export function classifyMarginBand(margin, price, settings = DEFAULT_SETTINGS) {
+  if (!(price > 0) || margin == null || !Number.isFinite(margin)) return 'unpriced';
+  if (margin < 0) return 'negative';
+  if (margin < settings.redThreshold) return 'low';
+  if (margin < settings.yellowThreshold) return 'watch';
+  return 'healthy';
+}
+
+/**
+ * Extract initial non-default per-account prices from Wherefour Price Tiers
+ * (non-zero adjustments), leaving US Foods linked directly to inventory `base_price`.
+ */
+export function extractSeedAccountPrices(catalog, accounts = DEFAULT_ACCOUNTS) {
+  const out = {};
+  const tierToAccount = new Map();
+  for (const acc of accounts) {
+    if (!acc.isDefault && acc.wfTierId != null) {
+      tierToAccount.set(Number(acc.wfTierId), acc.id);
+    }
+  }
+  for (const t of catalog.priceTiers || []) {
+    const accId = tierToAccount.get(Number(t.id));
+    if (!accId) continue;
+    for (const ov of t.overrides || []) {
+      const it = catalog.items?.[ov.invId];
+      if (!it || it.retired || it.property !== 'finished_good') continue;
+      const bp = Number(it.basePrice) || 0;
+      if (bp <= 0) continue;
+      let eff = bp;
+      if (ov.action === 'subtract') eff = bp - (Number(ov.flat) || 0);
+      else if (ov.action === 'add') eff = bp + (Number(ov.flat) || 0);
+      if (ov.pct) eff = eff * (1 + Number(ov.pct) / 100);
+      eff = roundTo(eff, 2);
+      if (eff != null && Math.abs(eff - bp) >= 0.005) {
+        if (!out[it.id]) out[it.id] = {};
+        out[it.id][accId] = eff;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Normalize either a raw Wherefour snapshot JSON (`wherefour-fg-margins-snapshot.json`)
+ * OR an already-normalized compact catalog object into the canonical catalog format.
+ */
+export function normalizeCatalog(raw) {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Invalid snapshot payload');
+  }
+  if (raw.format === 'fg-margins-catalog-v1' && raw.items && raw.boms) {
+    return raw;
+  }
+
+  if (!Array.isArray(raw.inventory_items) || !Array.isArray(raw.boms_detail)) {
+    throw new Error('Snapshot missing inventory_items or boms_detail arrays');
+  }
+
+  const items = {};
+  for (const it of raw.inventory_items) {
+    const id = Number(it.id);
+    if (!Number.isFinite(id)) continue;
+    items[id] = {
+      id,
+      name: (it.name || '').trim(),
+      sku: (it.sku || '').trim(),
+      skuRaw: it.sku || '',
+      category: it.category_name || it.list_category || '',
+      property: it.property || 'raw_material',
+      retired: Boolean(it.retired),
+      uom: it.unit_of_use || '',
+      purchaseUom: it.unit_of_purchase || '',
+      purchaseConv: Number(it.purchase_conversion) || 1,
+      stdCost: it.standard_cost != null ? Number(it.standard_cost) : 0,
+      stdCostRaw: it.standard_cost_raw != null ? String(it.standard_cost_raw) : String(it.standard_cost ?? ''),
+      basePrice: it.base_price != null ? Number(it.base_price) : 0,
+      basePriceRaw: it.base_price_raw != null ? String(it.base_price_raw) : '',
+      rate: it.rate != null ? Number(it.rate) : null,
+      http502: it.source === 'detail_page_fallback_edit_502' || id === KNOWN_502_ITEM_ID,
+    };
+  }
+
+  const boms = {};
+  for (const b of raw.boms_detail) {
+    const bomId = Number(b.bom_id);
+    const resId = Number(b.result_inventory_id);
+    if (!Number.isFinite(bomId) || !Number.isFinite(resId)) continue;
+    boms[bomId] = {
+      bomId,
+      versionId: Number(b.bom_version_id) || null,
+      name: (b.bom_name || '').trim(),
+      resultId: resId,
+      yieldQty: Number(b.result_yield_expected) || 0,
+      resultUom: b.result_uom || '',
+      overrideCost: b.override_standard_cost != null && b.override_standard_cost !== ''
+        ? Number(b.override_standard_cost)
+        : null,
+      uiUnitCost: b.ui_unit_standard_cost != null ? Number(b.ui_unit_standard_cost) : null,
+      uiBatchCost: b.ui_batch_standard_cost != null ? Number(b.ui_batch_standard_cost) : null,
+      updatedAt: b.versions_history?.[0]?.updated_at || '',
+      pulls: (b.pulls || []).map((p) => ({
+        invId: Number(p.inventory_id),
+        qty: Number(p.count) || 0,
+        uom: p.uom || '',
+        badge: p.property_badge || '',
+      })),
+    };
+  }
+
+  const details = {};
+  const rawDetails = raw.fg_wip_details || {};
+  for (const [k, d] of Object.entries(rawDetails)) {
+    const id = Number(k);
+    if (!Number.isFinite(id) || !d) continue;
+    const lots = (d.recent_stock_lots || []).slice(0, 6).map((l) => ({
+      date: l.created_at || '',
+      lotCode: l.lot_code || '',
+      lotCost: l.lot_cost != null ? Number(l.lot_cost) : null,
+      onHand: l.on_hand != null ? Number(l.on_hand) : 0,
+      unitCost: l.unit_cost != null ? Number(l.unit_cost) : null,
+      status: l.status || '',
+    }));
+    details[id] = {
+      onHand: d.on_hand_qty != null ? Number(d.on_hand_qty) : 0,
+      onHandUom: d.on_hand_uom || '',
+      totalOnHandCost: d.total_on_hand_cost != null ? Number(d.total_on_hand_cost) : null,
+      wavgCost: d.weighted_avg_cost != null ? Number(d.weighted_avg_cost) : null,
+      lots,
+    };
+  }
+
+  const priceTiers = (raw.price_tiers || []).map((t) => ({
+    id: Number(t.id),
+    name: t.name || '',
+    active: Boolean(t.active),
+    totalItems: (t.items || []).length,
+    overrides: (t.items || [])
+      .filter((ti) => (Number(ti.flat_amount) || 0) !== 0 || (Number(ti.percentage) || 0) !== 0)
+      .map((ti) => ({
+        invId: Number(ti.inventory_id),
+        action: ti.action || 'add',
+        flat: Number(ti.flat_amount) || 0,
+        pct: Number(ti.percentage) || 0,
+        text: ti.adjustment_text || '',
+      })),
+  }));
+
+  return {
+    format: 'fg-margins-catalog-v1',
+    generatedAt: raw.generated_at || new Date().toISOString(),
+    tenantUrl: raw.tenant_url || 'https://authenticgourmet.wherefour.com',
+    items,
+    boms,
+    details,
+    priceTiers,
+    errors: raw.errors || [],
+  };
+}
+
+/**
+ * Core multi-level BOM cost & multi-account margin computation.
+ *
+ * @param {object} catalog - normalized catalog (`fg-margins-catalog-v1`)
+ * @param {object} options
+ *   - whatIfCosts: { [invId]: number } — temporary What-If override costs for RM/OH items
+ *   - stagedChanges: { [invId]: { basePrice?: number, stdCost?: number } } — staged Wherefour edits
+ *   - accounts: Array<{ id, name, shortName, isDefault, color, wfTierId }>
+ *   - accountPrices: { [fgId]: { [accountId]: number } } — per-account custom selling prices
+ *   - settings: threshold settings
+ */
+export function computeModel(catalog, options = {}) {
+  const whatIfCosts = options.whatIfCosts || {};
+  const stagedChanges = options.stagedChanges || {};
+  const accounts = (options.accounts && options.accounts.length) ? options.accounts : DEFAULT_ACCOUNTS;
+  const accountPrices = options.accountPrices || {};
+  const settings = { ...DEFAULT_SETTINGS, ...(options.settings || {}) };
+
+  const defaultAccount = accounts.find((a) => a.isDefault) || accounts[0];
+  const accountById = new Map(accounts.map((a) => [a.id, a]));
+
+  const itemsMap = catalog.items || {};
+  const bomsMap = catalog.boms || {};
+  const detailsMap = catalog.details || {};
+  const itemIds = Object.keys(itemsMap).map(Number);
+
+  // Map result_inventory_id -> active BOM(s)
+  const bomsByResult = new Map();
+  for (const b of Object.values(bomsMap)) {
+    const rid = Number(b.resultId);
+    if (!bomsByResult.has(rid)) bomsByResult.set(rid, []);
+    bomsByResult.get(rid).push(b);
+  }
+
+  const activeBomForItem = new Map();
+  const multiBomResultIds = new Set();
+  for (const [rid, list] of bomsByResult.entries()) {
+    if (list.length > 1) multiBomResultIds.add(rid);
+    activeBomForItem.set(rid, list[0]);
+  }
+
+  // Reverse where-used map & DAG adjacency
+  const deps = new Map();
+  const revDeps = new Map();
+  const directUsedBy = new Map();
+
+  for (const id of itemIds) {
+    deps.set(id, new Set());
+    revDeps.set(id, new Set());
+    directUsedBy.set(id, []);
+  }
+
+  for (const b of Object.values(bomsMap)) {
+    const rid = Number(b.resultId);
+    for (const p of b.pulls) {
+      const pid = Number(p.invId);
+      if (directUsedBy.has(pid)) {
+        directUsedBy.get(pid).push({ bomId: b.bomId, resultId: rid, qty: p.qty, uom: p.uom });
+      }
+    }
+  }
+
+  for (const [rid, b] of activeBomForItem.entries()) {
+    const pSet = deps.get(rid);
+    if (!pSet) continue;
+    for (const p of b.pulls) {
+      const pid = Number(p.invId);
+      if (itemsMap[pid]) {
+        pSet.add(pid);
+        revDeps.get(pid).add(rid);
+      }
+    }
+  }
+
+  // Kahn's topological sort (leaves first)
+  const inDeg = new Map();
+  const queue = [];
+  for (const id of itemIds) {
+    const d = deps.get(id).size;
+    inDeg.set(id, d);
+    if (d === 0) queue.push(id);
+  }
+  queue.sort((a, b) => a - b);
+
+  const topoOrder = [];
+  const depth = new Map();
+  let qIdx = 0;
+  while (qIdx < queue.length) {
+    const u = queue[qIdx++];
+    topoOrder.push(u);
+    const uDeps = deps.get(u);
+    if (uDeps.size === 0) {
+      depth.set(u, 0);
+    } else {
+      let maxD = 0;
+      for (const p of uDeps) {
+        const pd = depth.get(p) || 0;
+        if (pd > maxD) maxD = pd;
+      }
+      depth.set(u, maxD + 1);
+    }
+    for (const parent of revDeps.get(u)) {
+      const nextDeg = inDeg.get(parent) - 1;
+      inDeg.set(parent, nextDeg);
+      if (nextDeg === 0) queue.push(parent);
+    }
+  }
+
+  const cycleIds = itemIds.filter((id) => (inDeg.get(id) || 0) > 0);
+
+  // Price tiers lookup by inventory_id
+  const tierOverridesByItem = new Map();
+  for (const t of catalog.priceTiers || []) {
+    for (const ov of t.overrides || []) {
+      const iid = Number(ov.invId);
+      if (!tierOverridesByItem.has(iid)) tierOverridesByItem.set(iid, []);
+      tierOverridesByItem.get(iid).push({ tierId: t.id, tierName: t.name, ...ov });
+    }
+  }
+
+  // Bottom-up rollup
+  const rollup = new Map();
+  const hasWhatIf = Object.keys(whatIfCosts).length > 0;
+  const leafUsagePerUnit = new Map();
+
+  for (const id of topoOrder) {
+    const it = itemsMap[id];
+    const prop = it.property;
+    const cat = (it.category || '').toLowerCase();
+    const storedStd = Number(it.stdCost) || 0;
+    const whatIfLeaf = Object.prototype.hasOwnProperty.call(whatIfCosts, id)
+      ? Number(whatIfCosts[id])
+      : storedStd;
+
+    const bom = activeBomForItem.get(id);
+
+    if (!bom || !(bom.yieldQty > 0)) {
+      const baseComps = { ingredients: 0, packaging: 0, laborBakery: 0, laborPackaging: 0, overhead: 0, unresolved: 0 };
+      const wiComps = { ...baseComps };
+      let lbHrs = 0;
+      let lpHrs = 0;
+
+      const assign = (target, val) => {
+        if (id === LABOR_BAKERY_ID) target.laborBakery = val;
+        else if (id === LABOR_PACKAGING_ID) target.laborPackaging = val;
+        else if (id === OVERHEAD_EXPENSES_ID || id === WATER_ID || prop === 'overhead') target.overhead = val;
+        else if (cat === 'packaging') target.packaging = val;
+        else if (prop === 'raw_material') target.ingredients = val;
+        else target.unresolved = val;
+      };
+
+      assign(baseComps, storedStd);
+      assign(wiComps, whatIfLeaf);
+      if (id === LABOR_BAKERY_ID) lbHrs = 1;
+      if (id === LABOR_PACKAGING_ID) lpHrs = 1;
+
+      const leafMap = new Map();
+      leafMap.set(id, 1);
+      leafUsagePerUnit.set(id, leafMap);
+
+      rollup.set(id, {
+        hasBom: false,
+        depth: depth.get(id) || 0,
+        storedStd,
+        wf1LvlUnit: null,
+        cascadedUnit: storedStd,
+        whatIfUnit: whatIfLeaf,
+        cascadedUnit502Frozen: storedStd,
+        components: baseComps,
+        whatIfComponents: wiComps,
+        directLaborUnit: 0,
+        laborBakeryHrs: lbHrs,
+        laborPackagingHrs: lpHrs,
+        hasOverride: false,
+        overrideUnit: null,
+        wipPullIds: [],
+        staleWipPullIds: [],
+        retiredPulls: [],
+        zeroCostPulls: [],
+      });
+    } else {
+      const yld = bom.yieldQty;
+      let batch1Lvl = 0;
+      let batchCasc = 0;
+      let batchWhatIf = 0;
+      let batch502Frozen = 0;
+      let directLaborBatch = 0;
+      let lbHrsBatch = 0;
+      let lpHrsBatch = 0;
+
+      const batchComps = { ingredients: 0, packaging: 0, laborBakery: 0, laborPackaging: 0, overhead: 0, unresolved: 0 };
+      const batchWiComps = { ingredients: 0, packaging: 0, laborBakery: 0, laborPackaging: 0, overhead: 0, unresolved: 0 };
+      const wipPullIds = [];
+      const staleWipPullIds = [];
+      const retiredPulls = [];
+      const zeroCostPulls = [];
+      const myLeafMap = new Map();
+
+      for (const p of bom.pulls) {
+        const pid = Number(p.invId);
+        const qty = Number(p.qty) || 0;
+        const pIt = itemsMap[pid];
+        const pRoll = rollup.get(pid);
+        if (!pIt || !pRoll) continue;
+
+        const pStored = Number(pIt.stdCost) || 0;
+        batch1Lvl += qty * pStored;
+        batchCasc += qty * pRoll.cascadedUnit;
+        batchWhatIf += qty * pRoll.whatIfUnit;
+
+        const pFrozen = pIt.http502 || (pIt.property === 'work_in_progress' && (pRoll.retiredPulls.length > 0 || pRoll.zeroCostPulls.length > 0))
+          ? pStored
+          : pRoll.hasBom
+            ? roundTo(pRoll.cascadedUnit502Frozen, pIt.property === 'work_in_progress' ? settings.wipDecimals : settings.fgDecimals)
+            : pStored;
+        batch502Frozen += qty * pFrozen;
+
+        for (const ck of Object.keys(batchComps)) {
+          batchComps[ck] += qty * pRoll.components[ck];
+          batchWiComps[ck] += qty * pRoll.whatIfComponents[ck];
+        }
+
+        if (pid === LABOR_BAKERY_ID || pid === LABOR_PACKAGING_ID) {
+          directLaborBatch += qty * pStored;
+        }
+        lbHrsBatch += qty * pRoll.laborBakeryHrs;
+        lpHrsBatch += qty * pRoll.laborPackagingHrs;
+
+        if (pIt.property === 'work_in_progress') {
+          wipPullIds.push(pid);
+          if (Math.abs(pRoll.cascadedUnit - pStored) >= 0.005) {
+            staleWipPullIds.push(pid);
+          }
+        }
+        if (pIt.retired) retiredPulls.push({ id: pid, name: pIt.name, qty, uom: p.uom });
+        if (pStored === 0 && pid !== WATER_ID) zeroCostPulls.push({ id: pid, name: pIt.name, qty, uom: p.uom });
+
+        const childLeaves = leafUsagePerUnit.get(pid);
+        if (childLeaves) {
+          for (const [leafId, leafQty] of childLeaves.entries()) {
+            myLeafMap.set(leafId, (myLeafMap.get(leafId) || 0) + (qty * leafQty) / yld);
+          }
+        }
+      }
+
+      leafUsagePerUnit.set(id, myLeafMap);
+
+      const unit1Lvl = batch1Lvl / yld;
+      const unitCasc = batchCasc / yld;
+      const unitWhatIf = batchWhatIf / yld;
+      const unit502Frozen = batch502Frozen / yld;
+
+      const unitComps = {};
+      const unitWiComps = {};
+      for (const ck of Object.keys(batchComps)) {
+        unitComps[ck] = batchComps[ck] / yld;
+        unitWiComps[ck] = batchWiComps[ck] / yld;
+      }
+
+      rollup.set(id, {
+        hasBom: true,
+        bomId: bom.bomId,
+        bomName: bom.name,
+        yieldQty: yld,
+        resultUom: bom.resultUom,
+        updatedAt: bom.updatedAt,
+        depth: depth.get(id) || 1,
+        storedStd,
+        wf1LvlBatch: batch1Lvl,
+        wf1LvlUnit: unit1Lvl,
+        uiUnitCost: bom.uiUnitCost,
+        uiBatchCost: bom.uiBatchCost,
+        cascadedBatch: batchCasc,
+        cascadedUnit: unitCasc,
+        whatIfUnit: unitWhatIf,
+        cascadedUnit502Frozen: unit502Frozen,
+        components: unitComps,
+        whatIfComponents: unitWiComps,
+        directLaborUnit: directLaborBatch / yld,
+        laborBakeryHrs: lbHrsBatch / yld,
+        laborPackagingHrs: lpHrsBatch / yld,
+        hasOverride: bom.overrideCost != null,
+        overrideBatch: bom.overrideCost,
+        overrideUnit: bom.overrideCost != null ? bom.overrideCost / yld : null,
+        wipPullIds,
+        staleWipPullIds,
+        retiredPulls,
+        zeroCostPulls,
+      });
+    }
+  }
+
+  // Build WIP rows
+  const wipRows = [];
+  for (const id of itemIds) {
+    const it = itemsMap[id];
+    if (it.retired || it.property !== 'work_in_progress') continue;
+    const r = rollup.get(id);
+    const det = detailsMap[id] || {};
+    const staged = stagedChanges[id] || {};
+    const stored = r.storedStd;
+    const casc = r.cascadedUnit;
+    const delta = r.hasBom ? casc - stored : 0;
+    const deltaPct = r.hasBom && stored > 0 ? (delta / stored) * 100 : null;
+    const activeParents = (directUsedBy.get(id) || []).filter((u) => itemsMap[u.resultId] && !itemsMap[u.resultId].retired);
+
+    const flags = [];
+    if (it.http502) flags.push('EDIT_PAGE_HTTP_502');
+    if (multiBomResultIds.has(id)) flags.push('MULTI_BOM');
+    if (r.hasOverride) flags.push('BOM_OVERRIDE');
+    if (r.retiredPulls.length) flags.push('RETIRED_PULL');
+    if (r.zeroCostPulls.length) flags.push('ZERO_COST_PULL');
+
+    let bucket = 'ALIGNED_WIP';
+    if (!r.hasBom) bucket = 'NO_ACTIVE_BOM_WIP';
+    else if (it.http502) bucket = 'BLOCKED_HTTP_502_WIP';
+    else if (flags.length > 0) bucket = 'REVIEW_WIP';
+    else if (Math.abs(delta) >= 0.005) bucket = 'UPDATE_WIP_CLEAN';
+
+    wipRows.push({
+      id,
+      name: it.name,
+      sku: it.sku,
+      uom: it.uom,
+      depth: r.depth,
+      bomId: r.bomId || null,
+      yieldQty: r.yieldQty || null,
+      storedStd: stored,
+      storedStdRaw: it.stdCostRaw,
+      wf1LvlUnit: r.wf1LvlUnit,
+      cascadedUnit: casc,
+      whatIfUnit: r.whatIfUnit,
+      proposedStd: r.hasBom ? roundTo(casc, settings.wipDecimals) : null,
+      stagedStd: staged.stdCost != null ? Number(staged.stdCost) : null,
+      delta,
+      deltaPct,
+      onHand: det.onHand || 0,
+      wavgCost: det.wavgCost ?? null,
+      usedInCount: activeParents.length,
+      usedInNames: activeParents.map((u) => itemsMap[u.resultId].name),
+      flags,
+      bucket,
+      components: r.components,
+    });
+  }
+  wipRows.sort((a, b) => a.name.localeCompare(b.name));
+
+  // Build FG rows + Per-Account Pricing & Individual Margin Rows
+  const fgRows = [];
+  const accountMarginRows = []; // Expanded per-account margin lines (default US Foods + every custom account price)
+
+  for (const id of itemIds) {
+    const it = itemsMap[id];
+    if (it.retired || it.property !== 'finished_good') continue;
+    const r = rollup.get(id);
+    const det = detailsMap[id] || {};
+    const staged = stagedChanges[id] || {};
+    const bom = activeBomForItem.get(id);
+
+    const stored = r.storedStd;
+    // Default account (US Foods) price comes from Wherefour inventory base_price (or staged override)
+    const basePrice = Number(it.basePrice) || 0;
+    const effectivePrice = staged.basePrice != null ? Number(staged.basePrice) : basePrice;
+    const trueCost = r.hasBom ? r.cascadedUnit : stored;
+    const practicalSyncCost = r.hasBom ? r.cascadedUnit502Frozen : stored;
+    const activeCost = hasWhatIf ? (r.hasBom ? r.whatIfUnit : stored) : trueCost;
+    const comps = hasWhatIf ? r.whatIfComponents : r.components;
+
+    const deltaVsStored = r.hasBom ? practicalSyncCost - stored : 0;
+    const deltaVs1Lvl = r.hasBom && r.wf1LvlUnit != null ? trueCost - r.wf1LvlUnit : 0;
+    const deltaPct = r.hasBom && stored > 0 ? (deltaVsStored / stored) * 100 : null;
+    const whatIfDelta = hasWhatIf && r.hasBom ? r.whatIfUnit - r.cascadedUnit : 0;
+
+    const totalLabor = comps.laborBakery + comps.laborPackaging;
+    const mStored = marginPct(basePrice, stored);
+    const mTrue = marginPct(basePrice, trueCost);
+    const mEffective = marginPct(effectivePrice, activeCost);
+    const mDrift = mTrue != null && mStored != null ? mTrue - mStored : null;
+    const profitUnit = effectivePrice > 0 ? effectivePrice - activeCost : null;
+    const laborPctCost = activeCost > 0 ? (totalLabor / activeCost) * 100 : null;
+    const laborPctPrice = effectivePrice > 0 ? (totalLabor / effectivePrice) * 100 : null;
+
+    // BOM health checks
+    const flags = [];
+    const healthIssues = [];
+    if (r.hasBom && bom) {
+      if (r.components.ingredients === 0 && r.components.unresolved === 0) healthIssues.push('NO_INGREDIENTS');
+      if (r.components.packaging === 0 && (r.components.laborBakery + r.components.laborPackaging) === 0) {
+        healthIssues.push('NO_PACKAGING_OR_LABOR');
+      } else if (r.components.packaging === 0) {
+        flags.push('NO_PACKAGING');
+      } else if ((r.components.laborBakery + r.components.laborPackaging) === 0) {
+        flags.push('NO_LABOR');
+      }
+      for (const p of bom.pulls) {
+        const pIt = itemsMap[p.invId];
+        if (pIt && pIt.name.toLowerCase().includes('upc sticker label') && bom.yieldQty > 0) {
+          const ratio = p.qty / bom.yieldQty;
+          if (ratio < 0.8 || ratio > 1.25) {
+            healthIssues.push(`LABEL_YIELD_MISMATCH(${Math.round(p.qty)}_vs_${bom.yieldQty})`);
+          }
+        }
+      }
+    }
+    if (multiBomResultIds.has(id)) flags.push('MULTI_BOM');
+    if (r.hasOverride) flags.push('BOM_OVERRIDE');
+    if (r.retiredPulls.length) flags.push('RETIRED_PULL');
+    if (r.zeroCostPulls.length) flags.push('ZERO_COST_PULL');
+    if (r.wipPullIds.includes(KNOWN_502_ITEM_ID)) flags.push('USES_502_WIP');
+    if (basePrice <= 0) flags.push('MISSING_BASE_PRICE');
+    if (r.staleWipPullIds.length) flags.push(`STALE_WIPS:${r.staleWipPullIds.length}`);
+    for (const hi of healthIssues) flags.push(hi);
+
+    let bucket = 'ALIGNED_FG';
+    if (!r.hasBom) bucket = 'NO_ACTIVE_BOM_FG';
+    else if (
+      flags.includes('BOM_OVERRIDE') ||
+      flags.includes('MULTI_BOM') ||
+      flags.includes('RETIRED_PULL') ||
+      flags.includes('ZERO_COST_PULL') ||
+      healthIssues.length > 0
+    ) {
+      bucket = 'RED_FLAG_REVIEW_FG';
+    } else if (flags.includes('USES_502_WIP')) {
+      bucket = 'AFFECTED_BY_502_WIP_FG';
+    } else if (Math.abs(deltaVsStored) >= 0.005) {
+      bucket = 'UPDATE_FG_CLEAN';
+    }
+
+    const lots = det.lots || [];
+    const latestLot = lots.find((l) => l.unitCost != null) || null;
+    const wavgCost = det.wavgCost != null && det.wavgCost > 0 ? det.wavgCost : null;
+    const woDiffPct = wavgCost != null && trueCost > 0 ? ((wavgCost - trueCost) / trueCost) * 100 : null;
+    const band = classifyMarginBand(mEffective, effectivePrice, settings);
+
+    // Build per-account pricing & individual margin entries for this FG (same standard cost!)
+    const rawItemAccPrices = accountPrices[id] || {};
+    const customAccountEntries = [];
+    for (const [accId, accPriceRaw] of Object.entries(rawItemAccPrices)) {
+      if (accId === defaultAccount.id) continue;
+      const acc = accountById.get(accId);
+      const pVal = Number(accPriceRaw);
+      if (!acc || !Number.isFinite(pVal) || pVal <= 0) continue;
+      const accMargin = marginPct(pVal, activeCost);
+      const accMarginTrue = marginPct(pVal, trueCost);
+      const accProfit = pVal - activeCost;
+      const vsDefault = effectivePrice > 0 ? pVal - effectivePrice : null;
+      customAccountEntries.push({
+        accountId: acc.id,
+        accountName: acc.name,
+        shortName: acc.shortName || acc.name,
+        color: acc.color || '#334155',
+        isDefault: false,
+        price: pVal,
+        cost: activeCost,
+        trueCost,
+        margin: accMargin,
+        marginTrue: accMarginTrue,
+        profit: accProfit,
+        band: classifyMarginBand(accMargin, pVal, settings),
+        vsDefault,
+      });
+    }
+    customAccountEntries.sort((a, b) => (a.margin ?? 999) - (b.margin ?? 999));
+
+    // All pricing entries for this FG (Default US Foods first, then any custom accounts)
+    const defaultEntry = {
+      accountId: defaultAccount.id,
+      accountName: defaultAccount.name,
+      shortName: defaultAccount.shortName || defaultAccount.name,
+      color: defaultAccount.color || '#1d4ed8',
+      isDefault: true,
+      price: effectivePrice,
+      basePrice,
+      stagedPrice: staged.basePrice != null ? Number(staged.basePrice) : null,
+      cost: activeCost,
+      trueCost,
+      margin: mEffective,
+      marginTrue: mTrue,
+      profit: profitUnit,
+      band,
+      vsDefault: 0,
+    };
+    const allAccountEntries = [defaultEntry, ...customAccountEntries];
+
+    // Check highest selling price across all accounts vs US Foods default
+    const pricedEntries = allAccountEntries.filter((e) => e.price > 0);
+    const highestPriceEntry = pricedEntries.reduce(
+      (best, cur) => (!best || cur.price > best.price ? cur : best),
+      null
+    );
+    const lowestMarginEntry = pricedEntries.reduce(
+      (worst, cur) => (cur.margin != null && (!worst || cur.margin < worst.margin) ? cur : worst),
+      null
+    );
+    const hasHigherNonDefaultPrice =
+      highestPriceEntry != null &&
+      !highestPriceEntry.isDefault &&
+      effectivePrice > 0 &&
+      highestPriceEntry.price - effectivePrice >= 0.01;
+
+    const fgRow = {
+      id,
+      name: it.name,
+      sku: it.sku,
+      uom: it.uom,
+      depth: r.depth,
+      bomId: r.bomId || null,
+      yieldQty: r.yieldQty || null,
+      resultUom: r.resultUom || it.uom,
+      updatedAt: r.updatedAt || '',
+      basePrice,
+      stagedPrice: staged.basePrice != null ? Number(staged.basePrice) : null,
+      effectivePrice,
+      storedStd: stored,
+      storedStdRaw: it.stdCostRaw,
+      wf1LvlUnit: r.wf1LvlUnit,
+      cascadedUnit: trueCost,
+      whatIfUnit: activeCost,
+      cascadedUnit502Frozen: r.cascadedUnit502Frozen,
+      proposedStd: r.hasBom ? roundTo(practicalSyncCost, settings.fgDecimals) : null,
+      stagedStd: staged.stdCost != null ? Number(staged.stdCost) : null,
+      overrideUnit: r.overrideUnit,
+      deltaVsStored,
+      deltaVs1Lvl,
+      deltaPct,
+      whatIfDelta,
+      marginStored: mStored,
+      marginTrue: mTrue,
+      marginEffective: mEffective,
+      marginDrift: mDrift,
+      profitUnit,
+      band,
+      components: comps,
+      totalLabor,
+      laborPctCost,
+      laborPctPrice,
+      laborBakeryHrs: r.laborBakeryHrs,
+      laborPackagingHrs: r.laborPackagingHrs,
+      totalLaborHrs: r.laborBakeryHrs + r.laborPackagingHrs,
+      onHand: det.onHand || 0,
+      totalOnHandCost: det.totalOnHandCost ?? null,
+      wavgCost,
+      woDiffPct,
+      latestLot,
+      lots,
+      staleWipNames: r.staleWipPullIds.map((wid) => itemsMap[wid]?.name || `#${wid}`),
+      tierOverrides: tierOverridesByItem.get(id) || [],
+      accountEntries: allAccountEntries,
+      customAccounts: customAccountEntries,
+      highestPriceEntry,
+      lowestMarginEntry,
+      hasHigherNonDefaultPrice,
+      flags,
+      healthIssues,
+      bucket,
+      isStale: r.hasBom && Math.abs(deltaVsStored) >= 0.005,
+      isStaged: staged.basePrice != null || staged.stdCost != null,
+    };
+    fgRows.push(fgRow);
+
+    // Emit expanded per-account rows (default account + each custom account price)
+    for (const ae of allAccountEntries) {
+      accountMarginRows.push({
+        rowKey: `${id}:${ae.accountId}`,
+        fgId: id,
+        fg: fgRow,
+        accountId: ae.accountId,
+        accountName: ae.accountName,
+        accountShort: ae.shortName,
+        accountColor: ae.color,
+        isDefaultAccount: ae.isDefault,
+        isCustomPrice: !ae.isDefault,
+        price: ae.price,
+        cost: activeCost,
+        margin: ae.margin,
+        profit: ae.profit,
+        band: ae.band,
+        vsDefault: ae.vsDefault,
+      });
+    }
+  }
+
+  fgRows.sort((a, b) => {
+    const ma = a.marginEffective == null ? 9999 : a.marginEffective;
+    const mb = b.marginEffective == null ? 9999 : b.marginEffective;
+    return ma - mb;
+  });
+
+  accountMarginRows.sort((a, b) => {
+    const ma = a.margin == null ? 9999 : a.margin;
+    const mb = b.margin == null ? 9999 : b.margin;
+    return ma - mb;
+  });
+
+  // Compute RM & Overhead exposure index
+  const leafItems = [];
+  for (const id of itemIds) {
+    const it = itemsMap[id];
+    if (it.retired) continue;
+    if (it.property !== 'raw_material' && it.property !== 'overhead') continue;
+
+    const impactedFgs = [];
+    let totalCostExposure = 0;
+    for (const fg of fgRows) {
+      const lm = leafUsagePerUnit.get(fg.id);
+      if (lm && lm.has(id)) {
+        const qtyPerCase = lm.get(id);
+        const costPerCase = qtyPerCase * (Number(it.stdCost) || 0);
+        impactedFgs.push({
+          fgId: fg.id,
+          name: fg.name,
+          sku: fg.sku,
+          qtyPerCase,
+          costPerCase,
+          fgBasePrice: fg.basePrice,
+          fgMargin: fg.marginEffective,
+        });
+        totalCostExposure += costPerCase;
+      }
+    }
+    impactedFgs.sort((a, b) => b.costPerCase - a.costPerCase);
+
+    const currentCost = Number(it.stdCost) || 0;
+    const simCost = Object.prototype.hasOwnProperty.call(whatIfCosts, id) ? Number(whatIfCosts[id]) : currentCost;
+
+    leafItems.push({
+      id,
+      name: it.name,
+      sku: it.sku,
+      category: it.category,
+      property: it.property,
+      uom: it.uom,
+      purchaseUom: it.purchaseUom,
+      purchaseConv: it.purchaseConv,
+      stdCost: currentCost,
+      simCost,
+      isOverridden: Object.prototype.hasOwnProperty.call(whatIfCosts, id),
+      usedInFgCount: impactedFgs.length,
+      totalCostPerCaseSum: totalCostExposure,
+      impactedFgs,
+    });
+  }
+  leafItems.sort((a, b) => b.totalCostPerCaseSum - a.totalCostPerCaseSum);
+
+  // KPIs
+  const pricedFgs = fgRows.filter((f) => f.effectivePrice > 0 && f.bomId && f.bucket !== 'RED_FLAG_REVIEW_FG');
+  const avgMargin = pricedFgs.length
+    ? pricedFgs.reduce((acc, f) => acc + (f.marginEffective || 0), 0) / pricedFgs.length
+    : null;
+  const avgLaborPct = pricedFgs.length
+    ? pricedFgs.reduce((acc, f) => acc + (f.laborPctCost || 0), 0) / pricedFgs.length
+    : null;
+
+  // Count custom account prices
+  const customAccountPriceCount = fgRows.reduce((acc, f) => acc + f.customAccounts.length, 0);
+
+  const kpis = {
+    totalFgs: fgRows.length,
+    pricedFgs: pricedFgs.length,
+    avgMargin,
+    avgLaborPct,
+    negativeCount: pricedFgs.filter((f) => f.marginEffective < 0).length,
+    lowCount: pricedFgs.filter((f) => f.marginEffective < settings.redThreshold).length,
+    watchCount: pricedFgs.filter((f) => f.marginEffective >= settings.redThreshold && f.marginEffective < settings.yellowThreshold).length,
+    healthyCount: pricedFgs.filter((f) => f.marginEffective >= settings.yellowThreshold).length,
+    missingPriceCount: fgRows.filter((f) => f.basePrice <= 0).length,
+    staleWipCleanCount: wipRows.filter((w) => w.bucket === 'UPDATE_WIP_CLEAN').length,
+    staleFgCleanCount: fgRows.filter((f) => f.bucket === 'UPDATE_FG_CLEAN').length,
+    redFlagFgCount: fgRows.filter((f) => f.bucket === 'RED_FLAG_REVIEW_FG').length,
+    noBomFgCount: fgRows.filter((f) => f.bucket === 'NO_ACTIVE_BOM_FG').length,
+    totalOnHandValue: fgRows.reduce((acc, f) => acc + (f.totalOnHandCost || 0), 0),
+    customAccountPriceCount,
+    stagedCount: Object.keys(stagedChanges).filter((k) => {
+      const s = stagedChanges[k];
+      return s && (s.basePrice != null || s.stdCost != null);
+    }).length,
+  };
+
+  return {
+    fgRows,
+    accountMarginRows,
+    wipRows,
+    leafItems,
+    accounts,
+    defaultAccount,
+    rollup,
+    activeBomForItem,
+    directUsedBy,
+    kpis,
+    cycleIds,
+    hasWhatIf,
+  };
+}
+
+/**
+ * Helper: resolve display price & margin for an FG under any account view mode:
+ *   - 'usf' (default): uses US Foods / Wherefour base_price
+ *   - specific accountId: uses that account's custom price if set, else falls back to US Foods default
+ */
+export function resolveFgForAccount(fg, accountId, settings = DEFAULT_SETTINGS) {
+  if (!accountId || accountId === DEFAULT_ACCOUNT_ID || accountId === 'all') {
+    return {
+      price: fg.effectivePrice,
+      isCustom: false,
+      isFallback: false,
+      margin: fg.marginEffective,
+      profit: fg.profitUnit,
+      band: fg.band,
+      vsDefault: 0,
+    };
+  }
+  const match = fg.customAccounts.find((a) => a.accountId === accountId);
+  if (match) {
+    return {
+      price: match.price,
+      isCustom: true,
+      isFallback: false,
+      margin: match.margin,
+      profit: match.profit,
+      band: match.band,
+      vsDefault: match.vsDefault,
+    };
+  }
+  return {
+    price: fg.effectivePrice,
+    isCustom: false,
+    isFallback: true,
+    margin: fg.marginEffective,
+    profit: fg.profitUnit,
+    band: fg.band,
+    vsDefault: 0,
+  };
+}
+
+/**
+ * Build an expandable recursive BOM tree for a given inventory item (FG or WIP).
+ */
+export function buildBomTree(catalog, model, invId, scaleFactor = 1, visited = new Set()) {
+  const id = Number(invId);
+  const it = catalog.items[id];
+  const r = model.rollup.get(id);
+  const bom = model.activeBomForItem.get(id);
+  if (!it || !r) return null;
+
+  const node = {
+    id,
+    name: it.name,
+    sku: it.sku,
+    property: it.property,
+    category: it.category,
+    uom: it.uom,
+    retired: it.retired,
+    http502: Boolean(it.http502),
+    storedStd: r.storedStd,
+    cascadedUnit: r.cascadedUnit,
+    whatIfUnit: r.whatIfUnit,
+    hasBom: r.hasBom,
+    bomId: r.bomId || null,
+    yieldQty: bom?.yieldQty || 1,
+    resultUom: bom?.resultUom || it.uom,
+    overrideBatch: bom?.overrideCost ?? null,
+    children: [],
+  };
+
+  if (bom && bom.yieldQty > 0 && !visited.has(id)) {
+    const nextVisited = new Set(visited);
+    nextVisited.add(id);
+    for (const p of bom.pulls) {
+      const pid = Number(p.invId);
+      const pIt = catalog.items[pid];
+      const pRoll = model.rollup.get(pid);
+      if (!pIt || !pRoll) continue;
+      const qtyPerParentUnit = p.qty / bom.yieldQty;
+      const effectiveQty = qtyPerParentUnit * scaleFactor;
+      const childNode = buildBomTree(catalog, model, pid, effectiveQty, nextVisited);
+      node.children.push({
+        ...childNode,
+        pullQtyBatch: p.qty,
+        pullUom: p.uom,
+        pullQtyPerRootUnit: effectiveQty,
+        lineCostStoredPerRoot: effectiveQty * pRoll.storedStd,
+        lineCostCascadedPerRoot: effectiveQty * pRoll.cascadedUnit,
+        lineCostWhatIfPerRoot: effectiveQty * pRoll.whatIfUnit,
+        lineCostBatch: p.qty * pRoll.cascadedUnit,
+        isStaleWip: pIt.property === 'work_in_progress' && Math.abs(pRoll.cascadedUnit - pRoll.storedStd) >= 0.005,
+      });
+    }
+    node.children.sort((a, b) => b.lineCostWhatIfPerRoot - a.lineCostWhatIfPerRoot);
+  }
+
+  return node;
+}
+
+/**
+ * Build a strictly topologically ordered Wherefour Push Queue from `stagedChanges`:
+ *   Phase 1: WIP Standard Costs (depth ascending, 4 decimals)
+ *   Phase 2: FG Standard Costs (depth ascending, 2 decimals, combined with base_price if both staged)
+ *   Phase 3: FG Base Prices (US Foods default base_price, 2 decimals)
+ */
+export function buildPushPlan(catalog, model, stagedChanges, settings = DEFAULT_SETTINGS) {
+  const phase1WipStd = [];
+  const phase2FgStd = [];
+  const phase3FgPrice = [];
+
+  const entries = Object.entries(stagedChanges || {})
+    .map(([k, v]) => ({ id: Number(k), ...v }))
+    .filter((e) => Number.isFinite(e.id) && catalog.items[e.id] && (e.stdCost != null || e.basePrice != null));
+
+  for (const e of entries) {
+    const it = catalog.items[e.id];
+    const r = model.rollup.get(e.id);
+    if (it.http502) continue;
+
+    if (it.property === 'work_in_progress' && e.stdCost != null) {
+      const target = roundTo(Number(e.stdCost), settings.wipDecimals);
+      if (Math.abs(target - (it.stdCost || 0)) >= 0.0001) {
+        phase1WipStd.push({
+          phase: 1,
+          kind: 'wip_std_cost',
+          id: e.id,
+          name: it.name,
+          sku: it.sku,
+          depth: r?.depth || 1,
+          oldStdCost: it.stdCost,
+          newStdCost: target,
+          newStdCostStr: target.toFixed(settings.wipDecimals),
+          oldBasePrice: it.basePrice,
+          newBasePrice: null,
+          newBasePriceStr: null,
+        });
+      }
+    } else if (it.property === 'finished_good') {
+      const hasStd = e.stdCost != null && Math.abs(roundTo(Number(e.stdCost), settings.fgDecimals) - (it.stdCost || 0)) >= 0.005;
+      const hasPrice = e.basePrice != null && Math.abs(roundTo(Number(e.basePrice), 2) - (it.basePrice || 0)) >= 0.005;
+      if (hasStd) {
+        const targetStd = roundTo(Number(e.stdCost), settings.fgDecimals);
+        const targetPrice = hasPrice ? roundTo(Number(e.basePrice), 2) : null;
+        phase2FgStd.push({
+          phase: 2,
+          kind: hasPrice ? 'fg_std_and_price' : 'fg_std_cost',
+          id: e.id,
+          name: it.name,
+          sku: it.sku,
+          depth: r?.depth || 1,
+          oldStdCost: it.stdCost,
+          newStdCost: targetStd,
+          newStdCostStr: targetStd.toFixed(settings.fgDecimals),
+          oldBasePrice: it.basePrice,
+          newBasePrice: targetPrice,
+          newBasePriceStr: targetPrice != null ? targetPrice.toFixed(2) : null,
+        });
+      } else if (hasPrice) {
+        const targetPrice = roundTo(Number(e.basePrice), 2);
+        phase3FgPrice.push({
+          phase: 3,
+          kind: 'fg_base_price',
+          id: e.id,
+          name: it.name,
+          sku: it.sku,
+          depth: r?.depth || 1,
+          oldStdCost: it.stdCost,
+          newStdCost: null,
+          newStdCostStr: null,
+          oldBasePrice: it.basePrice,
+          newBasePrice: targetPrice,
+          newBasePriceStr: targetPrice.toFixed(2),
+        });
+      }
+    }
+  }
+
+  phase1WipStd.sort((a, b) => a.depth - b.depth || a.name.localeCompare(b.name));
+  phase2FgStd.sort((a, b) => a.depth - b.depth || a.name.localeCompare(b.name));
+  phase3FgPrice.sort((a, b) => a.name.localeCompare(b.name));
+
+  return {
+    generatedAt: new Date().toISOString(),
+    tenantUrl: catalog.tenantUrl || 'https://authenticgourmet.wherefour.com',
+    phase1WipStd,
+    phase2FgStd,
+    phase3FgPrice,
+    allSteps: [...phase1WipStd, ...phase2FgStd, ...phase3FgPrice],
+  };
+}
+
+/**
+ * Create a lightweight historical snapshot summary for Firebase RTDB.
+ */
+export function buildHistoryEntry(catalog, model, label = 'Wherefour Pull') {
+  const items = {};
+  for (const fg of model.fgRows) {
+    items[fg.id] = {
+      p: roundTo(fg.basePrice, 2),
+      sc: roundTo(fg.storedStd, 2),
+      tc: roundTo(fg.cascadedUnit, 2),
+      m: fg.marginTrue != null ? roundTo(fg.marginTrue, 1) : null,
+      l: fg.laborPctCost != null ? roundTo(fg.laborPctCost, 0) : null,
+    };
+  }
+  return {
+    id: 'snap_' + Date.now().toString(36),
+    at: catalog.generatedAt || new Date().toISOString(),
+    label,
+    kpis: {
+      avgMargin: model.kpis.avgMargin != null ? roundTo(model.kpis.avgMargin, 1) : null,
+      lowCount: model.kpis.lowCount,
+      negativeCount: model.kpis.negativeCount,
+      staleWips: model.kpis.staleWipCleanCount,
+      staleFgs: model.kpis.staleFgCleanCount,
+      pricedFgs: model.kpis.pricedFgs,
+    },
+    items,
+  };
+}
