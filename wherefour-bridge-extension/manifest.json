@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Wherefour Margins Bridge — Authentic Gourmet",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Fast private read-only local bridge connecting the Authentic Gourmet FG Margins web app to your logged-in Wherefour ERP session (5x faster concurrent pulls, dynamic Price Tiers, incremental Customer Orders catalog sync, and Quick Sync — never writes to Wherefour).",
   "permissions": [
     "offscreen"

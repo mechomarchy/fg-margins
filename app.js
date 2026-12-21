@@ -218,9 +218,37 @@ function requireEditUnlocked() {
   return false;
 }
 
+function getAdminOnlyAccountSet() {
+  return new Set(Array.isArray(state?.settings?.adminOnlyAccountIds) ? state.settings.adminOnlyAccountIds : []);
+}
+
+function isAccountVisibleInCurrentMode(accountId) {
+  if (prefs.editUnlocked) return true;
+  if (!accountId || accountId === 'all' || accountId === model?.defaultAccount?.id) return true;
+  return !getAdminOnlyAccountSet().has(accountId);
+}
+
+function sanitizeLoadedState(s) {
+  if (!s) return s;
+  // Auto-remove any legacy bogus "edit" account created before offscreen.js v2.1.1 fix
+  if (Array.isArray(s.accounts)) {
+    s.accounts = s.accounts.filter((a) => a && !/^(edit|view|show|delete|clone)$/i.test(String(a.name || a.id || '').trim()));
+  }
+  if (s.accountCatalogs) delete s.accountCatalogs.edit;
+  if (s.accountPrices) {
+    for (const fid of Object.keys(s.accountPrices)) {
+      if (s.accountPrices[fid]?.edit != null) {
+        delete s.accountPrices[fid].edit;
+        if (Object.keys(s.accountPrices[fid]).length === 0) delete s.accountPrices[fid];
+      }
+    }
+  }
+  return s;
+}
+
 function handleRemoteState(remote) {
   if (!remote || !remote.catalog) return;
-  state = {
+  state = sanitizeLoadedState({
     version: 1,
     catalog: normalizeCatalog(remote.catalog),
     accounts: Array.isArray(remote.accounts) && remote.accounts.length ? remote.accounts : structuredClone(DEFAULT_ACCOUNTS),
@@ -232,7 +260,7 @@ function handleRemoteState(remote) {
     settings: { ...DEFAULT_SETTINGS, ...(remote.settings || {}) },
     history: Array.isArray(remote.history) ? remote.history : [],
     pushLogs: Array.isArray(remote.pushLogs) ? remote.pushLogs : [],
-  };
+  });
   saveLocalState(state);
   recompute();
   renderAll();
@@ -244,10 +272,10 @@ async function init() {
   syncManager.applyParamsFromUrl();
   const cached = loadLocalState();
   if (cached && Object.keys(cached.catalog.items).length > 0) {
-    state = { ...cached, stagedChanges: {} };
+    state = sanitizeLoadedState({ ...cached, stagedChanges: {} });
   } else {
     const localSeed = await fetchLocalSeedIfPresent();
-    state = localSeed ? createInitialStateFromSeed(localSeed) : createEmptyState();
+    state = sanitizeLoadedState(localSeed ? createInitialStateFromSeed(localSeed) : createEmptyState());
     state.stagedChanges = {};
     if (localSeed) saveLocalState(state);
   }
@@ -277,7 +305,7 @@ async function init() {
 
   // Register offline PWA service worker (skip on localhost dev)
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('./sw.js?v=2').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=3').catch(() => {});
   }
 }
 
@@ -299,7 +327,7 @@ function renderTopBar() {
     meta.textContent = `${fmtDateShort(state.catalog.generatedAt)} · ${model.kpis.totalFgs} FGs`;
   }
 
-  // Keep admin-only tabs & filters locked behind PIN
+  // Keep admin-only tabs, filters & accounts locked behind PIN
   if (!prefs.editUnlocked) {
     let changed = false;
     if (prefs.activeTab === 'audit' || prefs.activeTab === 'history') {
@@ -308,6 +336,10 @@ function renderTopBar() {
     }
     if (ADMIN_ONLY_FILTERS.has(prefs.marginFilter)) {
       prefs.marginFilter = 'all';
+      changed = true;
+    }
+    if (!isAccountVisibleInCurrentMode(prefs.accountView)) {
+      prefs.accountView = 'all';
       changed = true;
     }
     if (changed) saveLocalPrefs(prefs);
@@ -418,20 +450,64 @@ function renderSimBanner() {
   text.textContent = parts.join('  ·  ');
 }
 
+function getVisibleActiveMarginRowsForCurrentAccount() {
+  const isAllMode = prefs.accountView === 'all';
+  if (isAllMode) {
+    return model.accountMarginRows
+      .filter((ar) => !ar.fg.isIgnored && !isInactiveDraftFg(ar.fg) && isAccountVisibleInCurrentMode(ar.accountId))
+      .map((ar) => ({ margin: ar.margin, laborPctCost: ar.fg.laborPctCost, isCustom: ar.isCustomPrice, fg: ar.fg }));
+  }
+  const activeAcc = state.accounts.find((a) => a.id === prefs.accountView) || model.defaultAccount;
+  const boughtSet = activeAcc.isDefault ? null : getAccountItemIdSet(activeAcc.id);
+  const out = [];
+  for (const fg of model.fgRows) {
+    if (fg.isIgnored || isInactiveDraftFg(fg)) continue;
+    if (boughtSet && !boughtSet.has(fg.id)) continue;
+    const res = resolveFgForAccount(fg, activeAcc.id, state.settings);
+    out.push({ margin: res.margin, laborPctCost: fg.laborPctCost, isCustom: res.isCustom, fg });
+  }
+  return out;
+}
+
 function renderKpis() {
   const k = model.kpis;
-  document.getElementById('kpiAvgMargin').textContent = fmtPct(k.avgMargin, 1);
-  document.getElementById('kpiAvgSub').textContent = `${k.pricedFgs} priced · Avg Labor ${fmtPct(k.avgLaborPct, 0)}`;
+  const rows = getVisibleActiveMarginRowsForCurrentAccount();
+  const priced = rows.filter((r) => r.margin != null);
+  const avgMargin = priced.length
+    ? priced.reduce((acc, r) => acc + r.margin, 0) / priced.length
+    : null;
+  const withLabor = priced.filter((r) => r.laborPctCost != null);
+  const avgLabor = withLabor.length
+    ? withLabor.reduce((acc, r) => acc + r.laborPctCost, 0) / withLabor.length
+    : null;
+  const redTh = state.settings.redThreshold;
+  const yelTh = state.settings.yellowThreshold;
+  const negCnt = priced.filter((r) => r.margin < 0).length;
+  const lowCnt = priced.filter((r) => r.margin < redTh).length;
+  const watchCnt = priced.filter((r) => r.margin >= redTh && r.margin < yelTh).length;
+  const healthyCnt = priced.filter((r) => r.margin >= yelTh).length;
 
-  document.getElementById('kpiLowCount').textContent = String(k.lowCount);
-  document.getElementById('kpiLowSub').textContent = k.negativeCount > 0
-    ? `${k.negativeCount} selling BELOW cost!`
-    : `0 below cost · ${k.missingPriceCount} unpriced`;
+  const lblEl = document.getElementById('kpiAvgLabel');
+  if (lblEl) {
+    if (prefs.accountView === 'all') {
+      lblEl.textContent = 'Avg Margin (All)';
+    } else {
+      const curAcc = state.accounts.find((a) => a.id === prefs.accountView);
+      lblEl.textContent = `Avg Margin (${curAcc?.shortName || curAcc?.name || 'All'})`;
+    }
+  }
+  document.getElementById('kpiAvgMargin').textContent = fmtPct(avgMargin, 1);
+  document.getElementById('kpiAvgSub').textContent = `${priced.length} products · Avg Labor ${fmtPct(avgLabor, 0)}`;
 
-  document.getElementById('kpiWatchCount').textContent = String(k.watchCount);
-  document.getElementById('kpiHealthyCount').textContent = String(k.healthyCount);
-  document.getElementById('kpiHealthySub').textContent = k.pricedFgs > 0
-    ? `${Math.round((k.healthyCount / k.pricedFgs) * 100)}% of priced items`
+  document.getElementById('kpiLowCount').textContent = String(lowCnt);
+  document.getElementById('kpiLowSub').textContent = negCnt > 0
+    ? `${negCnt} selling BELOW cost!`
+    : '0 selling below cost';
+
+  document.getElementById('kpiWatchCount').textContent = String(watchCnt);
+  document.getElementById('kpiHealthyCount').textContent = String(healthyCnt);
+  document.getElementById('kpiHealthySub').textContent = priced.length > 0
+    ? `${Math.round((healthyCnt / priced.length) * 100)}% of priced items`
     : 'Target met';
 
   const stale = k.staleWipCleanCount + k.staleFgCleanCount;
@@ -440,7 +516,20 @@ function renderKpis() {
     ? 'All clean WIPs & FGs synced!'
     : `${k.staleWipCleanCount} WIP + ${k.staleFgCleanCount} FG · ${k.redFlagFgCount} red flags`;
 
-  document.getElementById('kpiAccountCount').textContent = String(k.customAccountPriceCount);
+  const visibleMultiAcctCount = model.accountMarginRows.filter(
+    (ar) => !ar.isDefaultAccount && !ar.fg.isIgnored && isAccountVisibleInCurrentMode(ar.accountId)
+  ).length;
+  document.getElementById('kpiAccountCount').textContent = String(visibleMultiAcctCount);
+
+  // Active highlight on whichever KPI card matches the current tab/filter
+  document.querySelectorAll('#kpiStrip .kpi-card').forEach((card) => {
+    const act = card.dataset.kpiAction;
+    const isActive =
+      (act === 'audit' && prefs.activeTab === 'audit') ||
+      (prefs.activeTab === 'margins' && act === prefs.marginFilter);
+    card.classList.toggle('active', isActive);
+    card.setAttribute('aria-pressed', String(isActive));
+  });
 }
 
 function renderActiveTab() {
@@ -479,9 +568,12 @@ function renderAccountBar() {
 
   const pills = [];
   const defAcc = model.defaultAccount;
-  const activeAllAcctCount = model.accountMarginRows.filter((ar) => !ar.fg.isIgnored && !isInactiveDraftFg(ar.fg)).length;
+  const adminOnlySet = getAdminOnlyAccountSet();
+  const activeAllAcctCount = model.accountMarginRows.filter(
+    (ar) => !ar.fg.isIgnored && !isInactiveDraftFg(ar.fg) && isAccountVisibleInCurrentMode(ar.accountId)
+  ).length;
   pills.push(`
-    <button type="button" class="acct-pill ${prefs.accountView === 'all' ? 'active' : ''}" data-acct="all" title="Show all active finished goods and every customer-specific price">
+    <button type="button" class="acct-pill ${prefs.accountView === 'all' ? 'active' : ''}" data-acct="all" title="Show all active finished goods and customer-specific prices">
       <span>All Accounts</span>
       <span class="acct-cnt">${activeAllAcctCount}</span>
     </button>
@@ -497,13 +589,15 @@ function renderAccountBar() {
   const fgById = new Map(model.fgRows.map((f) => [f.id, f]));
   for (const acc of state.accounts) {
     if (acc.isDefault) continue;
+    const isAdminOnly = adminOnlySet.has(acc.id);
+    if (isAdminOnly && !prefs.editUnlocked) continue;
     const itemSet = getAccountItemIdSet(acc.id);
     const activeCnt = [...itemSet].filter((id) => {
       const f = fgById.get(id);
       return f && !ignoredList.includes(id) && !isInactiveDraftFg(f);
     }).length;
     pills.push(`
-      <button type="button" class="acct-pill ${prefs.accountView === acc.id ? 'active' : ''}" data-acct="${esc(acc.id)}" title="Show the ${activeCnt} products ${esc(acc.name)} buys">
+      <button type="button" class="acct-pill ${isAdminOnly ? 'acct-pill-admin' : ''} ${prefs.accountView === acc.id ? 'active' : ''}" data-acct="${esc(acc.id)}" title="${isAdminOnly ? '[Admin only] ' : ''}Show the ${activeCnt} products ${esc(acc.name)} buys">
         <span class="acct-dot" style="background:${esc(acc.color || '#334155')}"></span>
         <span>${esc(acc.shortName || acc.name)}</span>
         <span class="acct-cnt">${activeCnt}</span>
@@ -676,10 +770,12 @@ function renderMarginsTab() {
   const defId = model.defaultAccount.id;
   const mf = prefs.marginFilter;
 
-  // Build normalized row list for current account view
+  // Build normalized row list for current account view (respecting View-mode account visibility)
   let rows = [];
   if (isAllMode) {
-    rows = model.accountMarginRows.map((ar) => ({
+    rows = model.accountMarginRows
+      .filter((ar) => isAccountVisibleInCurrentMode(ar.accountId))
+      .map((ar) => ({
       rowKey: ar.rowKey,
       fg: ar.fg,
       accountId: ar.accountId,
@@ -752,16 +848,25 @@ function renderMarginsTab() {
   else if (mf === 'low') rows = rows.filter((r) => r.margin != null && r.margin < state.settings.redThreshold);
   else if (mf === 'watch') rows = rows.filter((r) => r.margin != null && r.margin >= state.settings.redThreshold && r.margin < state.settings.yellowThreshold);
   else if (mf === 'healthy') rows = rows.filter((r) => r.margin != null && r.margin >= state.settings.yellowThreshold);
-  else if (mf === 'multi') rows = rows.filter((r) => r.fg.customAccounts.length > 0);
+  else if (mf === 'multi') rows = rows.filter((r) => r.fg.customAccounts.some((ca) => isAccountVisibleInCurrentMode(ca.accountId)));
   else if (mf === 'stale') rows = rows.filter((r) => r.fg.isStale);
   else if (mf === 'wodrift') rows = rows.filter((r) => r.fg.woDiffPct != null && Math.abs(r.fg.woDiffPct) >= 15);
   else if (mf === 'redflag') rows = rows.filter((r) => r.fg.bucket === 'RED_FLAG_REVIEW_FG' || r.fg.flags.includes('NO_LABOR'));
   else if (mf === 'unpriced') rows = rows.filter((r) => !(r.price > 0));
   else if (mf === 'staged') rows = rows.filter((r) => r.fg.isStaged);
 
-  // Sort
+  // Sort (in All Accounts mode, group by customer order first, then sort within each customer)
   const dir = prefs.sortDir === 'desc' ? -1 : 1;
+  const acctOrderMap = new Map();
+  state.accounts.forEach((acc, idx) => {
+    acctOrderMap.set(acc.id, acc.isDefault ? -1 : idx);
+  });
   rows.sort((a, b) => {
+    if (isAllMode) {
+      const oa = acctOrderMap.get(a.accountId) ?? 999;
+      const ob = acctOrderMap.get(b.accountId) ?? 999;
+      if (oa !== ob) return oa - ob;
+    }
     let va, vb;
     switch (prefs.sortBy) {
       case 'name':
@@ -783,11 +888,10 @@ function renderMarginsTab() {
     return (va - vb) * dir;
   });
 
-  // Split inactive/unpriced/no-BOM/draft items out of the main list into the collapsible bottom section
-  // (when viewing 'All' with no search query; explicit filters like 'No Price', 'Red Flags', 'Hidden', or search show matches directly)
+  // Split inactive/unpriced/no-BOM/draft items out of the main list into the Admin-only collapsible bottom section
   let mainRows = rows;
   let inactiveRows = [];
-  const shouldSeparateDrafts = mf === 'all' && !q;
+  const shouldSeparateDrafts = !prefs.editUnlocked || (mf === 'all' && !q);
   if (shouldSeparateDrafts) {
     mainRows = [];
     for (const r of rows) {
@@ -798,14 +902,104 @@ function renderMarginsTab() {
 
   document.getElementById('marginsCountNote').textContent =
     `Showing ${mainRows.length} ${isAllMode ? 'active account-margin lines' : 'active finished goods'}` +
-    (inactiveRows.length ? ` (+ ${inactiveRows.length} unpriced/draft below)` : '') +
+    (prefs.editUnlocked && inactiveRows.length ? ` (+ ${inactiveRows.length} unpriced/draft below)` : '') +
     ' · Click any row for full recipe & customer pricing';
 
   const tbody = document.getElementById('marginsTbody');
+  const tableCard = document.getElementById('marginsTableCard');
+  const multiList = document.getElementById('multiGroupList');
   const inactiveSec = document.getElementById('inactiveSection');
   const inactiveTbody = document.getElementById('inactiveTbody');
   const inactiveWrap = document.getElementById('inactiveTableWrap');
   const btnTogInact = document.getElementById('btnToggleInactive');
+
+  // Grouped cards modes on All Accounts:
+  //   1) Multi-Account filter -> grouped by Product card
+  //   2) All other All Accounts views -> grouped by Customer card in account order
+  const hasCatalog = Object.keys(state.catalog.items).length > 0;
+  const useGroupedMultiView = mf === 'multi' && isAllMode && hasCatalog;
+  const useGroupedAcctView = !useGroupedMultiView && isAllMode && hasCatalog;
+  if (tableCard) tableCard.hidden = useGroupedMultiView || useGroupedAcctView;
+  if (multiList) multiList.hidden = !(useGroupedMultiView || useGroupedAcctView);
+
+  if (useGroupedMultiView) {
+    if (inactiveSec) inactiveSec.hidden = true;
+    const byFg = new Map();
+    for (const r of mainRows) {
+      if (!byFg.has(r.fg.id)) byFg.set(r.fg.id, { fg: r.fg, entries: [] });
+      byFg.get(r.fg.id).entries.push(r);
+    }
+    const groups = [...byFg.values()];
+    for (const g of groups) {
+      // Keep default account first, then follow the configured customer order
+      g.entries.sort((a, b) => {
+        const oa = acctOrderMap.get(a.accountId) ?? 999;
+        const ob = acctOrderMap.get(b.accountId) ?? 999;
+        if (oa !== ob) return oa - ob;
+        return (a.margin ?? 9999) - (b.margin ?? 9999);
+      });
+      g.minMargin = Math.min(...g.entries.map((e) => e.margin ?? 9999));
+    }
+    groups.sort((a, b) => {
+      if (prefs.sortBy === 'name') return a.fg.name.localeCompare(b.fg.name) * dir;
+      if (prefs.sortBy === 'cost') return ((a.fg.whatIfUnit || 0) - (b.fg.whatIfUnit || 0)) * dir;
+      return (a.minMargin - b.minMargin) * dir;
+    });
+
+    document.getElementById('marginsCountNote').textContent =
+      `Showing ${groups.length} multi-account products (${mainRows.length} account-price rows) · Click any card for full recipe`;
+
+    if (!groups.length) {
+      multiList.innerHTML = '<div class="table-card" style="padding:28px;text-align:center" class="muted">No multi-account products match your search.</div>';
+      return;
+    }
+
+    multiList.innerHTML = groups.map(({ fg, entries }) => `
+      <div class="multi-group-card" data-fg-id="${fg.id}">
+        <div class="mg-head">
+          <div class="mg-head-left">
+            <span class="mg-title">${esc(fg.name)}</span>
+            ${fg.sku ? `<span class="sku-tag">${esc(fg.sku)}</span>` : ''}
+            <span class="count-chip">${entries.length} accounts</span>
+          </div>
+          <div class="mg-head-right">
+            <span class="mg-cost-tag">Shared Cost: <strong>${fmtUsd(fg.whatIfUnit)}</strong> / ${esc(fg.uom || 'unit')}</span>
+            ${buildMixBarHtml(fg)}
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="mg-table">
+            <thead>
+              <tr>
+                <th>Account</th>
+                <th class="num">Selling Price</th>
+                <th class="num">vs US Foods</th>
+                <th class="num">Margin %</th>
+                <th class="num">Profit / Unit</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${entries.map((r) => `
+                <tr>
+                  <td>
+                    <span class="acct-badge">
+                      <span class="acct-dot" style="background:${esc(r.accountColor)}"></span>
+                      ${esc(r.accountName)}
+                    </span>
+                  </td>
+                  <td class="num"><strong>${r.price > 0 ? fmtUsd(r.price) : '—'}</strong></td>
+                  <td class="num">${r.isDefaultAccount ? '<span class="muted">Base price</span>' : `<span class="${r.vsDefault > 0 ? 'sub-val down' : 'sub-val up'}" style="display:inline;font-size:12px">${fmtSignedUsd(r.vsDefault)}</span>`}</td>
+                  <td class="num"><span class="margin-pill mp-${r.band}">${fmtPct(r.margin)}</span></td>
+                  <td class="num"><strong>${r.profit != null ? fmtSignedUsd(r.profit) : '—'}</strong></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `).join('');
+    return;
+  }
 
   if (Object.keys(state.catalog.items).length === 0) {
     if (inactiveSec) inactiveSec.hidden = true;
@@ -830,7 +1024,7 @@ function renderMarginsTab() {
     return;
   }
 
-  const renderRowHtml = (r) => {
+  const renderRowHtml = (r, showAcctCol = isAllMode) => {
     const f = r.fg;
     const isStagedPrice = r.isDefaultAccount && f.stagedPrice != null;
     const trClass = [
@@ -840,20 +1034,23 @@ function renderMarginsTab() {
       openDrawerFgId === f.id ? 'row-selected' : '',
     ].filter(Boolean).join(' ');
 
-    // Badges on product name
+    // Badges on product name (technical BOM / audit flags appear only in Admin Mode)
     const badges = [];
     if (f.sku) badges.push(`<span class="sku-tag">${esc(f.sku)}</span>`);
-    if (f.bucket === 'RED_FLAG_REVIEW_FG') badges.push(`<span class="flag-pill fp-red" title="${esc(f.flags.join(', '))}">BOM Flag</span>`);
-    else if (f.bucket === 'NO_ACTIVE_BOM_FG') badges.push(`<span class="flag-pill fp-gray">No BOM</span>`);
-    else if (f.flags.includes('NO_LABOR')) badges.push(`<span class="flag-pill fp-amber">0 Labor</span>`);
-    if (f.hasHigherNonDefaultPrice && r.isDefaultAccount) {
-      badges.push(`<span class="flag-pill fp-indigo" title="${esc(f.highestPriceEntry.accountName)} pays ${fmtUsd(f.highestPriceEntry.price)} vs USF ${fmtUsd(f.effectivePrice)}">Higher Acct</span>`);
+    if (prefs.editUnlocked) {
+      if (f.bucket === 'RED_FLAG_REVIEW_FG') badges.push(`<span class="flag-pill fp-red" title="${esc(f.flags.join(', '))}">BOM Flag</span>`);
+      else if (f.bucket === 'NO_ACTIVE_BOM_FG') badges.push(`<span class="flag-pill fp-gray">No BOM</span>`);
+      else if (f.flags.includes('NO_LABOR')) badges.push(`<span class="flag-pill fp-amber">0 Labor</span>`);
+      if (f.hasHigherNonDefaultPrice && r.isDefaultAccount && isAccountVisibleInCurrentMode(f.highestPriceEntry?.accountId)) {
+        badges.push(`<span class="flag-pill fp-indigo" title="${esc(f.highestPriceEntry.accountName)} pays ${fmtUsd(f.highestPriceEntry.price)} vs USF ${fmtUsd(f.effectivePrice)}">Higher Acct</span>`);
+      }
     }
 
-    // Inline mini-chips for OTHER custom account margins when viewing US Foods default
+    // Inline mini-chips for OTHER visible custom account margins when viewing US Foods
     let acctChips = '';
-    if (prefs.accountView === defId && f.customAccounts.length > 0) {
-      acctChips = `<div class="acct-chip-row">${f.customAccounts.map((ca) =>
+    const visCustom = f.customAccounts.filter((ca) => isAccountVisibleInCurrentMode(ca.accountId));
+    if (prefs.accountView === defId && visCustom.length > 0) {
+      acctChips = `<div class="acct-chip-row">${visCustom.map((ca) =>
         `<span class="acct-mini" style="border-left:3px solid ${esc(ca.color)}" title="${esc(ca.accountName)}: ${fmtUsd(ca.price)} → ${fmtPct(ca.margin)} margin (${fmtSignedUsd(ca.vsDefault)} vs USF)">${esc(ca.shortName)} ${fmtUsd(ca.price)} · <strong>${fmtPct(ca.margin)}</strong></span>`
       ).join('')}</div>`;
     }
@@ -868,28 +1065,23 @@ function renderMarginsTab() {
       priceSub = `<span class="sub-val">USF default</span>`;
     }
 
-    // Cost subtitle
+    // Cost subtitle (WF stored drift & WO avg notes appear only in Admin Mode; What-If sim delta always shows when active)
     let costSub = '';
     if (model.hasWhatIf && Math.abs(f.whatIfDelta) >= 0.005) {
       costSub = `<span class="sub-val amber">sim ${fmtSignedUsd(f.whatIfDelta)}</span>`;
-    } else if (f.isStale) {
+    } else if (prefs.editUnlocked && f.isStale) {
       const cls = f.deltaVsStored > 0 ? 'up' : 'down';
       costSub = `<span class="sub-val ${cls}">WF ${fmtUsd(f.storedStd)} (${fmtSignedUsd(f.deltaVsStored)})</span>`;
-    } else if (f.woDiffPct != null && Math.abs(f.woDiffPct) >= 15) {
+    } else if (prefs.editUnlocked && f.woDiffPct != null && Math.abs(f.woDiffPct) >= 15) {
       costSub = `<span class="sub-val amber">WO avg ${fmtUsd(f.wavgCost)}</span>`;
     }
 
-    // Margin delta subtitle
+    // Margin delta subtitle (Admin Mode only)
     let marginSub = '';
-    if (isStagedPrice && f.marginTrue != null && r.margin != null) {
-      const diff = r.margin - f.marginTrue;
-      marginSub = `<span class="sub-val indigo">${diff >= 0 ? '+' : ''}${diff.toFixed(1)}pt</span>`;
-    } else if (r.isDefaultAccount && f.isStale && f.marginDrift != null && Math.abs(f.marginDrift) >= 0.2) {
+    if (prefs.editUnlocked && r.isDefaultAccount && f.isStale && f.marginDrift != null && Math.abs(f.marginDrift) >= 0.2) {
       const cls = f.marginDrift < 0 ? 'up' : 'down';
       marginSub = `<span class="sub-val ${cls}">was ${fmtPct(f.marginStored)}</span>`;
     }
-
-    const priceValStr = r.price > 0 ? r.price.toFixed(2) : '';
 
     return `
       <tr class="${trClass}" data-fg-id="${f.id}">
@@ -900,11 +1092,11 @@ function renderMarginsTab() {
           </div>
           ${acctChips}
         </td>
-        ${isAllMode ? `
+        ${showAcctCol ? `
           <td>
             <span class="acct-badge">
               <span class="acct-dot" style="background:${esc(r.accountColor)}"></span>
-              ${esc(r.accountShort)}${r.isDefaultAccount ? ' ★' : ''}
+              ${esc(r.accountShort)}
             </span>
           </td>` : ''}
         <td class="num">
@@ -927,22 +1119,94 @@ function renderMarginsTab() {
     `;
   };
 
-  if (!mainRows.length) {
+  if (useGroupedAcctView) {
+    if (!mainRows.length) {
+      multiList.innerHTML = '<div class="table-card" style="padding:28px;text-align:center"><span class="muted">No finished goods match your current filters.</span></div>';
+    } else {
+      const groups = [];
+      const groupByAcct = new Map();
+      for (const r of mainRows) {
+        let g = groupByAcct.get(r.accountId);
+        if (!g) {
+          g = {
+            accountId: r.accountId,
+            accountName: r.accountName,
+            accountColor: r.accountColor,
+            rows: [],
+            marginSum: 0,
+            marginCount: 0,
+          };
+          groupByAcct.set(r.accountId, g);
+          groups.push(g);
+        }
+        g.rows.push(r);
+        if (r.margin != null) {
+          g.marginSum += r.margin;
+          g.marginCount += 1;
+        }
+      }
+
+      document.getElementById('marginsCountNote').textContent =
+        `Showing ${mainRows.length} active lines across ${groups.length} ${groups.length === 1 ? 'account' : 'accounts'}` +
+        (prefs.editUnlocked && inactiveRows.length ? ` (+ ${inactiveRows.length} unpriced/draft below)` : '') +
+        ' · Click any row for full recipe & customer pricing';
+
+      const sortCls = (key) => {
+        if (prefs.sortBy !== key) return 'sortable';
+        return prefs.sortDir === 'desc' ? 'sortable active-sort desc' : 'sortable active-sort';
+      };
+
+      multiList.innerHTML = groups.map((g) => {
+        const avgStr = g.marginCount > 0 ? fmtPct(g.marginSum / g.marginCount) : null;
+        return `
+          <div class="acct-group-card" data-acct-group="${esc(g.accountId)}">
+            <div class="mg-head">
+              <div class="mg-head-left">
+                <span class="acct-dot" style="background:${esc(g.accountColor)}"></span>
+                <span class="mg-title">${esc(g.accountName)}</span>
+                <span class="count-chip">${g.rows.length} ${g.rows.length === 1 ? 'item' : 'items'}</span>
+              </div>
+              <div class="mg-head-right">
+                ${avgStr ? `<span class="mg-cost-tag">Avg Margin: <strong>${avgStr}</strong></span>` : ''}
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table ag-table">
+                <thead>
+                  <tr>
+                    <th class="${sortCls('name')}" data-sort="name">Finished Good / SKU</th>
+                    <th class="num ${sortCls('price')}" data-sort="price">Selling Price</th>
+                    <th class="num ${sortCls('cost')}" data-sort="cost">True Cost</th>
+                    <th class="num ${sortCls('margin')}" data-sort="margin">Margin %</th>
+                    <th class="num ${sortCls('profit')}" data-sort="profit">Profit / Unit</th>
+                    <th class="${sortCls('labor')}" data-sort="labor">Cost Breakdown</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${g.rows.map((r) => renderRowHtml(r, false)).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+  } else if (!mainRows.length) {
     tbody.innerHTML = `<tr><td colspan="${isAllMode ? 7 : 6}" class="muted" style="text-align:center;padding:28px;">No finished goods match your current filters.</td></tr>`;
   } else {
-    tbody.innerHTML = mainRows.map(renderRowHtml).join('');
+    tbody.innerHTML = mainRows.map((r) => renderRowHtml(r, isAllMode)).join('');
   }
 
-  // Collapsible Unpriced / Draft / No-BOM section below the main table
+  // Collapsible Unpriced / Draft / No-BOM section below the main table (Admin Mode only!)
   if (inactiveSec && inactiveTbody && inactiveWrap && btnTogInact) {
-    if (inactiveRows.length > 0) {
+    if (prefs.editUnlocked && inactiveRows.length > 0) {
       inactiveSec.hidden = false;
       document.getElementById('inactiveCountChip').textContent = String(inactiveRows.length);
       document.getElementById('inactiveChevron').textContent = showInactiveRows ? '▾' : '▸';
       document.getElementById('inactiveActionLbl').textContent = showInactiveRows ? 'Hide items' : `Show ${inactiveRows.length} items`;
       btnTogInact.setAttribute('aria-expanded', String(showInactiveRows));
       inactiveWrap.hidden = !showInactiveRows;
-      inactiveTbody.innerHTML = showInactiveRows ? inactiveRows.map(renderRowHtml).join('') : '';
+      inactiveTbody.innerHTML = showInactiveRows ? inactiveRows.map((r) => renderRowHtml(r, isAllMode)).join('') : '';
     } else {
       inactiveSec.hidden = true;
       inactiveTbody.innerHTML = '';
@@ -1431,8 +1695,8 @@ function renderBomTreeNodes(nodes, nested = false) {
               <div style="font-weight:700;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(n.name)}">${esc(n.name)}</div>
               <div style="font-size:11px;color:var(--fg-muted)">
                 ${n.pullQtyPerRootUnit.toFixed(3)} ${esc(n.pullUom)}/unit @ ${fmtUsd(n.whatIfUnit, n.whatIfUnit < 0.1 ? 4 : 2)}
-                ${n.isStaleWip ? `<span style="color:var(--amber);font-weight:700"> · WIP stored ${fmtUsd(n.storedStd, 4)}</span>` : ''}
-                ${n.retired ? `<span style="color:var(--red);font-weight:700"> · RETIRED</span>` : ''}
+                ${prefs.editUnlocked && n.isStaleWip ? `<span style="color:var(--amber);font-weight:700"> · WIP stored ${fmtUsd(n.storedStd, 4)}</span>` : ''}
+                ${prefs.editUnlocked && n.retired ? `<span style="color:var(--red);font-weight:700"> · RETIRED</span>` : ''}
               </div>
             </div>
           </div>
@@ -1497,22 +1761,24 @@ function renderDrawer(fgId) {
 
   const body = document.getElementById('drawerBody');
   body.innerHTML = `
-    <!-- Quick Wherefour Links & Flags -->
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <a class="btn-xs" href="${wfItemUrl(f.id)}" target="_blank" rel="noopener">Wherefour Item ↗</a>
-        <a class="btn-xs" href="${wfEditUrl(f.id)}" target="_blank" rel="noopener">Edit in Wherefour ↗</a>
-        ${f.bomId ? `<a class="btn-xs" href="${wfBomUrl(f.bomId)}" target="_blank" rel="noopener">Formula BOM #${f.bomId} ↗</a>` : ''}
+    ${prefs.editUnlocked ? `
+      <!-- Quick Wherefour Links & Admin Controls -->
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <a class="btn-xs" href="${wfItemUrl(f.id)}" target="_blank" rel="noopener">Wherefour Item ↗</a>
+          <a class="btn-xs" href="${wfEditUrl(f.id)}" target="_blank" rel="noopener">Edit in Wherefour ↗</a>
+          ${f.bomId ? `<a class="btn-xs" href="${wfBomUrl(f.bomId)}" target="_blank" rel="noopener">Formula BOM #${f.bomId} ↗</a>` : ''}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn-xs" data-toggle-ignore="${f.id}">${f.isIgnored ? 'Restore Item' : 'Hide Item'}</button>
+        </div>
       </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button type="button" class="btn-xs" data-toggle-ignore="${f.id}">${f.isIgnored ? 'Restore Item' : 'Hide Item'}</button>
-      </div>
-    </div>
 
-    ${f.flags.length ? `
-      <div style="display:flex;gap:5px;flex-wrap:wrap">
-        ${f.flags.map((fl) => `<span class="flag-pill ${f.healthIssues.includes(fl) || fl === 'BOM_OVERRIDE' ? 'fp-red' : 'fp-amber'}">${esc(fl)}</span>`).join('')}
-      </div>` : ''}
+      ${f.flags.length ? `
+        <div style="display:flex;gap:5px;flex-wrap:wrap">
+          ${f.flags.map((fl) => `<span class="flag-pill ${f.healthIssues.includes(fl) || fl === 'BOM_OVERRIDE' ? 'fp-red' : 'fp-amber'}">${esc(fl)}</span>`).join('')}
+        </div>` : ''}
+    ` : ''}
 
     <!-- Section 1: Customer / Account Prices & Individual Margins -->
     <div class="drawer-card">
@@ -1530,7 +1796,7 @@ function renderDrawer(fgId) {
           </tr>
         </thead>
         <tbody>
-          ${f.accountEntries.map((ae) => `
+          ${f.accountEntries.filter((ae) => isAccountVisibleInCurrentMode(ae.accountId)).map((ae) => `
             <tr>
               <td>
                 <span class="acct-badge">
@@ -1549,7 +1815,7 @@ function renderDrawer(fgId) {
         </tbody>
       </table>
 
-      ${f.tierOverrides.length ? `
+      ${prefs.editUnlocked && f.tierOverrides.length ? `
         <div class="sub-val" style="margin-top:7px;white-space:normal;line-height:1.45">
           Wherefour Price Tiers: ${f.tierOverrides.map((t) => `${esc(t.tierName)} (${esc(t.text)})`).join(' · ')}
         </div>` : ''}
@@ -1574,12 +1840,13 @@ function renderDrawer(fgId) {
         <div class="stat-mini"><span>Bakery Labor (${f.laborBakeryHrs.toFixed(2)}h)</span><strong>${fmtUsd(c.laborBakery)}${costShare(c.laborBakery)}</strong></div>
         <div class="stat-mini"><span>Pkg Labor (${f.laborPackagingHrs.toFixed(2)}h)</span><strong>${fmtUsd(c.laborPackaging)}${costShare(c.laborPackaging)}</strong></div>
       </div>
-      <div class="stat-row" style="margin-top:8px">
-        <div class="stat-mini"><span>Stored WF Cost</span><strong>${fmtUsd(f.storedStd)}</strong></div>
-        <div class="stat-mini"><span>WF 1-Lvl BOM</span><strong>${fmtUsd(f.wf1LvlUnit)}</strong></div>
-        <div class="stat-mini"><span>True Cascaded</span><strong style="color:var(--accent)">${fmtUsd(f.cascadedUnit)}</strong></div>
-        <div class="stat-mini"><span>Actual WO Avg</span><strong>${f.wavgCost != null ? fmtUsd(f.wavgCost) + woDiffTag : '—'}</strong></div>
-      </div>
+      ${prefs.editUnlocked ? `
+        <div class="stat-row" style="margin-top:8px">
+          <div class="stat-mini"><span>Stored WF Cost</span><strong>${fmtUsd(f.storedStd)}</strong></div>
+          <div class="stat-mini"><span>WF 1-Lvl BOM</span><strong>${fmtUsd(f.wf1LvlUnit)}</strong></div>
+          <div class="stat-mini"><span>True Cascaded</span><strong style="color:var(--accent)">${fmtUsd(f.cascadedUnit)}</strong></div>
+          <div class="stat-mini"><span>Actual WO Avg</span><strong>${f.wavgCost != null ? fmtUsd(f.wavgCost) + woDiffTag : '—'}</strong></div>
+        </div>` : ''}
     </div>
 
     <!-- Section 3: Multi-Level BOM Explorer -->
@@ -1686,6 +1953,23 @@ function openSyncModal() {
         </label>
       </div>
       <button type="button" class="btn-outline" id="btnSaveSettings" style="margin-top:9px">Save Thresholds</button>
+
+      <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border-card)">
+        <div style="font-size:12px;font-weight:700;margin-bottom:6px">Customers Visible in View Mode</div>
+        <p class="muted" style="margin:0 0 8px;font-size:11.5px">Unchecked accounts stay hidden in View Mode and appear only when Admin Mode is unlocked.</p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 12px">
+          ${state.accounts.filter((a) => !a.isDefault).map((a) => {
+            const visibleInView = !getAdminOnlyAccountSet().has(a.id);
+            return `
+              <label class="toggle-inline" style="font-size:12px">
+                <input type="checkbox" data-vis-acct="${esc(a.id)}" ${visibleInView ? 'checked' : ''} />
+                <span class="acct-dot" style="background:${esc(a.color || '#334155')}"></span>
+                <span>${esc(a.name)}</span>
+              </label>
+            `;
+          }).join('')}
+        </div>
+      </div>
 
       <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border-card)">
         <div style="font-size:12px;font-weight:700;margin-bottom:6px">
@@ -1827,6 +2111,10 @@ function handleFileImport(file) {
         if (parsed.lastOrderId && state.catalog) {
           state.catalog.lastOrderId = Math.max(Number(state.catalog.lastOrderId) || 0, Number(parsed.lastOrderId) || 0);
         }
+        if (Array.isArray(parsed.adminOnlyAccountIds)) {
+          state.settings.adminOnlyAccountIds = [...parsed.adminOnlyAccountIds];
+        }
+        sanitizeLoadedState(state);
         commitSharedChange(true);
       } else if (parsed && parsed.catalog && parsed.catalog.items && Array.isArray(parsed.accounts)) {
         // Full workbench bundle (e.g. local-seed-bundle.json or exported backup)
@@ -1884,7 +2172,7 @@ function bindEvents() {
     }
   });
 
-  // KPI cards click shortcuts
+  // KPI cards click shortcuts (merged primary filter buttons!)
   document.getElementById('kpiStrip').addEventListener('click', (e) => {
     const card = e.target.closest('.kpi-card');
     if (!card) return;
@@ -1892,13 +2180,20 @@ function bindEvents() {
     if (act === 'audit') {
       if (!prefs.editUnlocked) return;
       prefs.activeTab = 'audit';
-    } else if (act === 'accounts') {
+    } else if (act === 'multi') {
       prefs.activeTab = 'margins';
-      prefs.accountView = 'all';
+      if (prefs.marginFilter === 'multi') {
+        prefs.marginFilter = 'all';
+      } else {
+        prefs.accountView = 'all';
+        prefs.marginFilter = 'multi';
+      }
+    } else if (act === 'all') {
+      prefs.activeTab = 'margins';
       prefs.marginFilter = 'all';
     } else {
       prefs.activeTab = 'margins';
-      prefs.marginFilter = act;
+      prefs.marginFilter = prefs.marginFilter === act ? 'all' : act;
     }
     saveLocalPrefs(prefs);
     renderAll();
@@ -1910,6 +2205,7 @@ function bindEvents() {
     if (!btn) return;
     prefs.accountView = btn.dataset.acct;
     saveLocalPrefs(prefs);
+    renderKpis();
     renderMarginsTab();
   });
 
@@ -1918,22 +2214,24 @@ function bindEvents() {
   document.getElementById('marginFilters').addEventListener('click', (e) => {
     const btn = e.target.closest('.fpill');
     if (!btn) return;
-    prefs.marginFilter = btn.dataset.filter;
+    const f = btn.dataset.filter;
+    prefs.marginFilter = prefs.marginFilter === f ? 'all' : f;
     saveLocalPrefs(prefs);
+    renderKpis();
     renderMarginsTab();
   });
-  document.querySelectorAll('#marginsTable th.sortable').forEach((th) => {
-    th.addEventListener('click', () => {
-      const s = th.dataset.sort;
-      if (prefs.sortBy === s) {
-        prefs.sortDir = prefs.sortDir === 'asc' ? 'desc' : 'asc';
-      } else {
-        prefs.sortBy = s;
-        prefs.sortDir = s === 'name' || s === 'margin' ? 'asc' : 'desc';
-      }
-      saveLocalPrefs(prefs);
-      renderMarginsTab();
-    });
+  document.getElementById('panel-margins').addEventListener('click', (e) => {
+    const th = e.target.closest('th.sortable[data-sort]');
+    if (!th) return;
+    const s = th.dataset.sort;
+    if (prefs.sortBy === s) {
+      prefs.sortDir = prefs.sortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      prefs.sortBy = s;
+      prefs.sortDir = s === 'name' || s === 'margin' ? 'asc' : 'desc';
+    }
+    saveLocalPrefs(prefs);
+    renderMarginsTab();
   });
 
   document.getElementById('btnExportCsv').addEventListener('click', () => {
@@ -1942,16 +2240,17 @@ function bindEvents() {
   });
   document.getElementById('btnPrint').addEventListener('click', () => window.print());
 
-  // Hover chart popover & empty-state import inside Margins Table (main + collapsible inactive table)
+  // Hover chart popover & empty-state import inside Margins Table (main, grouped multi-account cards & inactive table)
   const marginsTbody = document.getElementById('marginsTbody');
   const inactiveTbody = document.getElementById('inactiveTbody');
+  const multiGroupList = document.getElementById('multiGroupList');
   const handleMixHover = (e) => {
     const cell = e.target.closest('.mix-cell[data-mix-fg]');
     if (cell) showCostPopover(cell.dataset.mixFg, cell);
     else if (activePopoverFgId != null) hideCostPopover();
   };
 
-  for (const tb of [marginsTbody, inactiveTbody]) {
+  for (const tb of [marginsTbody, inactiveTbody, multiGroupList]) {
     if (!tb) continue;
     tb.addEventListener('mouseover', handleMixHover);
     tb.addEventListener('mouseleave', hideCostPopover);
@@ -2015,11 +2314,11 @@ function bindEvents() {
       return;
     }
 
-    // Open FG Inspector Drawer on table row click
+    // Open FG Inspector Drawer on table row OR grouped multi-account card click
     if (!e.target.closest('[data-stop-drawer]') && !e.target.closest('input') && !e.target.closest('button') && !e.target.closest('a')) {
-      const fgRow = e.target.closest('tr[data-fg-id]');
-      if (fgRow) {
-        openDrawer(Number(fgRow.dataset.fgId));
+      const fgTarget = e.target.closest('tr[data-fg-id], .multi-group-card[data-fg-id]');
+      if (fgTarget) {
+        openDrawer(Number(fgTarget.dataset.fgId));
       }
     }
   });
@@ -2209,6 +2508,18 @@ function bindEvents() {
       openSyncModal();
       toast('Private PIN updated & synced across devices!', 'green');
     }
+  });
+  document.getElementById('syncModalBody').addEventListener('change', (e) => {
+    const chk = e.target.closest('input[data-vis-acct]');
+    if (!chk) return;
+    if (!requireEditUnlocked()) return;
+    const aid = chk.dataset.visAcct;
+    const set = getAdminOnlyAccountSet();
+    if (chk.checked) set.delete(aid);
+    else set.add(aid);
+    state.settings.adminOnlyAccountIds = [...set];
+    commitSharedChange(true);
+    toast(chk.checked ? 'Shown in View Mode.' : 'Hidden from View Mode (Admin only).');
   });
 
   // PIN Form

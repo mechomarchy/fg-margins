@@ -34,6 +34,7 @@ export const DEFAULT_SETTINGS = {
   yellowThreshold: 45,
   defaultTargetMargin: 45,
   editPinHash: '',
+  adminOnlyAccountIds: [],
   wipDecimals: 4,
   fgDecimals: 2,
 };
@@ -79,28 +80,44 @@ export function syncAccountsFromWherefourTiers(
   existingAccountCatalogs = {},
   recentOrderItems = []
 ) {
-  const accounts = structuredClone(existingAccounts && existingAccounts.length ? existingAccounts : DEFAULT_ACCOUNTS);
+  const isBogusAccount = (a) => !a || /^(edit|view|show|delete|clone)$/i.test(String(a.name || a.id || '').trim());
+  const accounts = structuredClone(existingAccounts && existingAccounts.length ? existingAccounts : DEFAULT_ACCOUNTS)
+    .filter((a) => !isBogusAccount(a));
   const accountPrices = structuredClone(existingAccountPrices || {});
+  for (const fid of Object.keys(accountPrices)) {
+    delete accountPrices[fid]?.edit;
+    if (accountPrices[fid] && Object.keys(accountPrices[fid]).length === 0) delete accountPrices[fid];
+  }
   const accountCatalogs = {};
   for (const [k, list] of Object.entries(existingAccountCatalogs || {})) {
+    if (/^(edit|view|show|delete|clone)$/i.test(k)) continue;
     accountCatalogs[k] = Array.isArray(list) ? [...new Set(list.map(Number).filter(Number.isFinite))] : [];
   }
 
   const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const makeShortName = (full) => {
+    const cleaned = String(full || '')
+      .replace(/\s+(catering|restaurants?|supper club|food service|wholesale)\s*$/i, '')
+      .replace(/\s*-\s*[A-Z][a-z]{3,}$/, '')
+      .trim() || String(full || '').trim();
+    return cleaned.length > 12 ? cleaned.slice(0, 11) + '…' : cleaned;
+  };
   const palette = ['#0891b2', '#7e22ce', '#157a3c', '#ea580c', '#b45309', '#c4185a', '#334155', '#0d9488', '#4f46e5'];
 
-  // Map tierName -> attached customer from catalog.customers
+  // Map tierName -> attached customer from catalog.customers (ignoring bogus action labels)
   const tierNameToCustomer = new Map();
   for (const c of catalog.customers || []) {
+    if (!c.name || /^(edit|view|show|delete|clone)$/i.test(c.name.trim())) continue;
     for (const tn of c.priceTierNames || []) {
       tierNameToCustomer.set(norm(tn), c);
     }
   }
 
   const matchOrCreateCustomerAccount = ({ customerId = null, customerName = '', tierId = null, fallbackName = '' }) => {
-    const rawName = (customerName || fallbackName || '').trim();
+    const cleanCustName = /^(edit|view|show|delete|clone)$/i.test(String(customerName || '').trim()) ? '' : String(customerName || '').trim();
+    const rawName = (cleanCustName || fallbackName || '').trim();
     const searchNorm = norm(rawName);
-    if (!searchNorm || searchNorm === 'us foods' || searchNorm === 'usf') return null;
+    if (!searchNorm || searchNorm === 'us foods' || searchNorm === 'usf' || /^(edit|view|show|delete|clone)$/.test(searchNorm)) return null;
 
     // 1. Direct wfTierId or wfCustomerId match
     let acc = null;
@@ -110,7 +127,7 @@ export function syncAccountsFromWherefourTiers(
     if (!acc && customerId != null) {
       acc = accounts.find((a) => !a.isDefault && Number(a.wfCustomerId) === Number(customerId));
     }
-    // 2. Name / shortName / initials match (e.g. PFS <-> Professional Food Service)
+    // 2. Name / shortName / initials match
     if (!acc) {
       const initials = searchNorm.split(' ').filter(Boolean).map((w) => w[0]).join('');
       acc = accounts.find((a) => {
@@ -130,8 +147,8 @@ export function syncAccountsFromWherefourTiers(
     if (acc) {
       if (tierId != null) acc.wfTierId = Number(tierId);
       if (customerId != null) acc.wfCustomerId = Number(customerId);
-      if (acc.name.includes('/') && customerName) {
-        acc.name = customerName.trim();
+      if (acc.name.includes('/') && cleanCustName) {
+        acc.name = cleanCustName;
       }
       return acc;
     }
@@ -141,7 +158,7 @@ export function syncAccountsFromWherefourTiers(
     const newAcc = {
       id: slug,
       name: rawName,
-      shortName: rawName.length > 12 ? rawName.slice(0, 11) + '…' : rawName,
+      shortName: makeShortName(rawName),
       isDefault: false,
       color: palette[accounts.length % palette.length],
       wfTierId: tierId != null ? Number(tierId) : null,

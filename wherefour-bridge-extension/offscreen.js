@@ -389,6 +389,7 @@ function parseOrderEditPage(html, orderId) {
 function parseCustomersListPage(html) {
   const doc = parseDoc(html);
   const ths = [...doc.querySelectorAll('table thead th')].map((th) => th.textContent.replace(/\s+/g, ' ').trim().toLowerCase());
+  const idxName = ths.findIndex((h) => h === 'name' || h.includes('customer'));
   const idxTier = ths.findIndex((h) => h.includes('price tier'));
   const customers = [];
   doc.querySelectorAll('table tbody tr').forEach((tr) => {
@@ -396,8 +397,10 @@ function parseCustomersListPage(html) {
     const m = (link?.getAttribute('href') || '').match(/\/customers\/(\d+)/);
     if (!m) return;
     const id = Number(m[1]);
-    const name = link.textContent.replace(/\s+/g, ' ').trim();
     const tds = [...tr.querySelectorAll('td')].map((td) => td.textContent.replace(/\s+/g, ' ').trim());
+    const nameCol = idxName >= 0 ? tds[idxName] : tds[0];
+    const name = (nameCol || '').trim();
+    if (!name || /^(edit|view|show|delete|clone)$/i.test(name)) return;
     const tierCell = idxTier >= 0 ? (tds[idxTier] || '') : '';
     const tierNames = tierCell && tierCell !== '--' && tierCell !== '-'
       ? tierCell.split(/,\s*/).map((s) => s.trim()).filter(Boolean)

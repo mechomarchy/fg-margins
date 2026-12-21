@@ -9,14 +9,14 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FG Margins" />
-  <link rel="manifest" href="./manifest.json?v=2" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=2" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=2" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=2" />
+  <link rel="manifest" href="./manifest.json?v=3" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=3" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=3" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=3" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=2" />
+  <link rel="stylesheet" href="./styles.css?v=3" />
 </head>
 <body>
   <div class="app-shell">
@@ -98,10 +98,10 @@
       </div>
     </div>
 
-    <!-- KPI Summary Strip -->
-    <section class="kpi-strip" id="kpiStrip" aria-label="Key margin metrics">
-      <button type="button" class="kpi-card" data-kpi-action="all">
-        <span class="kpi-label">Avg Margin (US Foods)</span>
+    <!-- KPI Summary & Filter Cards Strip -->
+    <section class="kpi-strip" id="kpiStrip" aria-label="Key margin metrics and filters">
+      <button type="button" class="kpi-card active" data-kpi-action="all">
+        <span class="kpi-label" id="kpiAvgLabel">Avg Margin (All)</span>
         <span class="kpi-value" id="kpiAvgMargin">—</span>
         <span class="kpi-sub" id="kpiAvgSub">—</span>
       </button>
@@ -120,15 +120,15 @@
         <span class="kpi-value" id="kpiHealthyCount">—</span>
         <span class="kpi-sub" id="kpiHealthySub">—</span>
       </button>
-      <button type="button" class="kpi-card kpi-indigo" data-kpi-action="audit">
-        <span class="kpi-label">Stale Std Costs</span>
-        <span class="kpi-value" id="kpiStaleCount">—</span>
-        <span class="kpi-sub" id="kpiStaleSub">—</span>
-      </button>
-      <button type="button" class="kpi-card kpi-cyan" data-kpi-action="accounts">
+      <button type="button" class="kpi-card kpi-cyan" data-kpi-action="multi">
         <span class="kpi-label">Multi-Account Prices</span>
         <span class="kpi-value" id="kpiAccountCount">—</span>
         <span class="kpi-sub">Same std cost · own margin</span>
+      </button>
+      <button type="button" class="kpi-card kpi-indigo" data-kpi-action="audit" data-admin-only="1" hidden>
+        <span class="kpi-label">Stale Std Costs</span>
+        <span class="kpi-value" id="kpiStaleCount">—</span>
+        <span class="kpi-sub" id="kpiStaleSub">—</span>
       </button>
     </section>
 
@@ -146,24 +146,18 @@
           </div>
         </div>
 
-        <!-- Search, Margin Filters & Bulk Actions -->
+        <!-- Search & Admin Audit Tools -->
         <div class="toolbar">
           <div class="search-wrap">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <input type="search" id="marginsSearch" class="search-input" placeholder="Search product, SKU, or ingredient…" autocomplete="off" />
           </div>
 
-          <div class="filter-pills" id="marginFilters">
-            <button type="button" class="fpill active" data-filter="all">All</button>
-            <button type="button" class="fpill fpill-red" data-filter="negative">Negative</button>
-            <button type="button" class="fpill fpill-red" data-filter="low">&lt; 30%</button>
-            <button type="button" class="fpill fpill-amber" data-filter="watch">30–45%</button>
-            <button type="button" class="fpill fpill-green" data-filter="healthy">&ge; 45%</button>
-            <button type="button" class="fpill" data-filter="multi">Multi-Acct</button>
-            <button type="button" class="fpill" data-filter="stale" data-admin-only="1" hidden>Stale Cost</button>
-            <button type="button" class="fpill" data-filter="wodrift" data-admin-only="1" hidden>WO Drift</button>
-            <button type="button" class="fpill" data-filter="redflag" data-admin-only="1" hidden>Red Flags</button>
-            <button type="button" class="fpill" data-filter="unpriced" data-admin-only="1" hidden>No Price</button>
+          <div class="filter-pills" id="marginFilters" data-admin-only="1" hidden>
+            <button type="button" class="fpill" data-filter="stale">Stale Cost</button>
+            <button type="button" class="fpill" data-filter="wodrift">WO Drift</button>
+            <button type="button" class="fpill" data-filter="redflag">Red Flags</button>
+            <button type="button" class="fpill" data-filter="unpriced">No Price</button>
             <button type="button" class="fpill" data-filter="ignored" id="pillIgnoredFilter" hidden>Hidden (0)</button>
           </div>
 
@@ -187,7 +181,7 @@
           </span>
         </div>
 
-        <div class="table-card">
+        <div class="table-card" id="marginsTableCard">
           <div class="table-scroll">
             <table class="data-table" id="marginsTable">
               <thead>
@@ -205,6 +199,9 @@
             </table>
           </div>
         </div>
+
+        <!-- Grouped Cards View (All Accounts customer cards & Multi-Account product cards) -->
+        <div class="multi-group-list" id="multiGroupList" hidden></div>
 
         <!-- Collapsible Unpriced / Draft / No-BOM Items (below active catalog) -->
         <div class="inactive-section" id="inactiveSection" hidden>
@@ -559,6 +556,6 @@
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=2"></script>
+  <script type="module" src="./app.js?v=3"></script>
 </body>
 </html>

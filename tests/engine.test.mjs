@@ -160,9 +160,10 @@ const synced = syncAccountsFromWherefourTiers(
   [
     { id: 'usf', name: 'Default Account', shortName: 'DEF', isDefault: true, color: '#1d4ed8', wfTierId: 31680 },
     { id: 'aw', name: 'AW / Legacy', shortName: 'AW', isDefault: false, color: '#ea580c', wfTierId: null },
+    { id: 'edit', name: 'edit', shortName: 'edit', isDefault: false, color: '#4f46e5', wfTierId: null },
   ],
-  { 300: { aw: 99.99 } }, // stale override should be replaced by live Wherefour tier
-  { aw: [300] },
+  { 300: { aw: 99.99, edit: 12.34 } }, // stale override & bogus 'edit' account must be purged!
+  { aw: [300], edit: [300] },
   [
     // Incremental customer order from a brand-new customer buying FG 300 at Base Price!
     { order_id: 900001, customer_id: 7777, customer_name: 'Gamma Cafe', item_ids: [300, 100] },
@@ -170,6 +171,9 @@ const synced = syncAccountsFromWherefourTiers(
     { order_id: 900002, customer_id: 1747880, customer_name: 'US Foods', item_ids: [300] },
   ]
 );
+assert.equal(synced.accounts.find((a) => a.id === 'edit'), undefined, 'Bogus edit account must be purged');
+assert.equal(synced.accountPrices[300].edit, undefined);
+assert.equal(synced.accountCatalogs.edit, undefined);
 const awAcc = synced.accounts.find((a) => a.id === 'aw');
 assert.equal(awAcc.wfTierId, 9901, 'Initials AW should match Alpha Wholesale');
 assert.equal(synced.accountPrices[300].aw, 23.5, 'Stale price $99.99 should be replaced by live tier $23.50');

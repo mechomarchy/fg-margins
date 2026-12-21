@@ -5,9 +5,9 @@ Zero-build Omarchy White PWA & Read-Only Companion Chromium Extension for tracki
 ## Features
 
 - **Per-Customer Pricing & Individual Margins (Synced from Wherefour)**:
-  - **All Accounts** (default view) displays all active Finished Goods alongside every customer-specific Price Tier price.
+  - **All Accounts** (default view) organizes active Finished Goods into spaced customer cards in account order, sorted ascending/descending by margin inside each card, while **Multi-Account Prices** groups shared products into per-product comparison cards.
   - Clicking any customer pill shows only the products that customer orders (with their custom Wherefour Price Tier price or US Foods Base Price), sharing the same **Standard Cost** while calculating each customer&rsquo;s individual **Margin %** and **Profit / Unit**.
-  - Unpriced, draft, and incomplete-BOM items stay tucked inside a collapsible bottom drawer so the main catalog remains clean.
+  - **View Mode** hides technical BOM/WO audit annotations, unpriced/draft items, and Admin-only customer accounts (configurable per customer in **Live Sync & Settings**).
 - **Strictly Read-Only Toward Wherefour**:
   - Wherefour remains the single source of truth — this app and its Companion Extension strictly read from Wherefour and never modify ERP data.
 - **Interactive Cost Breakdown & Multi-Level BOM Explorer**:
@@ -21,7 +21,7 @@ Zero-build Omarchy White PWA & Read-Only Companion Chromium Extension for tracki
 - **Privacy-First Hosting & Multi-Device Live Sync**:
   - Zero recipes, standard costs, or customer prices are committed to GitHub Pages source code. Live catalog data syncs privately across desktop & phone via Firebase Realtime Database (`/fg_margins/MAIN.json`).
 
-## Companion Chromium Extension (`wherefour-bridge-extension/` — v2.1.0)
+## Companion Chromium Extension (`wherefour-bridge-extension/` — v2.1.1)
 
 Load the included unpacked MV3 extension once in Chromium to enable fast **read-only** live syncs using your active Wherefour browser session:
 
