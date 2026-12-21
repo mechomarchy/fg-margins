@@ -305,7 +305,7 @@ async function init() {
 
   // Register offline PWA service worker (skip on localhost dev)
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('./sw.js?v=3').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=4').catch(() => {});
   }
 }
 
@@ -436,18 +436,23 @@ function handleBridgeProgress(p) {
 function renderSimBanner() {
   const banner = document.getElementById('simBanner');
   const text = document.getElementById('simBannerText');
+  const editBtn = document.getElementById('btnJumpWhatIf');
+  const topbar = document.querySelector('.topbar');
   const keys = Object.keys(whatIfCosts);
   if (!keys.length) {
     banner.hidden = true;
+    topbar?.classList.remove('sim-active');
     return;
   }
   banner.hidden = false;
-  const parts = keys.slice(0, 4).map((k) => {
+  topbar?.classList.add('sim-active');
+  if (editBtn) editBtn.hidden = prefs.activeTab === 'whatif';
+  const parts = keys.slice(0, 3).map((k) => {
     const it = state.catalog.items[Number(k)];
-    return `${it?.name || '#' + k}: ${fmtUsd(it?.stdCost, 2)} → ${fmtUsd(whatIfCosts[k], 2)}`;
+    return `${it?.name || '#' + k} ${fmtUsd(it?.stdCost, 2)} → ${fmtUsd(whatIfCosts[k], 2)}`;
   });
-  if (keys.length > 4) parts.push(`+${keys.length - 4} more`);
-  text.textContent = parts.join('  ·  ');
+  if (keys.length > 3) parts.push(`+${keys.length - 3} more`);
+  text.textContent = parts.join(' · ');
 }
 
 function getVisibleActiveMarginRowsForCurrentAccount() {
@@ -614,15 +619,8 @@ function renderAccountBar() {
   const thInactPrice = document.getElementById('thInactivePrice');
   thAcct.hidden = prefs.accountView !== 'all';
   if (thInactAcct) thInactAcct.hidden = prefs.accountView !== 'all';
-  let priceHdrText = 'Selling Price';
-  if (prefs.accountView === defAcc.id) {
-    priceHdrText = 'Price (USF)';
-  } else if (prefs.accountView !== 'all') {
-    const curAcc = state.accounts.find((a) => a.id === prefs.accountView);
-    priceHdrText = `Price (${curAcc?.shortName || 'Acct'})`;
-  }
-  thPrice.textContent = priceHdrText;
-  if (thInactPrice) thInactPrice.textContent = priceHdrText;
+  if (thPrice) thPrice.textContent = 'Price';
+  if (thInactPrice) thInactPrice.textContent = 'Price';
 }
 
 function buildMixBarHtml(fg) {
@@ -972,10 +970,10 @@ function renderMarginsTab() {
             <thead>
               <tr>
                 <th>Account</th>
-                <th class="num">Selling Price</th>
-                <th class="num">vs US Foods</th>
-                <th class="num">Margin %</th>
-                <th class="num">Profit / Unit</th>
+                <th class="ctr">Price</th>
+                <th class="ctr">vs US Foods</th>
+                <th class="ctr">Margin</th>
+                <th class="ctr">Profit</th>
               </tr>
             </thead>
             <tbody>
@@ -987,10 +985,10 @@ function renderMarginsTab() {
                       ${esc(r.accountName)}
                     </span>
                   </td>
-                  <td class="num"><strong>${r.price > 0 ? fmtUsd(r.price) : '—'}</strong></td>
-                  <td class="num">${r.isDefaultAccount ? '<span class="muted">Base price</span>' : `<span class="${r.vsDefault > 0 ? 'sub-val down' : 'sub-val up'}" style="display:inline;font-size:12px">${fmtSignedUsd(r.vsDefault)}</span>`}</td>
-                  <td class="num"><span class="margin-pill mp-${r.band}">${fmtPct(r.margin)}</span></td>
-                  <td class="num"><strong>${r.profit != null ? fmtSignedUsd(r.profit) : '—'}</strong></td>
+                  <td class="ctr"><strong>${r.price > 0 ? fmtUsd(r.price) : '—'}</strong></td>
+                  <td class="ctr">${r.isDefaultAccount ? '<span class="muted">Base price</span>' : `<span class="${r.vsDefault > 0 ? 'sub-val down' : 'sub-val up'}" style="display:inline;font-size:12px">${fmtSignedUsd(r.vsDefault)}</span>`}</td>
+                  <td class="ctr"><span class="margin-pill mp-${r.band}">${fmtPct(r.margin)}</span></td>
+                  <td class="ctr"><strong>${r.profit != null ? fmtSignedUsd(r.profit) : '—'}</strong></td>
                 </tr>
               `).join('')}
             </tbody>
@@ -1099,22 +1097,22 @@ function renderMarginsTab() {
               ${esc(r.accountShort)}
             </span>
           </td>` : ''}
-        <td class="num">
+        <td class="ctr">
           <strong class="num ${isStagedPrice ? 'sub-val indigo' : ''}" style="${isStagedPrice ? 'display:inline;font-size:inherit;margin:0' : ''}">${r.price > 0 ? fmtUsd(r.price) : '—'}</strong>
           ${priceSub}
         </td>
-        <td class="num">
+        <td class="ctr">
           <strong>${r.cost > 0 ? fmtUsd(r.cost) : '—'}</strong>
           ${costSub}
         </td>
-        <td class="num">
+        <td class="ctr">
           <span class="margin-pill mp-${r.band}">${fmtPct(r.margin)}</span>
           ${marginSub}
         </td>
-        <td class="num">
+        <td class="ctr">
           <strong>${r.profit != null ? fmtSignedUsd(r.profit) : '—'}</strong>
         </td>
-        <td>${buildMixBarHtml(f)}</td>
+        <td class="ctr">${buildMixBarHtml(f)}</td>
       </tr>
     `;
   };
@@ -1175,11 +1173,11 @@ function renderMarginsTab() {
                 <thead>
                   <tr>
                     <th class="${sortCls('name')}" data-sort="name">Finished Good / SKU</th>
-                    <th class="num ${sortCls('price')}" data-sort="price">Selling Price</th>
-                    <th class="num ${sortCls('cost')}" data-sort="cost">True Cost</th>
-                    <th class="num ${sortCls('margin')}" data-sort="margin">Margin %</th>
-                    <th class="num ${sortCls('profit')}" data-sort="profit">Profit / Unit</th>
-                    <th class="${sortCls('labor')}" data-sort="labor">Cost Breakdown</th>
+                    <th class="ctr ${sortCls('price')}" data-sort="price">Price</th>
+                    <th class="ctr ${sortCls('cost')}" data-sort="cost">Cost</th>
+                    <th class="ctr ${sortCls('margin')}" data-sort="margin">Margin</th>
+                    <th class="ctr ${sortCls('profit')}" data-sort="profit">Profit</th>
+                    <th class="ctr ${sortCls('labor')}" data-sort="labor">Breakdown</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1373,27 +1371,30 @@ function renderAuditTab() {
    ========================================================================== */
 
 function renderWhatIfTab() {
-  const lb = state.catalog.items[LABOR_BAKERY_ID];
-  const lp = state.catalog.items[LABOR_PACKAGING_ID];
-  const lbVal = whatIfCosts[LABOR_BAKERY_ID] ?? lb?.stdCost ?? 23.4;
-  const lpVal = whatIfCosts[LABOR_PACKAGING_ID] ?? lp?.stdCost ?? 21.0;
+  const renderLaborBox = (id, label, fallback) => {
+    const orig = state.catalog.items[id]?.stdCost ?? fallback;
+    const val = whatIfCosts[id] ?? orig;
+    const diff = val - orig;
+    const isOver = Math.abs(diff) >= 0.005;
+    return `
+      <div class="labor-box ${isOver ? 'overridden' : ''}">
+        <div class="labor-head">
+          <label>${label}</label>
+          <span class="labor-now">now ${fmtUsd(orig)}/hr${isOver ? ` · <strong class="${diff > 0 ? 'sub-val up' : 'sub-val down'}" style="display:inline;margin:0">${fmtSignedUsd(diff)}</strong>` : ''}</span>
+        </div>
+        <div class="labor-row">
+          <button type="button" class="btn-step" data-labor-step="${id}:-1" title="Subtract $1/hr">−$1</button>
+          <input type="number" step="0.25" min="0" class="inline-input labor-in" value="${val.toFixed(2)}" data-sim-id="${id}" />
+          <button type="button" class="btn-step" data-labor-step="${id}:1" title="Add $1/hr">+$1</button>
+          <span class="muted">/hr</span>
+        </div>
+      </div>
+    `;
+  };
 
-  document.getElementById('laborControls').innerHTML = `
-    <div class="labor-box">
-      <label>Labor-Bakery ($/hr · now ${fmtUsd(lb?.stdCost)})</label>
-      <div class="labor-row">
-        <input type="number" step="0.25" min="0" class="inline-input" style="width:92px" value="${lbVal.toFixed(2)}" data-sim-id="${LABOR_BAKERY_ID}" />
-        <span class="muted">/hr</span>
-      </div>
-    </div>
-    <div class="labor-box">
-      <label>Labor-Packaging ($/hr · now ${fmtUsd(lp?.stdCost)})</label>
-      <div class="labor-row">
-        <input type="number" step="0.25" min="0" class="inline-input" style="width:92px" value="${lpVal.toFixed(2)}" data-sim-id="${LABOR_PACKAGING_ID}" />
-        <span class="muted">/hr</span>
-      </div>
-    </div>
-  `;
+  document.getElementById('laborControls').innerHTML =
+    renderLaborBox(LABOR_BAKERY_ID, 'Labor-Bakery', 23.4) +
+    renderLaborBox(LABOR_PACKAGING_ID, 'Labor-Packaging', 21.0);
 
   const q = (document.getElementById('whatIfSearch')?.value || '').trim().toLowerCase();
   const rms = model.leafItems
@@ -1420,7 +1421,7 @@ function renderWhatIfTab() {
 
   if (!impacted.length) {
     sumLine.textContent = 'No simulated overrides active yet.';
-    tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">Adjust Labor rates or any Raw Material cost on the left to preview live BOM cascades across all active Finished Goods.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">Adjust Labor rates or any Raw Material cost above to preview live BOM cascades across all active Finished Goods.</td></tr>';
     return;
   }
 
@@ -1463,7 +1464,6 @@ function renderWhereUsedTab() {
     const isPkg = (li.category || '').toLowerCase() === 'packaging';
     if (whereUsedFilter === 'raw_material' && (li.property !== 'raw_material' || isPkg)) continue;
     if (whereUsedFilter === 'packaging' && !isPkg) continue;
-    if (whereUsedFilter === 'overhead' && li.property !== 'overhead') continue;
     if (whereUsedFilter === 'work_in_progress') continue;
     if (q && !li.name.toLowerCase().includes(q) && !li.sku.toLowerCase().includes(q)) continue;
     list.push({
@@ -1511,52 +1511,64 @@ function renderWhereUsedTab() {
 
   list.sort((a, b) => b.fgCount - a.fgCount || a.name.localeCompare(b.name));
 
-  document.getElementById('whereUsedTbody').innerHTML = list.map((it) => `
-    <tr class="clickable ${selectedWhereUsedId === it.id ? 'row-selected' : ''}" data-wu-select="${it.id}">
-      <td><strong>${esc(it.name)}</strong> ${it.sku ? `<span class="sku-tag">${esc(it.sku)}</span>` : ''}</td>
-      <td><span class="flag-pill fp-gray">${esc(it.category)}</span></td>
-      <td class="num">${fmtUsd(it.cost, it.cost < 0.1 ? 4 : 2)}/${esc(it.uom)}</td>
-      <td class="num"><strong>${it.fgCount}</strong></td>
-    </tr>
-  `).join('');
-
-  const detailEl = document.getElementById('whereUsedDetail');
-  const sel = list.find((x) => x.id === selectedWhereUsedId);
-  if (!sel) {
-    detailEl.innerHTML = '<p class="muted">Click any Raw Material, Packaging item, Labor rate, or WIP on the left to see every Finished Good using it (including indirect WIP usage).</p>';
-    return;
+  const countNote = document.getElementById('whereUsedCountNote');
+  if (countNote) {
+    countNote.textContent = `Showing ${list.length} inputs · Click any row to expand every Finished Good using it (including indirect WIP usage)`;
   }
 
-  detailEl.innerHTML = `
-    <div class="section-head">
-      <h3>${esc(sel.name)}</h3>
-      <a class="ext-link" href="${wfItemUrl(sel.id)}" target="_blank" rel="noopener">Open in Wherefour ↗</a>
-    </div>
-    <p class="muted" style="margin-top:0">
-      Standard Cost: <strong>${fmtUsd(sel.cost, sel.cost < 0.1 ? 4 : 2)} / ${esc(sel.uom)}</strong> ·
-      Used in <strong>${sel.impactedFgs.length}</strong> active formulas
-    </p>
-    <div class="table-scroll">
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Finished Good / Parent</th>
-            <th class="num">Qty / Unit</th>
-            <th class="num">Cost / Unit</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${sel.impactedFgs.length ? sel.impactedFgs.map((u) => `
-            <tr class="clickable" data-fg-id="${u.fgId}">
-              <td><strong>${esc(u.name)}</strong> ${u.sku ? `<span class="sku-tag">${esc(u.sku)}</span>` : ''}</td>
-              <td class="num">${u.qtyPerCase.toFixed(3)} ${esc(sel.uom)}</td>
-              <td class="num"><strong>${fmtUsd(u.costPerCase)}</strong></td>
-            </tr>
-          `).join('') : '<tr><td colspan="3" class="muted">Not pulled by any active BOM.</td></tr>'}
-        </tbody>
-      </table>
-    </div>
-  `;
+  document.getElementById('whereUsedTbody').innerHTML = list.length ? list.map((it) => {
+    const isOpen = selectedWhereUsedId === it.id;
+    const expandHtml = isOpen ? `
+      <tr class="wu-expand-row">
+        <td colspan="4">
+          <div class="wu-expand-box">
+            <div class="wu-expand-head">
+              <div>
+                <strong>${esc(it.name)}</strong>
+                <span class="muted"> · Standard Cost: <strong>${fmtUsd(it.cost, it.cost < 0.1 ? 4 : 2)} / ${esc(it.uom)}</strong> · Used in <strong>${it.impactedFgs.length}</strong> active formulas</span>
+              </div>
+              <div class="wu-expand-actions">
+                ${prefs.editUnlocked ? `<a class="ext-link" href="${wfItemUrl(it.id)}" target="_blank" rel="noopener">Open in Wherefour ↗</a>` : ''}
+                <button type="button" class="btn-xs" data-wu-close="1">Hide</button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table wu-sub-table">
+                <thead>
+                  <tr>
+                    <th>Finished Good / Parent</th>
+                    <th class="num">Qty / Unit</th>
+                    <th class="num">Cost / Unit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${it.impactedFgs.length ? it.impactedFgs.map((u) => `
+                    <tr class="clickable" data-fg-id="${u.fgId}">
+                      <td><strong>${esc(u.name)}</strong> ${u.sku ? `<span class="sku-tag">${esc(u.sku)}</span>` : ''}</td>
+                      <td class="num">${u.qtyPerCase.toFixed(3)} ${esc(it.uom)}</td>
+                      <td class="num"><strong>${fmtUsd(u.costPerCase)}</strong></td>
+                    </tr>
+                  `).join('') : '<tr><td colspan="3" class="muted">Not pulled by any active BOM.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </td>
+      </tr>
+    ` : '';
+    return `
+      <tr class="clickable ${isOpen ? 'row-selected' : ''}" data-wu-select="${it.id}">
+        <td>
+          <span class="wu-chev">${isOpen ? '▾' : '▸'}</span>
+          <strong>${esc(it.name)}</strong> ${it.sku ? `<span class="sku-tag">${esc(it.sku)}</span>` : ''}
+        </td>
+        <td><span class="flag-pill fp-gray">${esc(it.category)}</span></td>
+        <td class="num">${fmtUsd(it.cost, it.cost < 0.1 ? 4 : 2)}/${esc(it.uom)}</td>
+        <td class="num"><strong>${it.fgCount}</strong></td>
+      </tr>
+      ${expandHtml}
+    `;
+  }).join('') : '<tr><td colspan="4" class="muted" style="text-align:center;padding:28px;">No inputs match your search.</td></tr>';
 }
 
 /* ==========================================================================
@@ -1790,9 +1802,9 @@ function renderDrawer(fgId) {
         <thead>
           <tr>
             <th>Account</th>
-            <th class="num">Price</th>
-            <th class="num">Profit</th>
-            <th class="num">Margin</th>
+            <th class="ctr">Price</th>
+            <th class="ctr">Profit</th>
+            <th class="ctr">Margin</th>
           </tr>
         </thead>
         <tbody>
@@ -1801,15 +1813,15 @@ function renderDrawer(fgId) {
               <td>
                 <span class="acct-badge">
                   <span class="acct-dot" style="background:${esc(ae.color)}"></span>
-                  ${esc(ae.accountName)}${ae.isDefault ? ' (Default)' : ''}
+                  ${esc(ae.accountName)}
                 </span>
-                ${ae.isDefault ? '<span class="sub-val">Synced from Wherefour Base Price</span>' : `<span class="sub-val">${fmtSignedUsd(ae.vsDefault)} vs USF</span>`}
+                ${ae.isDefault ? '' : `<span class="sub-val">${fmtSignedUsd(ae.vsDefault)} vs USF</span>`}
               </td>
-              <td class="num">
+              <td class="ctr">
                 <strong class="num">${ae.price > 0 ? fmtUsd(ae.price) : '—'}</strong>
               </td>
-              <td class="num"><strong>${ae.profit != null ? fmtSignedUsd(ae.profit) : '—'}</strong></td>
-              <td class="num"><span class="margin-pill mp-${ae.band}">${fmtPct(ae.margin)}</span></td>
+              <td class="ctr"><strong>${ae.profit != null ? fmtSignedUsd(ae.profit) : '—'}</strong></td>
+              <td class="ctr"><span class="margin-pill mp-${ae.band}">${fmtPct(ae.margin)}</span></td>
             </tr>
           `).join('')}
         </tbody>
@@ -2306,10 +2318,18 @@ function bindEvents() {
       return;
     }
 
-    // Select item in Where-Used list
+    // Close inline Where-Used expansion
+    if (e.target.closest('[data-wu-close]')) {
+      selectedWhereUsedId = null;
+      renderWhereUsedTab();
+      return;
+    }
+
+    // Select / toggle item in Where-Used list
     const wuRow = e.target.closest('tr[data-wu-select]');
     if (wuRow) {
-      selectedWhereUsedId = Number(wuRow.dataset.wuSelect);
+      const id = Number(wuRow.dataset.wuSelect);
+      selectedWhereUsedId = selectedWhereUsedId === id ? null : id;
       renderWhereUsedTab();
       return;
     }
@@ -2375,27 +2395,18 @@ function bindEvents() {
   });
   document.getElementById('whatIfSearch').addEventListener('input', renderWhatIfTab);
   document.getElementById('panel-whatif').addEventListener('click', (e) => {
-    const shock = e.target.closest('[data-shock]');
-    if (!shock) return;
-    const [kind, deltaStr] = shock.dataset.shock.split(':');
-    if (kind === 'labor') {
-      const add = Number(deltaStr);
-      whatIfCosts[LABOR_BAKERY_ID] = roundTo((whatIfCosts[LABOR_BAKERY_ID] ?? state.catalog.items[LABOR_BAKERY_ID].stdCost) + add, 2);
-      whatIfCosts[LABOR_PACKAGING_ID] = roundTo((whatIfCosts[LABOR_PACKAGING_ID] ?? state.catalog.items[LABOR_PACKAGING_ID].stdCost) + add, 2);
+    const stepBtn = e.target.closest('[data-labor-step]');
+    if (!stepBtn) return;
+    const [idStr, deltaStr] = stepBtn.dataset.laborStep.split(':');
+    const id = Number(idStr);
+    const delta = Number(deltaStr);
+    const orig = state.catalog.items[id]?.stdCost ?? 0;
+    const cur = whatIfCosts[id] ?? orig;
+    const next = Math.max(0, roundTo(cur + delta, 2));
+    if (Math.abs(next - orig) < 0.005) {
+      delete whatIfCosts[id];
     } else {
-      const mult = 1 + Number(deltaStr) / 100;
-      for (const li of model.leafItems) {
-        if (li.property !== 'raw_material' || !li.usedInFgCount) continue;
-        const cat = (li.category || '').toLowerCase();
-        const match =
-          (kind === 'dairy' && cat.includes('cooler')) ||
-          (kind === 'packaging' && cat === 'packaging') ||
-          (kind === 'dry' && cat.includes('dry'));
-        if (match) {
-          const base = whatIfCosts[li.id] ?? li.stdCost;
-          whatIfCosts[li.id] = roundTo(base * mult, base < 0.1 ? 4 : 2);
-        }
-      }
+      whatIfCosts[id] = next;
     }
     recompute();
     renderAll();

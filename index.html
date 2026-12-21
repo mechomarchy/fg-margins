@@ -9,14 +9,14 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FG Margins" />
-  <link rel="manifest" href="./manifest.json?v=3" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=3" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=3" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=3" />
+  <link rel="manifest" href="./manifest.json?v=4" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=4" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=4" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=4" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=3" />
+  <link rel="stylesheet" href="./styles.css?v=4" />
 </head>
 <body>
   <div class="app-shell">
@@ -75,15 +75,16 @@
       </div>
     </header>
 
-    <!-- Active What-If Banner (visible globally when temporary simulation overrides exist) -->
-    <div class="sim-banner" id="simBanner" hidden>
+    <!-- Floating What-If Status Dock (position:fixed — zero page layout shift!) -->
+    <div class="sim-banner" id="simBanner" hidden role="status" aria-live="polite">
       <div class="sim-banner-inner">
-        <strong>What-If Simulation Active (Preview Only):</strong>
+        <span class="dot dot-amber" aria-hidden="true"></span>
+        <strong>What-If Preview:</strong>
         <span id="simBannerText"></span>
       </div>
       <div class="sim-banner-actions">
-        <button type="button" class="btn-sm btn-ghost" id="btnJumpWhatIf">Edit Simulation</button>
-        <button type="button" class="btn-sm btn-danger-soft" id="btnResetWhatIf">Reset Simulation</button>
+        <button type="button" class="btn-xs sim-dock-edit" id="btnJumpWhatIf">Edit</button>
+        <button type="button" class="btn-xs sim-dock-reset" id="btnResetWhatIf">Reset</button>
       </div>
     </div>
 
@@ -188,11 +189,11 @@
                 <tr>
                   <th class="sortable" data-sort="name">Finished Good / SKU</th>
                   <th class="col-acct" id="thAccount" hidden>Account</th>
-                  <th class="num sortable" data-sort="price" id="thPrice">Price (USF)</th>
-                  <th class="num sortable" data-sort="cost">True Cost</th>
-                  <th class="num sortable active-sort" data-sort="margin">Margin %</th>
-                  <th class="num sortable" data-sort="profit">Profit / Unit</th>
-                  <th class="sortable" data-sort="labor">Cost Breakdown</th>
+                  <th class="ctr sortable" data-sort="price" id="thPrice">Price</th>
+                  <th class="ctr sortable" data-sort="cost">Cost</th>
+                  <th class="ctr sortable active-sort" data-sort="margin">Margin</th>
+                  <th class="ctr sortable" data-sort="profit">Profit</th>
+                  <th class="ctr sortable" data-sort="labor">Breakdown</th>
                 </tr>
               </thead>
               <tbody id="marginsTbody"></tbody>
@@ -221,11 +222,11 @@
                   <tr>
                     <th>Finished Good / SKU</th>
                     <th class="col-acct" id="thInactiveAccount" hidden>Account</th>
-                    <th class="num" id="thInactivePrice">Price (USF)</th>
-                    <th class="num">True Cost</th>
-                    <th class="num">Margin %</th>
-                    <th class="num">Profit / Unit</th>
-                    <th>Cost Breakdown</th>
+                    <th class="ctr" id="thInactivePrice">Price</th>
+                    <th class="ctr">Cost</th>
+                    <th class="ctr">Margin</th>
+                    <th class="ctr">Profit</th>
+                    <th class="ctr">Breakdown</th>
                   </tr>
                 </thead>
                 <tbody id="inactiveTbody"></tbody>
@@ -338,15 +339,8 @@
         <div class="whatif-layout">
           <div class="whatif-controls">
             <div class="card-box">
-              <h3>Quick Labor &amp; Category Shocks</h3>
+              <h3>Hourly Labor Rates</h3>
               <div class="shock-grid" id="laborControls"></div>
-              <div class="quick-shocks">
-                <span class="muted">Quick shock:</span>
-                <button type="button" class="btn-xs" data-shock="dairy:+10">Dairy/Eggs +10%</button>
-                <button type="button" class="btn-xs" data-shock="packaging:+10">Packaging +10%</button>
-                <button type="button" class="btn-xs" data-shock="dry:+5">Dry Goods +5%</button>
-                <button type="button" class="btn-xs" data-shock="labor:+2">All Labor +$2/hr</button>
-              </div>
             </div>
 
             <div class="card-box">
@@ -362,7 +356,7 @@
             <div class="card-box">
               <div class="section-head">
                 <h3>Simulated Margin Impact</h3>
-                <span class="muted" id="simSummaryLine">Adjust any rate or ingredient on the left.</span>
+                <span class="muted" id="simSummaryLine">Adjust any rate or ingredient above.</span>
               </div>
               <div class="table-scroll">
                 <table class="data-table">
@@ -398,29 +392,27 @@
             <button type="button" class="fpill active" data-wu="all">All Inputs</button>
             <button type="button" class="fpill" data-wu="raw_material">Raw Materials</button>
             <button type="button" class="fpill" data-wu="packaging">Packaging</button>
-            <button type="button" class="fpill" data-wu="overhead">Labor &amp; OH</button>
             <button type="button" class="fpill" data-wu="work_in_progress">WIPs</button>
           </div>
         </div>
 
-        <div class="whereused-layout">
-          <div class="table-card wu-list-card">
-            <div class="table-scroll">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Input Item</th>
-                    <th>Category</th>
-                    <th class="num">Std Cost</th>
-                    <th class="num">FGs Used In</th>
-                  </tr>
-                </thead>
-                <tbody id="whereUsedTbody"></tbody>
-              </table>
-            </div>
-          </div>
-          <div class="card-box wu-detail-card" id="whereUsedDetail">
-            <p class="muted">Select any Raw Material, Labor item, or WIP on the left to inspect every Finished Good that depends on it (including indirect WIP usage).</p>
+        <div class="table-meta-bar">
+          <span id="whereUsedCountNote">Click any input row to expand every Finished Good using it (including indirect WIP usage)</span>
+        </div>
+
+        <div class="table-card wu-list-card">
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Input Item</th>
+                  <th>Category</th>
+                  <th class="num">Std Cost</th>
+                  <th class="num">FGs Used In</th>
+                </tr>
+              </thead>
+              <tbody id="whereUsedTbody"></tbody>
+            </table>
           </div>
         </div>
       </section>
@@ -556,6 +548,6 @@
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=3"></script>
+  <script type="module" src="./app.js?v=4"></script>
 </body>
 </html>
