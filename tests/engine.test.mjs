@@ -378,6 +378,51 @@ assert.ok(sb1.breakevenVolPct < 0, 'Higher profit/case should allow negative bre
 assert.equal(sb1.simCases, 500);
 assert.ok(sb1.simPeriodProfit > sb1.basePeriodProfit);
 
+// Global Auto-Sync Test: leaf cost + price delta + product batchYield propagate globally into computeModel,
+// computeProfitsModel, and back into computeProductSandbox with ZERO double-counting
+const globalSimModel = computeModel(profitCatalog, {
+  whatIfCosts: { 102: 1.0 }, // Box $1.50 -> $1.00 globally
+  whatIfPriceDeltas: { 300: 2.0 }, // FG #300 +$2/cs globally
+  whatIfProductSims: { 300: { batchYield: 12 } }, // FG #300 yield 10 -> 12 globally
+});
+const fg300Global = globalSimModel.fgRows.find((f) => f.id === 300);
+assert.equal(fg300Global.baseEffectivePrice, 20.0, 'baseEffectivePrice must stay un-simulated');
+assert.equal(fg300Global.effectivePrice, 22.0, 'effectivePrice must reflect global price delta');
+assert.ok(Math.abs(fg300Global.cascadedUnit - 8.9) < 1e-6, 'cascadedUnit must stay true baseline $8.90');
+assert.ok(fg300Global.whatIfUnit < 8.0, 'whatIfUnit must include global box cost AND batchYield override');
+
+const globalProfits = computeProfitsModel(profitCatalog, globalSimModel, mergedOrders, {
+  period: '12m',
+  includeOpen: false,
+  whatIfPriceDeltas: { 300: 2.0 },
+  whatIfProductSims: { 300: { batchYield: 12, simCases: 25 } }, // +20 extra cases of #300 at $24/cs = +$480 rev!
+  nowDate: '2026-12-21T12:00:00Z',
+});
+const p300 = globalProfits.productById.get(300);
+assert.equal(p300.baseCasesSold, 5, 'baseCasesSold must stay original 5 cases');
+assert.equal(p300.casesSold, 25, 'casesSold must reflect simulated 25 cases globally');
+assert.equal(p300.baseAvgBilledPrice, 22.0, 'Sysco billed price on #1003 is $22.00');
+assert.equal(p300.avgBilledPrice, 24.0, 'Profits avgBilledPrice must apply +$2 once ($22 -> $24, no double-counting)');
+assert.equal(p300.revenue, 600, 'Simulated revenue must reflect 25 cases x $24 = $600');
+assert.ok(Math.abs(globalProfits.totalRevenue - (500 + 600)) < 1e-6, 'Global Total Revenue must recalculate for both price & volume sims');
+assert.ok(Math.abs(globalProfits.whatIfRevenueDelta - (600 - 110)) < 1e-6, 'whatIfRevenueDelta must include price + volume lift (+$490)');
+assert.ok(Math.abs(p300.unitCost - fg300Global.whatIfUnit) < 1e-6, 'Profits unitCost must match global product sim cost');
+
+const sbReopened = computeProductSandbox(
+  profitCatalog,
+  globalSimModel,
+  300,
+  { priceDelta: 2.0, batchYield: 12, simCases: 25 },
+  p300
+);
+assert.equal(sbReopened.baseCases, 5, 'Reopened drawer baseCases must stay 5');
+assert.equal(sbReopened.simCases, 25, 'Reopened drawer simCases must stay 25');
+assert.equal(sbReopened.basePrimaryPrice, 20.0, 'Reopened drawer basePrimaryPrice must stay $20.00');
+assert.equal(sbReopened.simPrimaryPrice, 22.0, 'Reopened drawer simPrimaryPrice must stay $22.00 (no double-counting)');
+assert.ok(Math.abs(sbReopened.baseCost - 8.9) < 1e-6, 'Reopened drawer baseCost must stay $8.90');
+assert.ok(Math.abs(sbReopened.simCost - fg300Global.whatIfUnit) < 1e-6, 'Reopened drawer simCost must match global cost');
+assert.equal(sbReopened.isDirty, true);
+
 // CSV Import parser test
 const csvSample = [
   'Order #,Order Date,Status,Customer,SKU,Item Name,Qty,Unit Price',

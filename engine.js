@@ -509,6 +509,8 @@ export function mergeQuickRefresh(existingCatalog, quickRaw) {
  */
 export function computeModel(catalog, options = {}) {
   const whatIfCosts = options.whatIfCosts || {};
+  const whatIfPriceDeltas = options.whatIfPriceDeltas || {};
+  const whatIfProductSims = options.whatIfProductSims || {};
   const stagedChanges = options.stagedChanges || {};
   const accounts = (options.accounts && options.accounts.length) ? options.accounts : DEFAULT_ACCOUNTS;
   const accountPrices = options.accountPrices || {};
@@ -625,7 +627,11 @@ export function computeModel(catalog, options = {}) {
 
   // Bottom-up rollup
   const rollup = new Map();
-  const hasWhatIf = Object.keys(whatIfCosts).length > 0;
+  const hasCostWhatIf = Object.keys(whatIfCosts).length > 0;
+  const hasWhatIf =
+    hasCostWhatIf ||
+    Object.keys(whatIfPriceDeltas).length > 0 ||
+    Object.keys(whatIfProductSims).length > 0;
   const leafUsagePerUnit = new Map();
 
   for (const id of topoOrder) {
@@ -865,20 +871,66 @@ export function computeModel(catalog, options = {}) {
     const stored = r.storedStd;
     // Default account (US Foods) price comes from Wherefour inventory base_price (or staged override)
     const basePrice = Number(it.basePrice) || 0;
-    const effectivePrice = staged.basePrice != null ? Number(staged.basePrice) : basePrice;
+    const baseEffectivePrice = staged.basePrice != null ? Number(staged.basePrice) : basePrice;
+    const priceDelta = Number.isFinite(Number(whatIfPriceDeltas[id])) ? Number(whatIfPriceDeltas[id]) : 0;
+    const hasPriceDelta = Math.abs(priceDelta) >= 0.005;
+    const effectivePrice =
+      baseEffectivePrice > 0
+        ? Math.max(0, baseEffectivePrice + priceDelta)
+        : hasPriceDelta
+          ? Math.max(0, priceDelta)
+          : 0;
     const trueCost = r.hasBom ? r.cascadedUnit : stored;
     const practicalSyncCost = r.hasBom ? r.cascadedUnit502Frozen : stored;
-    const activeCost = hasWhatIf ? (r.hasBom ? r.whatIfUnit : stored) : trueCost;
-    const comps = hasWhatIf ? r.whatIfComponents : r.components;
+    let activeCost = hasCostWhatIf ? (r.hasBom ? r.whatIfUnit : stored) : trueCost;
+    let comps = hasCostWhatIf ? { ...r.whatIfComponents } : { ...r.components };
+    let activeBakeryHrs = r.laborBakeryHrs;
+    let activePkgHrs = r.laborPackagingHrs;
+
+    // Apply per-product recipe/yield/labor sandbox overrides globally when present
+    const prodSim = whatIfProductSims[id] || null;
+    if (prodSim && r.hasBom) {
+      const miniModel = {
+        rollup,
+        activeBomForItem,
+        fgRows: [{
+          id,
+          name: it.name,
+          sku: it.sku,
+          uom: it.uom,
+          bomId: r.bomId || null,
+          yieldQty: r.yieldQty || 1,
+          resultUom: r.resultUom || it.uom,
+          cascadedUnit: trueCost,
+          whatIfUnit: activeCost,
+          baseEffectivePrice,
+          effectivePrice: baseEffectivePrice,
+          baseComponents: r.components,
+          components: comps,
+          baseLaborBakeryHrs: r.laborBakeryHrs,
+          baseLaborPackagingHrs: r.laborPackagingHrs,
+          laborBakeryHrs: r.laborBakeryHrs,
+          laborPackagingHrs: r.laborPackagingHrs,
+          accountEntries: [],
+        }],
+      };
+      const sb = computeProductSandbox(catalog, miniModel, id, { ...prodSim, priceDelta: 0 }, null, settings);
+      if (sb) {
+        activeCost = sb.simCost;
+        comps = sb.simComponents;
+        activeBakeryHrs = sb.simBakeryHrsPerCase;
+        activePkgHrs = sb.simPkgHrsPerCase;
+      }
+    }
 
     const deltaVsStored = r.hasBom ? practicalSyncCost - stored : 0;
     const deltaVs1Lvl = r.hasBom && r.wf1LvlUnit != null ? trueCost - r.wf1LvlUnit : 0;
     const deltaPct = r.hasBom && stored > 0 ? (deltaVsStored / stored) * 100 : null;
-    const whatIfDelta = hasWhatIf && r.hasBom ? r.whatIfUnit - r.cascadedUnit : 0;
+    const whatIfDelta = hasWhatIf && r.hasBom ? activeCost - trueCost : 0;
 
     const totalLabor = comps.laborBakery + comps.laborPackaging;
     const mStored = marginPct(basePrice, stored);
-    const mTrue = marginPct(basePrice, trueCost);
+    const mTrue = marginPct(baseEffectivePrice, trueCost);
     const mEffective = marginPct(effectivePrice, activeCost);
     const mDrift = mTrue != null && mStored != null ? mTrue - mStored : null;
     const profitUnit = effectivePrice > 0 ? effectivePrice - activeCost : null;
@@ -945,18 +997,20 @@ export function computeModel(catalog, options = {}) {
       if (accId === defaultAccount.id) continue;
       if (lockedCatalogItemSets.has(accId) && !lockedCatalogItemSets.get(accId).has(id)) continue;
       const acc = accountById.get(accId);
-      const pVal = Number(accPriceRaw);
-      if (!acc || !Number.isFinite(pVal) || pVal <= 0) continue;
+      const basePVal = Number(accPriceRaw);
+      if (!acc || !Number.isFinite(basePVal) || basePVal <= 0) continue;
+      const pVal = Math.max(0, basePVal + priceDelta);
       const accMargin = marginPct(pVal, activeCost);
-      const accMarginTrue = marginPct(pVal, trueCost);
+      const accMarginTrue = marginPct(basePVal, trueCost);
       const accProfit = pVal - activeCost;
-      const vsDefault = effectivePrice > 0 ? pVal - effectivePrice : null;
+      const vsDefault = baseEffectivePrice > 0 ? basePVal - baseEffectivePrice : null;
       customAccountEntries.push({
         accountId: acc.id,
         accountName: acc.name,
         shortName: acc.shortName || acc.name,
         color: acc.color || '#334155',
         isDefault: false,
+        basePrice: basePVal,
         price: pVal,
         cost: activeCost,
         trueCost,
@@ -977,7 +1031,7 @@ export function computeModel(catalog, options = {}) {
       color: defaultAccount.color || '#1d4ed8',
       isDefault: true,
       price: effectivePrice,
-      basePrice,
+      basePrice: baseEffectivePrice,
       stagedPrice: staged.basePrice != null ? Number(staged.basePrice) : null,
       cost: activeCost,
       trueCost,
@@ -1016,6 +1070,9 @@ export function computeModel(catalog, options = {}) {
       resultUom: r.resultUom || it.uom,
       updatedAt: r.updatedAt || '',
       basePrice,
+      baseEffectivePrice,
+      whatIfPriceDelta: priceDelta,
+      hasProductSim: Boolean(prodSim),
       stagedPrice: staged.basePrice != null ? Number(staged.basePrice) : null,
       effectivePrice,
       storedStd: stored,
@@ -1037,13 +1094,16 @@ export function computeModel(catalog, options = {}) {
       marginDrift: mDrift,
       profitUnit,
       band,
+      baseComponents: r.components,
       components: comps,
       totalLabor,
       laborPctCost,
       laborPctPrice,
-      laborBakeryHrs: r.laborBakeryHrs,
-      laborPackagingHrs: r.laborPackagingHrs,
-      totalLaborHrs: r.laborBakeryHrs + r.laborPackagingHrs,
+      baseLaborBakeryHrs: r.laborBakeryHrs,
+      baseLaborPackagingHrs: r.laborPackagingHrs,
+      laborBakeryHrs: activeBakeryHrs,
+      laborPackagingHrs: activePkgHrs,
+      totalLaborHrs: activeBakeryHrs + activePkgHrs,
       onHand: det.onHand || 0,
       totalOnHandCost: det.totalOnHandCost ?? null,
       wavgCost,
@@ -1212,6 +1272,7 @@ export function resolveFgForAccount(fg, accountId, settings = DEFAULT_SETTINGS) 
   if (!accountId || accountId === DEFAULT_ACCOUNT_ID || accountId === 'all') {
     return {
       price: fg.effectivePrice,
+      basePrice: fg.baseEffectivePrice ?? fg.effectivePrice,
       isCustom: false,
       isFallback: false,
       margin: fg.marginEffective,
@@ -1224,6 +1285,7 @@ export function resolveFgForAccount(fg, accountId, settings = DEFAULT_SETTINGS) 
   if (match) {
     return {
       price: match.price,
+      basePrice: match.basePrice ?? match.price,
       isCustom: true,
       isFallback: false,
       margin: match.margin,
@@ -1234,6 +1296,7 @@ export function resolveFgForAccount(fg, accountId, settings = DEFAULT_SETTINGS) 
   }
   return {
     price: fg.effectivePrice,
+    basePrice: fg.baseEffectivePrice ?? fg.effectivePrice,
     isCustom: false,
     isFallback: true,
     margin: fg.marginEffective,
@@ -1744,6 +1807,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
   const accountView = options.accountView || 'all';
   const hiddenAccountSet = new Set(options.hiddenAccountIds || []);
   const whatIfPriceDeltas = options.whatIfPriceDeltas || {};
+  const whatIfProductSims = options.whatIfProductSims || {};
   const hasPriceWhatIf = Object.values(whatIfPriceDeltas).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005);
   const settings = { ...DEFAULT_SETTINGS, ...(options.settings || {}) };
   const nowDate = options.nowDate ? new Date(options.nowDate) : new Date();
@@ -1806,7 +1870,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
       let baseUnitPrice = ln.p;
       if (baseUnitPrice == null || !Number.isFinite(baseUnitPrice)) {
         const resolved = resolveFgForAccount(fg, acc.id, settings);
-        baseUnitPrice = resolved.price || 0;
+        baseUnitPrice = resolved.basePrice ?? resolved.price ?? 0;
         fallbackPriceLines++;
       }
 
@@ -1945,12 +2009,86 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     }
   }
 
+  // Apply simulated case volume overrides (from Product Drawer Test Volume) globally into Total Revenue, COGS, Profit & Labor
+  let hasVolumeWhatIf = false;
+  for (const [fgIdStr, ps] of Object.entries(whatIfProductSims)) {
+    if (!ps || ps.simCases == null || !Number.isFinite(Number(ps.simCases))) continue;
+    const fgId = Number(fgIdStr);
+    const fg = fgById.get(fgId);
+    if (!fg || fg.isIgnored) continue;
+    const targetCases = Math.max(0, Number(ps.simCases));
+    const unitCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
+    const priceDelta = Number(whatIfPriceDeltas[fgId]) || 0;
+
+    let pa = prodAgg.get(fgId);
+    if (pa) {
+      const baseCases = pa.casesSold;
+      const deltaCases = targetCases - baseCases;
+      if (Math.abs(deltaCases) < 0.001) continue;
+      hasVolumeWhatIf = true;
+      const baseAvgPrice = baseCases > 0 ? pa.baseRevenue / baseCases : (fg.baseEffectivePrice ?? fg.effectivePrice ?? 0);
+      const simAvgPrice = Math.max(0, baseAvgPrice + priceDelta);
+      const addRev = deltaCases * simAvgPrice;
+      const addCogs = deltaCases * unitCost;
+      const addLaborHrs = deltaCases * (fg.totalLaborHrs || 0);
+      const addLaborCost = deltaCases * (fg.totalLabor || 0);
+
+      pa.baseCasesSold = baseCases;
+      pa.casesSold = targetCases;
+      pa.revenue += addRev;
+      pa.cogs += addCogs;
+      pa.profit = pa.revenue - pa.cogs;
+      pa.laborHours = Math.max(0, pa.laborHours + addLaborHrs);
+      pa.laborCost = Math.max(0, pa.laborCost + addLaborCost);
+
+      totalCases += deltaCases;
+      totalRevenue += addRev;
+      totalCogs += addCogs;
+      totalLaborHours = Math.max(0, totalLaborHours + addLaborHrs);
+      totalLaborCost = Math.max(0, totalLaborCost + addLaborCost);
+    } else if (targetCases > 0) {
+      hasVolumeWhatIf = true;
+      const resolved = resolveFgForAccount(fg, accountView === 'all' ? defaultAccount.id : accountView, settings);
+      const baseUnitPrice = resolved.basePrice ?? resolved.price ?? fg.baseEffectivePrice ?? 0;
+      const simUnitPrice = Math.max(0, baseUnitPrice + priceDelta);
+      const addRev = targetCases * simUnitPrice;
+      const addCogs = targetCases * unitCost;
+      const addLaborHrs = targetCases * (fg.totalLaborHrs || 0);
+      const addLaborCost = targetCases * (fg.totalLabor || 0);
+      pa = {
+        fgId,
+        fg,
+        name: fg.name,
+        sku: fg.sku,
+        uom: fg.uom,
+        baseCasesSold: 0,
+        casesSold: targetCases,
+        orderCount: 0,
+        baseRevenue: 0,
+        revenue: addRev,
+        cogs: addCogs,
+        baseCogs: 0,
+        profit: addRev - addCogs,
+        baseProfit: 0,
+        laborHours: addLaborHrs,
+        laborCost: addLaborCost,
+        byAccount: new Map(),
+      };
+      prodAgg.set(fgId, pa);
+      totalCases += targetCases;
+      totalRevenue += addRev;
+      totalCogs += addCogs;
+      totalLaborHours += addLaborHrs;
+      totalLaborCost += addLaborCost;
+    }
+  }
+
   const totalProfit = totalRevenue - totalCogs;
   const baseTotalProfit = baseTotalRevenue - baseTotalCogs;
   const whatIfProfitDelta = totalProfit - baseTotalProfit;
   const whatIfRevenueDelta = totalRevenue - baseTotalRevenue;
   const whatIfCogsDelta = totalCogs - baseTotalCogs;
-  const hasAnyWhatIf = Boolean(model?.hasWhatIf || hasPriceWhatIf);
+  const hasAnyWhatIf = Boolean(model?.hasWhatIf || hasPriceWhatIf || hasVolumeWhatIf);
   const blendedMargin = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : null;
   const baseBlendedMargin = baseTotalRevenue > 0 ? (baseTotalProfit / baseTotalRevenue) * 100 : null;
   const whatIfMarginDeltaPts =
@@ -1973,7 +2111,9 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
 
   const productRows = [];
   for (const pa of prodAgg.values()) {
-    const baseAvgBilledPrice = pa.casesSold > 0 ? pa.baseRevenue / pa.casesSold : 0;
+    const baseCases = pa.baseCasesSold ?? pa.casesSold;
+    const baseAvgBilledPrice =
+      baseCases > 0 ? pa.baseRevenue / baseCases : (pa.fg.baseEffectivePrice ?? pa.fg.effectivePrice ?? 0);
     const avgBilledPrice = pa.casesSold > 0 ? pa.revenue / pa.casesSold : 0;
     const priceDelta = Number(whatIfPriceDeltas[pa.fgId]) || 0;
     const margin = pa.revenue > 0 ? (pa.profit / pa.revenue) * 100 : null;
@@ -2014,6 +2154,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
       sku: pa.sku,
       uom: pa.uom,
       casesSold: roundTo(pa.casesSold, 2),
+      baseCasesSold: roundTo(baseCases, 2),
       orderCount: pa.orderCount,
       baseAvgBilledPrice,
       avgBilledPrice,
@@ -2155,7 +2296,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     if (scopedAccountFgSet && !scopedAccountFgSet.has(fg.id)) continue;
 
     const resolved = resolveFgForAccount(fg, accountView === 'all' ? defaultAccount.id : accountView, settings);
-    const baseAvgBilledPrice = resolved.price || fg.effectivePrice || 0;
+    const baseAvgBilledPrice = resolved.basePrice ?? resolved.price ?? fg.baseEffectivePrice ?? fg.effectivePrice ?? 0;
     const priceDelta = Number(whatIfPriceDeltas[fg.id]) || 0;
     const avgBilledPrice = Math.max(0, baseAvgBilledPrice + priceDelta);
     const unitCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
@@ -2348,7 +2489,10 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
   const fg = (model?.fgRows || []).find((f) => f.id === id);
   if (!fg) return null;
 
-  const baseCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
+  const baseCost = fg.cascadedUnit ?? fg.whatIfUnit ?? 0;
+  const baseComponents = fg.baseComponents || fg.components || {};
+  const baseBakeryHrs = fg.baseLaborBakeryHrs ?? fg.laborBakeryHrs ?? 0;
+  const basePkgHrs = fg.baseLaborPackagingHrs ?? fg.laborPackagingHrs ?? 0;
   const baseYield = fg.yieldQty > 0 ? fg.yieldQty : 1;
   const tree = fg.bomId ? buildBomTree(catalog, model, id) : null;
   const lineOverrides = sim.lineOverrides || {};
@@ -2373,9 +2517,10 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
       : baseQty;
     const qtyModified = ov && ov.qtyPerUnit != null && Math.abs(simQty - baseQty) >= 0.0001;
 
-    const baseUnitCost = node.whatIfUnit;
-    let simUnitCost = baseUnitCost;
-    let costModified = false;
+    // Anchor baseline to true un-simulated cascaded cost; reflect any global whatIfCosts automatically
+    const baseUnitCost = node.cascadedUnit;
+    let simUnitCost = node.whatIfUnit;
+    let costModified = Math.abs(simUnitCost - baseUnitCost) >= 0.0001;
     const comps = { ingredients: 0, packaging: 0, laborBakery: 0, laborPackaging: 0, overhead: 0, unresolved: 0 };
     let simChildren = [];
     let anyChildModified = false;
@@ -2422,7 +2567,7 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
 
     const isModified = Boolean(qtyModified || costModified);
     if (isModified) hasLineOverrides = true;
-    const baseLineCost = node.lineCostWhatIfPerRoot;
+    const baseLineCost = node.lineCostCascadedPerRoot ?? node.lineCostWhatIfPerRoot;
     const simLineCost = simQty * simUnitCost;
 
     return {
@@ -2454,7 +2599,7 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
       for (const k of Object.keys(simComps)) simComps[k] += evaluated.comps[k];
     }
   } else {
-    for (const k of Object.keys(simComps)) simComps[k] = fg.components?.[k] || 0;
+    for (const k of Object.keys(simComps)) simComps[k] = baseComponents[k] || 0;
   }
 
   // Bakery & Packaging labor batch-hour overrides
@@ -2462,10 +2607,10 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
   const pkgRate = model?.rollup?.get(LABOR_PACKAGING_ID)?.whatIfUnit ?? catalog?.items?.[LABOR_PACKAGING_ID]?.stdCost ?? 21.0;
 
   // Derive current per-case labor hours after any line-level edits
-  const lineBakeryHrsPerCase = bakeryRate > 0 ? simComps.laborBakery / bakeryRate : fg.laborBakeryHrs;
-  const linePkgHrsPerCase = pkgRate > 0 ? simComps.laborPackaging / pkgRate : fg.laborPackagingHrs;
-  const baseBakeryHrsBatch = roundTo(fg.laborBakeryHrs * baseYield, 3);
-  const basePkgHrsBatch = roundTo(fg.laborPackagingHrs * baseYield, 3);
+  const lineBakeryHrsPerCase = bakeryRate > 0 ? simComps.laborBakery / bakeryRate : baseBakeryHrs;
+  const linePkgHrsPerCase = pkgRate > 0 ? simComps.laborPackaging / pkgRate : basePkgHrs;
+  const baseBakeryHrsBatch = roundTo(baseBakeryHrs * baseYield, 3);
+  const basePkgHrsBatch = roundTo(basePkgHrs * baseYield, 3);
 
   const bakeryHrsBatchOverridden =
     sim.bakeryHrsBatch != null && Number.isFinite(Number(sim.bakeryHrsBatch)) && Math.abs(Number(sim.bakeryHrsBatch) - baseBakeryHrsBatch) >= 0.005;
@@ -2509,11 +2654,11 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
     simComps.unresolved;
   const costDelta = simCost - baseCost;
 
-  // Selling Price simulation across all customer accounts
+  // Selling Price simulation across all customer accounts (anchored to true un-simulated basePrice)
   const priceDelta = Number.isFinite(Number(sim.priceDelta)) ? Number(sim.priceDelta) : 0;
   const priceOverridden = Math.abs(priceDelta) >= 0.005;
 
-  const basePrimaryPrice = fg.effectivePrice || 0;
+  const basePrimaryPrice = fg.baseEffectivePrice ?? fg.effectivePrice ?? 0;
   const simPrimaryPrice = Math.max(0, basePrimaryPrice + priceDelta);
   const basePrimaryProfit = basePrimaryPrice > 0 ? basePrimaryPrice - baseCost : null;
   const simPrimaryProfit = simPrimaryPrice > 0 ? simPrimaryPrice - simCost : null;
@@ -2521,11 +2666,17 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
   const simPrimaryMargin = marginPct(simPrimaryPrice, simCost);
 
   const accountEntries = fg.accountEntries.map((ae) => {
-    const sp = ae.price > 0 ? Math.max(0, ae.price + priceDelta) : (priceOverridden && ae.isDefault ? simPrimaryPrice : 0);
+    const bp = ae.basePrice ?? ae.price ?? 0;
+    const sp = bp > 0 ? Math.max(0, bp + priceDelta) : (priceOverridden && ae.isDefault ? simPrimaryPrice : 0);
+    const bProfit = bp > 0 ? bp - baseCost : null;
     const sProfit = sp > 0 ? sp - simCost : null;
+    const bMargin = marginPct(bp, baseCost);
     const sMargin = marginPct(sp, simCost);
     return {
       ...ae,
+      price: bp,
+      profit: bProfit,
+      margin: bMargin,
       simPrice: sp,
       simProfit: sProfit,
       simMargin: sMargin,
@@ -2536,7 +2687,7 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
   // Volume Break-Even analysis (how much volume could drop on a price rise, or must grow on a discount/cost hike)
   let breakevenVolPct = null;
   let breakevenCasesDelta = null;
-  const baseCases = salesRow?.casesSold || 0;
+  const baseCases = salesRow?.baseCasesSold ?? salesRow?.casesSold ?? 0;
   if (
     (priceOverridden || Math.abs(costDelta) >= 0.005) &&
     basePrimaryProfit != null &&
@@ -2581,7 +2732,8 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
     bakeryHrsBatchOverridden ||
     pkgHrsBatchOverridden ||
     hasLineOverrides ||
-    casesOverridden
+    casesOverridden ||
+    Math.abs(costDelta) >= 0.005
   );
 
   return {
@@ -2590,7 +2742,7 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
     baseCost,
     simCost,
     costDelta,
-    baseComponents: fg.components,
+    baseComponents,
     simComponents: simComps,
     baseYield,
     simYield,
