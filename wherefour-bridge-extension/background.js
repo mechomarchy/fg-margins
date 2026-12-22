@@ -32,7 +32,7 @@ async function ensureOffscreen() {
   await chrome.offscreen.createDocument({
     url: 'offscreen.html',
     reasons: ['DOM_PARSER'],
-    justification: 'Parse Wherefour ERP HTML pages and serialize Rails FormData safely without opening visible tabs.',
+    justification: 'Parse Wherefour ERP HTML pages safely (read-only) without opening visible tabs.',
   });
 }
 
@@ -129,10 +129,27 @@ function fmtWherefourDate(d) {
   return `${mm}/${dd}/${yy}`;
 }
 
-async function pullRecentCustomerOrderCatalogs(lastOrderId, quickOnly, errors, emit) {
-  emit(95, 100, lastOrderId ? 'Checking new Customer Orders since last sync…' : 'Scanning recent Customer Orders to build customer catalogs…');
+async function pullCustomerSalesOrders(options, errors, emit) {
+  const salesSyncedOrderId = options.salesSyncedOrderId ? Number(options.salesSyncedOrderId) : null;
+  const openOrderIds = new Set(
+    (Array.isArray(options.openOrderIds) ? options.openOrderIds : []).map(Number).filter(Number.isFinite)
+  );
+  const monthsBack = Number(options.monthsBack) || 12;
+  const startPct = options.startPct ?? 94;
+  const spanPct = options.spanPct ?? 6;
+  const isBackfill = !salesSyncedOrderId;
+
+  emit(
+    startPct,
+    100,
+    isBackfill
+      ? `Scanning last ${monthsBack} months of Customer Orders (incl. US Foods)…`
+      : 'Checking new & open Customer Orders since last sync…'
+  );
+
+  const salesOrders = [];
   const recentOrderItems = [];
-  let maxSeenOrderId = Number(lastOrderId) || 0;
+  let maxSeenOrderId = salesSyncedOrderId || 0;
   let origFilterParams = null;
 
   try {
@@ -142,7 +159,7 @@ async function pullRecentCustomerOrderCatalogs(lastOrderId, quickOnly, errors, e
 
     const now = new Date();
     const start = new Date(now);
-    start.setFullYear(start.getFullYear() - 1);
+    start.setMonth(start.getMonth() - monthsBack);
     const qs = new URLSearchParams({
       customer_id: '',
       date_type: 'all',
@@ -156,9 +173,9 @@ async function pullRecentCustomerOrderCatalogs(lastOrderId, quickOnly, errors, e
       user_id: '',
     });
 
-    const maxPages = lastOrderId ? 10 : (quickOnly ? 2 : 18);
-    const toFetch = [];
-    const perCustomerCap = new Map();
+    const maxPages = isBackfill ? 60 : 12;
+    const toFetchMap = new Map();
+    const seenListIds = new Set();
 
     for (let p = 1; p <= maxPages; p++) {
       const pg = await callOffscreen('parseOrdersListPage', {
@@ -168,40 +185,83 @@ async function pullRecentCustomerOrderCatalogs(lastOrderId, quickOnly, errors, e
 
       let sawNewerOnPage = false;
       for (const ord of pg.orders) {
+        seenListIds.add(ord.order_id);
         if (ord.order_id > maxSeenOrderId) maxSeenOrderId = ord.order_id;
-        if (lastOrderId && ord.order_id <= lastOrderId) continue;
-        sawNewerOnPage = true;
-        if (/cancel/i.test(ord.status || '')) continue;
-        // Skip default US Foods orders (US Foods tab shows the full active catalog)
-        if (/^us\s*foods$/i.test((ord.customer_name || '').trim())) continue;
 
-        // During initial 12-month backfill (no lastOrderId yet), cap high-volume customers at newest 45 orders
-        if (!lastOrderId) {
-          const ck = (ord.customer_name || '').toLowerCase();
-          const cnt = perCustomerCap.get(ck) || 0;
-          if (cnt >= 45) continue;
-          perCustomerCap.set(ck, cnt + 1);
+        const isNew = !salesSyncedOrderId || ord.order_id > salesSyncedOrderId;
+        const wasOpen = openOrderIds.has(ord.order_id);
+        if (isNew) sawNewerOnPage = true;
+        if (!isNew && !wasOpen) continue;
+
+        if (ord.status === 'canceled') {
+          // If a previously tracked open/pending order was canceled, emit status tombstone so it clears cleanly
+          if (wasOpen) {
+            salesOrders.push({
+              id: ord.order_id,
+              no: ord.order_number || '',
+              dt: ord.order_date || '',
+              sd: ord.ship_date || '',
+              st: 'canceled',
+              cid: null,
+              cn: ord.customer_name || '',
+              lines: [],
+            });
+          }
+          continue;
         }
-        toFetch.push(ord);
+        toFetchMap.set(ord.order_id, ord);
       }
 
-      if (lastOrderId && !sawNewerOnPage) break;
+      if (isBackfill && p % 4 === 0) {
+        emit(
+          startPct + Math.round(spanPct * 0.2),
+          100,
+          `Listing Customer Orders (page ${p}/${pg.maxPage} · ${toFetchMap.size} found)…`
+        );
+      }
+
+      if (!isBackfill && !sawNewerOnPage) break;
       if (pg.orders.length < 25 || p >= pg.maxPage) break;
     }
 
+    // Any previously open/pending order not seen on scanned list pages still gets refreshed directly
+    for (const openId of openOrderIds) {
+      if (!seenListIds.has(openId) && !toFetchMap.has(openId)) {
+        toFetchMap.set(openId, { order_id: openId });
+      }
+    }
+
+    const toFetch = [...toFetchMap.values()];
     if (toFetch.length > 0) {
       let done = 0;
+      const fetchStart = startPct + Math.round(spanPct * 0.2);
+      const fetchSpan = Math.max(1, spanPct - Math.round(spanPct * 0.2));
       await runPool(toFetch, READ_CONCURRENCY, async (ord) => {
         try {
           const parsed = await callOffscreen('parseOrderEditPage', {
             html: (await wfGetHtml(`/customers/orders/${ord.order_id}/edit`, 1)).html,
             orderId: ord.order_id,
+            listMeta: ord,
           });
-          if (parsed.item_ids.length) {
+          const status = parsed.status || ord.status || 'unknown';
+          const custName = parsed.customer_name || ord.customer_name || '';
+
+          salesOrders.push({
+            id: ord.order_id,
+            no: parsed.order_number || ord.order_number || '',
+            dt: parsed.order_date || ord.order_date || '',
+            sd: parsed.ship_date || ord.ship_date || '',
+            st: status,
+            cid: parsed.customer_id || null,
+            cn: custName,
+            lines: status === 'canceled' ? [] : (parsed.lines || []),
+          });
+
+          if (status !== 'canceled' && parsed.item_ids.length && !/^us\s*foods$/i.test(custName.trim())) {
             recentOrderItems.push({
               order_id: ord.order_id,
               customer_id: parsed.customer_id,
-              customer_name: parsed.customer_name || ord.customer_name,
+              customer_name: custName,
               item_ids: parsed.item_ids,
             });
           }
@@ -210,7 +270,11 @@ async function pullRecentCustomerOrderCatalogs(lastOrderId, quickOnly, errors, e
         }
         done++;
         if (done % 10 === 0 || done === toFetch.length) {
-          emit(95 + Math.round((done / toFetch.length) * 4), 100, `Reading new Customer Orders (${done}/${toFetch.length})…`);
+          emit(
+            Math.min(99, fetchStart + Math.round((done / toFetch.length) * fetchSpan)),
+            100,
+            `Reading Sales Orders (${done}/${toFetch.length})…`
+          );
         }
       });
     }
@@ -225,13 +289,45 @@ async function pullRecentCustomerOrderCatalogs(lastOrderId, quickOnly, errors, e
     }
   }
 
-  return { recentOrderItems, lastOrderId: maxSeenOrderId || (Number(lastOrderId) || null) };
+  return {
+    salesOrders,
+    recentOrderItems,
+    salesSyncedOrderId: maxSeenOrderId || salesSyncedOrderId || null,
+    lastOrderId: maxSeenOrderId || salesSyncedOrderId || null,
+  };
+}
+
+async function pullSalesOrdersOnly(sendProgress, options = {}) {
+  const errors = [];
+  const emit = (current, total, message) => sendProgress({ current, total, message });
+  const res = await pullCustomerSalesOrders(
+    {
+      salesSyncedOrderId: options.fullBackfill ? null : (options.salesSyncedOrderId || null),
+      openOrderIds: options.openOrderIds || [],
+      monthsBack: options.monthsBack || 12,
+      startPct: 4,
+      spanPct: 95,
+    },
+    errors,
+    emit
+  );
+  emit(100, 100, `Sales Orders sync complete (${res.salesOrders.length} orders read)!`);
+  return {
+    generated_at: new Date().toISOString(),
+    tenant_url: WF_ORIGIN,
+    errors,
+    sales_orders: res.salesOrders,
+    recent_order_items: res.recentOrderItems,
+    sales_synced_order_id: res.salesSyncedOrderId,
+    last_order_id: res.lastOrderId,
+  };
 }
 
 async function pullFullSnapshot(sendProgress, options = {}) {
   const quickOnly = Boolean(options.quick);
   const existingItemIds = Array.isArray(options.existingItemIds) ? options.existingItemIds : [];
-  const prevLastOrderId = options.lastOrderId ? Number(options.lastOrderId) : null;
+  const prevSalesOrderId = options.salesSyncedOrderId ? Number(options.salesSyncedOrderId) : null;
+  const openOrderIds = Array.isArray(options.openOrderIds) ? options.openOrderIds : [];
   const errors = [];
   const emit = (current, total, message) => sendProgress({ current, total, message });
 
@@ -371,8 +467,18 @@ async function pullFullSnapshot(sendProgress, options = {}) {
     // 6. Dynamically pull ALL active Price Tiers & Customer tier attachments
     const { priceTiers, customers } = await pullDynamicPriceTiersAndCustomers(errors, emit);
 
-    // 7. Incrementally pull recent Customer Orders (only orders newer than prevLastOrderId!)
-    const { recentOrderItems, lastOrderId } = await pullRecentCustomerOrderCatalogs(prevLastOrderId, quickOnly, errors, emit);
+    // 7. Pull Sales Orders (full 12-month backfill on first sync, incremental + open-order refresh thereafter!)
+    const { salesOrders, recentOrderItems, salesSyncedOrderId, lastOrderId } = await pullCustomerSalesOrders(
+      {
+        salesSyncedOrderId: prevSalesOrderId,
+        openOrderIds,
+        monthsBack: 12,
+        startPct: 94,
+        spanPct: 6,
+      },
+      errors,
+      emit
+    );
 
     emit(100, 100, quickOnly ? 'Quick Sync complete!' : 'Full Pull complete!');
     return {
@@ -385,7 +491,9 @@ async function pullFullSnapshot(sendProgress, options = {}) {
       fg_wip_details: quickOnly ? null : fgWipDetails,
       price_tiers: priceTiers,
       customers,
+      sales_orders: salesOrders,
       recent_order_items: recentOrderItems,
+      sales_synced_order_id: salesSyncedOrderId,
       last_order_id: lastOrderId,
     };
   } finally {
@@ -424,14 +532,24 @@ chrome.runtime.onConnect.addListener((port) => {
       } else if (type === 'WF_PULL_SNAPSHOT') {
         const snap = await pullFullSnapshot(sendProgress, {
           quick: false,
-          lastOrderId: payload?.lastOrderId || null,
+          salesSyncedOrderId: payload?.salesSyncedOrderId || null,
+          openOrderIds: payload?.openOrderIds || [],
         });
         port.postMessage({ requestId, payload: snap });
       } else if (type === 'WF_QUICK_REFRESH') {
         const snap = await pullFullSnapshot(sendProgress, {
           quick: true,
           existingItemIds: payload?.existingItemIds || [],
-          lastOrderId: payload?.lastOrderId || null,
+          salesSyncedOrderId: payload?.salesSyncedOrderId || null,
+          openOrderIds: payload?.openOrderIds || [],
+        });
+        port.postMessage({ requestId, payload: snap });
+      } else if (type === 'WF_PULL_SALES') {
+        const snap = await pullSalesOrdersOnly(sendProgress, {
+          salesSyncedOrderId: payload?.salesSyncedOrderId || null,
+          openOrderIds: payload?.openOrderIds || [],
+          monthsBack: payload?.monthsBack || 12,
+          fullBackfill: Boolean(payload?.fullBackfill),
         });
         port.postMessage({ requestId, payload: snap });
       } else if (type === 'WF_PUSH_PLAN') {

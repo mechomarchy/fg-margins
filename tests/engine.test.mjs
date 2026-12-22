@@ -8,6 +8,9 @@ import {
   buildPushPlan,
   resolveFgForAccount,
   priceForMargin,
+  mergeSalesOrders,
+  parseWherefourOrdersCsv,
+  computeProfitsModel,
   LABOR_BAKERY_ID,
   LABOR_PACKAGING_ID,
   KNOWN_502_ITEM_ID,
@@ -196,5 +199,144 @@ const ignModel = computeModel(quickMerged, {
 assert.equal(ignModel.kpis.totalFgs, 0);
 assert.equal(ignModel.kpis.ignoredCount, 1);
 assert.equal(ignModel.fgRows[0].isIgnored, true);
+
+// v5 Tests: Sales Orders merge, CSV import, Real Blended Margin vs Catalog Avg,
+// Open/Pending toggle, Admin-only View-Mode privacy, Margin Drag, & What-If Profit impact
+const twoItemRaw = structuredClone(syntheticRaw);
+// Add a second high-volume low-margin FG #301: pulls 10 lb WIP ($27) + 10 boxes ($15) / yield 10 = $4.20 cost, $5.00 base price (16% margin)
+twoItemRaw.inventory_items.push({
+  id: 301,
+  name: 'High-Volume Roll Case',
+  sku: 'FG-101',
+  category_name: 'Finished Goods',
+  property: 'finished_good',
+  retired: false,
+  unit_of_use: 'case',
+  standard_cost: 4.2,
+  standard_cost_raw: '4.20',
+  base_price: 5.0,
+  base_price_raw: '5.00',
+});
+twoItemRaw.boms_detail.push({
+  bom_id: 903,
+  bom_version_id: 3,
+  bom_name: 'High-Volume Roll Case',
+  result_inventory_id: 301,
+  result_yield_expected: 10,
+  result_uom: 'cases',
+  override_standard_cost: null,
+  ui_unit_standard_cost: 4.2,
+  ui_batch_standard_cost: 42.0,
+  pulls: [
+    { inventory_id: 200, count: 10, uom: 'pounds', property_badge: 'WIP' },
+    { inventory_id: 102, count: 10, uom: 'each', property_badge: 'RM' },
+  ],
+});
+
+const profitCatalog = normalizeCatalog(twoItemRaw);
+const profitModel = computeModel(profitCatalog, { accountPrices: { 300: { sysco: 22.0 } } });
+// Unweighted catalog avg across 300 (55.5%) and 301 (16.0%) = 35.75%
+assert.ok(Math.abs(profitModel.kpis.avgMargin - 35.75) < 0.1);
+
+const mergedOrders = mergeSalesOrders(
+  [
+    // Previously pending order #1001 that will be updated to complete
+    { id: 1001, no: 'SO1001', dt: '2026-12-01', st: 'pending', cid: 1747880, cn: 'US Foods', lines: [{ i: 301, q: 100, p: 5.0 }] },
+    // Previously open order #1002 that will be canceled
+    { id: 1002, no: 'SO1002', dt: '2026-12-02', st: 'open', cid: 1747880, cn: 'US Foods', lines: [{ i: 300, q: 10, p: 20.0 }] },
+  ],
+  [
+    // #1001 became complete
+    { id: 1001, no: 'SO1001', dt: '2026-12-01', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 301, q: 100, p: 5.0 }] },
+    // #1002 was canceled -> must be deleted
+    { id: 1002, no: 'SO1002', dt: '2026-12-02', st: 'canceled', cid: 1747880, cn: 'US Foods', lines: [] },
+    // #1003 complete Sysco order for 5 cases of #300 at $22
+    { id: 1003, no: 'SO1003', dt: '2026-11-15', st: 'complete', cid: 888, cn: 'Sysco', lines: [{ i: 300, q: 5, p: 22.0 }] },
+    // #1004 still pending US Foods order for 50 cases of #300 at $20
+    { id: 1004, no: 'SO1004', dt: '2026-12-20', st: 'pending', cid: 1747880, cn: 'US Foods', lines: [{ i: 300, q: 50, p: 20.0 }] },
+  ]
+);
+assert.equal(mergedOrders.length, 3, 'Canceled order must be dropped on merge');
+assert.equal(mergedOrders.find((o) => o.id === 1001).st, 'complete');
+
+// Complete-only default: #1001 (100 * $5 = $500 rev, $420 cogs, $80 profit) + #1003 (5 * $22 = $110 rev, $44.50 cogs, $65.50 profit)
+// Total rev = $610, Total profit = $145.50 => Real Blended Margin = 23.85% (way lower than 35.75% catalog avg!)
+const pComplete = computeProfitsModel(profitCatalog, profitModel, mergedOrders, {
+  period: '12m',
+  includeOpen: false,
+  nowDate: '2026-12-21T12:00:00Z',
+});
+assert.equal(pComplete.orderCount, 2);
+assert.equal(pComplete.openOrderCountInWindow, 1);
+assert.ok(Math.abs(pComplete.totalRevenue - 610) < 1e-6);
+assert.ok(Math.abs(pComplete.totalProfit - 145.5) < 1e-6);
+assert.ok(Math.abs(pComplete.blendedMargin - (145.5 / 610) * 100) < 0.01);
+assert.equal(pComplete.monthlySeries.length, 2);
+// Item 301 drags blended margin DOWN (without 301, margin would be 59.55%, so drag is ~ -35.7 pts!)
+const row301 = pComplete.productById.get(301);
+assert.ok(row301.marginDragPts < -30, 'High-volume low-margin item must show negative margin drag');
+
+// Toggle Include Open/Pending -> adds #1004 (+$1000 rev, +$555 profit)
+const pWithOpen = computeProfitsModel(profitCatalog, profitModel, mergedOrders, {
+  period: '12m',
+  includeOpen: true,
+  nowDate: '2026-12-21T12:00:00Z',
+});
+assert.equal(pWithOpen.orderCount, 3);
+assert.ok(Math.abs(pWithOpen.totalRevenue - 1610) < 1e-6);
+
+// View-Mode Privacy: hiding 'sysco' excludes #1003 completely!
+const pHiddenSysco = computeProfitsModel(profitCatalog, profitModel, mergedOrders, {
+  period: '12m',
+  includeOpen: false,
+  hiddenAccountIds: ['sysco'],
+  nowDate: '2026-12-21T12:00:00Z',
+});
+assert.equal(pHiddenSysco.orderCount, 1);
+assert.ok(Math.abs(pHiddenSysco.totalRevenue - 500) < 1e-6);
+assert.equal(pHiddenSysco.customerRows.find((c) => c.accountId === 'sysco'), undefined);
+
+// Live What-If Integration: +$2/hr Bakery Labor raises #300 by $0.20/cs and #301 by $0.10/cs
+// Across 100 cases of #301 (-$10) + 5 cases of #300 (-$1) = -$11.00 total profit delta!
+const wiProfitModel = computeModel(profitCatalog, {
+  accountPrices: { 300: { sysco: 22.0 } },
+  whatIfCosts: { [LABOR_BAKERY_ID]: 26.0 },
+});
+const pWhatIf = computeProfitsModel(profitCatalog, wiProfitModel, mergedOrders, {
+  period: '12m',
+  includeOpen: false,
+  nowDate: '2026-12-21T12:00:00Z',
+});
+assert.ok(Math.abs(pWhatIf.whatIfProfitDelta - -11.0) < 1e-6, `Expected -$11.00 What-If profit delta, got ${pWhatIf.whatIfProfitDelta}`);
+
+// High-Impact Levers: Combined Price Lever (+$1/cs on 100 cases of #301 = +$100) + Cost Lever (-$11) = +$89.00 net profit!
+const pCombined = computeProfitsModel(profitCatalog, wiProfitModel, mergedOrders, {
+  period: '12m',
+  includeOpen: false,
+  whatIfPriceDeltas: { 301: 1.0 },
+  nowDate: '2026-12-21T12:00:00Z',
+});
+assert.equal(pCombined.hasPriceWhatIf, true);
+assert.equal(pCombined.hasAnyWhatIf, true);
+assert.ok(Math.abs(pCombined.whatIfRevenueDelta - 100.0) < 1e-6);
+assert.ok(Math.abs(pCombined.whatIfProfitDelta - 89.0) < 1e-6, `Expected +$89 combined delta, got ${pCombined.whatIfProfitDelta}`);
+assert.equal(pCombined.topPriceLevers[0].fgId, 301, 'Under-30% high-volume item must rank #1 price lever');
+assert.ok(pCombined.topInputLevers.length > 0, 'Must rank top raw material spend levers');
+assert.ok(pCombined.laborLevers.length > 0, 'Must expose real-volume labor spend levers');
+// #301 uses 1 lb WIP/cs (= 0.4 lb Butter/cs) * 100 cs + #300 uses 2 lb WIP/cs (= 0.8 lb Butter/cs) * 5 cs = 44 lb Butter @ $2.50 = $110 real Butter spend!
+const butterLever = pCombined.topInputLevers.find((x) => x.id === 101);
+assert.ok(butterLever && Math.abs(butterLever.baseSpend - 110) < 1e-6, `Expected $110 real Butter spend, got ${butterLever?.baseSpend}`);
+
+// CSV Import parser test
+const csvSample = [
+  'Order #,Order Date,Status,Customer,SKU,Item Name,Qty,Unit Price',
+  'SO2001,12/10/26,Complete,US Foods,FG-100,Sample Pastry Case,10,$20.00',
+  'SO2001,12/10/26,Complete,US Foods,FG-101,High-Volume Roll Case,25,$5.00',
+  'SO2002,12/11/26,Canceled,US Foods,FG-100,Sample Pastry Case,99,$20.00',
+].join('\n');
+const csvParsed = parseWherefourOrdersCsv(csvSample, profitCatalog);
+assert.equal(csvParsed.orders.length, 1);
+assert.equal(csvParsed.matchedLines, 2);
+assert.equal(csvParsed.orders[0].lines.length, 2);
 
 console.log('ALL SYNTHETIC ENGINE UNIT TESTS PASSED 100%!');

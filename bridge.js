@@ -92,12 +92,42 @@ export class WherefourBridgeClient {
     return res;
   }
 
-  async pullSnapshot(lastOrderId = null) {
-    return this._request('WF_PULL_SNAPSHOT', { lastOrderId }, 600000);
+  async pullSnapshot(options = {}) {
+    const opts = typeof options === 'object' && options !== null ? options : { salesSyncedOrderId: options };
+    return this._request(
+      'WF_PULL_SNAPSHOT',
+      {
+        salesSyncedOrderId: opts.salesSyncedOrderId || null,
+        openOrderIds: opts.openOrderIds || [],
+      },
+      600000
+    );
   }
 
-  async quickRefresh(existingItemIds = [], lastOrderId = null) {
-    return this._request('WF_QUICK_REFRESH', { existingItemIds, lastOrderId }, 300000);
+  async quickRefresh(existingItemIds = [], options = {}) {
+    const opts = typeof options === 'object' && options !== null ? options : { salesSyncedOrderId: options };
+    return this._request(
+      'WF_QUICK_REFRESH',
+      {
+        existingItemIds,
+        salesSyncedOrderId: opts.salesSyncedOrderId || null,
+        openOrderIds: opts.openOrderIds || [],
+      },
+      300000
+    );
+  }
+
+  async pullSalesOrders(options = {}) {
+    return this._request(
+      'WF_PULL_SALES',
+      {
+        salesSyncedOrderId: options.salesSyncedOrderId || null,
+        openOrderIds: options.openOrderIds || [],
+        monthsBack: options.monthsBack || 12,
+        fullBackfill: Boolean(options.fullBackfill),
+      },
+      600000
+    );
   }
 
   async pushConfirmedPlan(plan) {
@@ -217,6 +247,81 @@ export function exportMarginsCsv(model, accountMode = 'all') {
   const csv = [headers.map(csvEscape).join(','), ...rows.map((r) => r.map(csvEscape).join(','))].join('\r\n');
   const stamp = new Date().toISOString().slice(0, 10);
   downloadTextFile(`authentic-gourmet-fg-margins-${accountMode}-${stamp}.csv`, csv, 'text/csv;charset=utf-8');
+}
+
+export function exportProfitsCsv(profitsModel, subView = 'products') {
+  const stamp = new Date().toISOString().slice(0, 10);
+  const period = profitsModel?.period || '12m';
+  if (subView === 'customers') {
+    const headers = [
+      'Customer',
+      'Orders',
+      'SKUs Bought',
+      'Cases Sold',
+      'Revenue ($)',
+      'COGS ($)',
+      'Gross Profit ($)',
+      'Blended Margin (%)',
+      'Share of Revenue (%)',
+      'Share of Profit (%)',
+      'Top Profit Item',
+    ];
+    const rows = (profitsModel?.customerRows || []).map((c) => [
+      c.accountName,
+      c.orderCount,
+      c.skuCount,
+      c.casesSold.toFixed(2),
+      c.revenue.toFixed(2),
+      c.cogs.toFixed(2),
+      c.profit.toFixed(2),
+      c.blendedMargin != null ? c.blendedMargin.toFixed(1) + '%' : '',
+      c.revSharePct != null ? c.revSharePct.toFixed(1) + '%' : '',
+      c.profitSharePct != null ? c.profitSharePct.toFixed(1) + '%' : '',
+      c.topProduct?.name || '',
+    ]);
+    const csv = [headers.map(csvEscape).join(','), ...rows.map((r) => r.map(csvEscape).join(','))].join('\r\n');
+    downloadTextFile(`authentic-gourmet-customer-profits-${period}-${stamp}.csv`, csv, 'text/csv;charset=utf-8');
+    return;
+  }
+
+  const headers = [
+    'Finished Good',
+    'SKU',
+    'Cases Sold',
+    'Orders',
+    'Avg Billed Price ($)',
+    'Current BOM Cost ($)',
+    'Revenue ($)',
+    'COGS ($)',
+    'Gross Profit ($)',
+    'Blended Margin (%)',
+    'Margin Drag / Lift (pts)',
+    'Share of Profit (%)',
+    'Share of Revenue (%)',
+    'Total Labor Hours',
+    'Profit / Labor Hour ($)',
+    '+$1/Case Impact ($)',
+  ];
+  const rows = (profitsModel?.productRows || []).map((r) => [
+    r.name,
+    r.sku,
+    r.casesSold.toFixed(2),
+    r.orderCount,
+    r.avgBilledPrice.toFixed(2),
+    r.unitCost.toFixed(2),
+    r.revenue.toFixed(2),
+    r.cogs.toFixed(2),
+    r.profit.toFixed(2),
+    r.margin != null ? r.margin.toFixed(1) + '%' : '',
+    r.marginDragPts != null ? r.marginDragPts.toFixed(2) : '',
+    r.profitSharePct != null ? r.profitSharePct.toFixed(1) + '%' : '',
+    r.revSharePct != null ? r.revSharePct.toFixed(1) + '%' : '',
+    r.laborHours.toFixed(2),
+    r.profitPerLaborHr != null ? r.profitPerLaborHr.toFixed(2) : '',
+    r.plusOneDollarImpact.toFixed(2),
+  ]);
+  const csv = [headers.map(csvEscape).join(','), ...rows.map((r) => r.map(csvEscape).join(','))].join('\r\n');
+  downloadTextFile(`authentic-gourmet-product-profits-${period}-${stamp}.csv`, csv, 'text/csv;charset=utf-8');
 }
 
 export function exportPushPlanJson(plan) {

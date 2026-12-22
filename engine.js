@@ -380,6 +380,9 @@ export function normalizeCatalog(raw) {
     priceTiers,
     customers,
     lastOrderId: raw.last_order_id ? Number(raw.last_order_id) : (raw.lastOrderId ? Number(raw.lastOrderId) : null),
+    salesSyncedOrderId: raw.sales_synced_order_id
+      ? Number(raw.sales_synced_order_id)
+      : (raw.salesSyncedOrderId ? Number(raw.salesSyncedOrderId) : null),
     errors: raw.errors || [],
   };
 }
@@ -455,6 +458,12 @@ export function mergeQuickRefresh(existingCatalog, quickRaw) {
 
   if (quickRaw.last_order_id) {
     next.lastOrderId = Math.max(Number(next.lastOrderId) || 0, Number(quickRaw.last_order_id) || 0) || next.lastOrderId || null;
+  }
+  if (quickRaw.sales_synced_order_id) {
+    next.salesSyncedOrderId =
+      Math.max(Number(next.salesSyncedOrderId) || 0, Number(quickRaw.sales_synced_order_id) || 0) ||
+      next.salesSyncedOrderId ||
+      null;
   }
 
   return next;
@@ -1148,6 +1157,7 @@ export function computeModel(catalog, options = {}) {
     accountMarginRows,
     wipRows,
     leafItems,
+    leafUsagePerUnit,
     accounts,
     accountCatalogs,
     defaultAccount,
@@ -1378,5 +1388,823 @@ export function buildHistoryEntry(catalog, model, label = 'Wherefour Pull') {
       pricedFgs: model.kpis.pricedFgs,
     },
     items,
+  };
+}
+
+/* ==========================================================================
+   SALES ORDERS NORMALIZATION, CSV IMPORT & PROFIT ANALYTICS ENGINE
+   ========================================================================== */
+
+export function normalizeOrderStatus(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return 'complete';
+  if (s.includes('cancel')) return 'canceled';
+  if (s.includes('archiv')) return 'archived';
+  if (s.includes('complet') || s.includes('ship') || s.includes('deliver') || s.includes('invoic') || s.includes('clos')) return 'complete';
+  if (s.includes('open') || s.includes('progress')) return 'open';
+  if (s.includes('pend') || s.includes('draft') || s.includes('hold')) return 'pending';
+  return s;
+}
+
+export function normalizeIsoDate(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s === '--' || s === '-') return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
+  if (!m) return '';
+  const mm = m[1].padStart(2, '0');
+  const dd = m[2].padStart(2, '0');
+  const yr = m[3].length === 2 ? `20${m[3]}` : m[3];
+  return `${yr}-${mm}-${dd}`;
+}
+
+export function normalizeSalesOrder(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = Number(raw.id ?? raw.order_id);
+  if (!Number.isFinite(id) || id <= 0) return null;
+  const st = normalizeOrderStatus(raw.st ?? raw.status);
+  const dt = normalizeIsoDate(raw.dt ?? raw.order_date);
+  const sd = normalizeIsoDate(raw.sd ?? raw.ship_date);
+  const rawLines = Array.isArray(raw.lines) ? raw.lines : [];
+  const lines = [];
+  for (const ln of rawLines) {
+    if (!ln || typeof ln !== 'object') continue;
+    const invId = Number(ln.i ?? ln.invId ?? ln.inventory_id);
+    const qty = Number(ln.q ?? ln.qty ?? ln.count);
+    const priceRaw = ln.p ?? ln.unitPrice ?? ln.unit_price;
+    const price = priceRaw != null && priceRaw !== '' && Number.isFinite(Number(priceRaw)) ? Number(priceRaw) : null;
+    if (!Number.isFinite(invId) || invId <= 0 || !Number.isFinite(qty) || qty <= 0) continue;
+    lines.push({
+      i: invId,
+      q: roundTo(qty, 3),
+      p: price != null ? roundTo(price, 4) : null,
+    });
+  }
+  const out = {
+    id,
+    no: String(raw.no ?? raw.order_number ?? '').trim(),
+    dt,
+    st,
+    cid: raw.cid != null ? Number(raw.cid) : (raw.customer_id != null ? Number(raw.customer_id) : null),
+    cn: String(raw.cn ?? raw.customer_name ?? '').trim(),
+    lines,
+  };
+  if (sd && sd !== dt) out.sd = sd;
+  return out;
+}
+
+/**
+ * Merge incoming Wherefour sales orders into existing stored orders by order ID.
+ * Replaces updated statuses/lines (e.g. Pending -> Complete) and drops canceled orders.
+ */
+export function mergeSalesOrders(existingOrders = [], incomingOrders = []) {
+  const byId = new Map();
+  for (const raw of existingOrders || []) {
+    const o = normalizeSalesOrder(raw);
+    if (o && o.st !== 'canceled') byId.set(o.id, o);
+  }
+  for (const raw of incomingOrders || []) {
+    const o = normalizeSalesOrder(raw);
+    if (!o) continue;
+    if (o.st === 'canceled') {
+      byId.delete(o.id);
+    } else if (o.lines.length > 0) {
+      byId.set(o.id, o);
+    }
+  }
+  return [...byId.values()].sort((a, b) => {
+    const da = a.dt || a.sd || '';
+    const db = b.dt || b.sd || '';
+    if (da !== db) return db.localeCompare(da);
+    return b.id - a.id;
+  });
+}
+
+/**
+ * Parse a Wherefour Orders / Invoices / Shipments CSV export into compact salesOrders.
+ */
+export function parseWherefourOrdersCsv(csvText, catalog) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  const text = String(csvText || '').replace(/^\uFEFF/, '');
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(field);
+      if (row.some((c) => c.trim() !== '')) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  if (field !== '' || row.length) {
+    row.push(field);
+    if (row.some((c) => c.trim() !== '')) rows.push(row);
+  }
+  if (rows.length < 2) throw new Error('CSV appears empty or missing header row.');
+
+  const headers = rows[0].map((h) => h.trim().toLowerCase().replace(/\s+/g, ' '));
+  const findCol = (...patterns) => {
+    for (const pat of patterns) {
+      const idx = headers.findIndex((h) => (pat instanceof RegExp ? pat.test(h) : h === pat || h.includes(pat)));
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  };
+
+  const idxOrderNo = findCol(/^order\s*(#|no\.?|number)$/, 'order number', 'order #', 'invoice #', 'invoice number');
+  const idxOrderId = findCol('order id', 'id');
+  const idxCustomer = findCol('customer name', 'customer', 'company');
+  const idxStatus = findCol('order status', 'status');
+  const idxDate = findCol('order date', 'invoice date', 'ship date', 'date');
+  const idxShipDate = findCol('ship date', 'shipped date');
+  const idxSku = findCol('inventory sku', 'item sku', 'sku', 'vendor pn');
+  const idxItem = findCol('inventory item', 'item name', 'product', 'item', 'name');
+  const idxQty = findCol('quantity', 'qty', 'count', 'ordered', 'shipped', 'cases');
+  const idxUnitPrice = findCol('unit price', 'override unit price', 'price per', 'price');
+  const idxLineTotal = findCol('line total', 'extended', 'subtotal', 'amount');
+
+  if (idxQty < 0 || (idxSku < 0 && idxItem < 0)) {
+    throw new Error('Could not find required Item/SKU and Quantity columns in CSV.');
+  }
+
+  const skuMap = new Map();
+  const nameMap = new Map();
+  for (const it of Object.values(catalog?.items || {})) {
+    if (it.retired) continue;
+    const sk = String(it.sku || '').trim().toLowerCase();
+    if (sk) skuMap.set(sk, it.id);
+    const nm = String(it.name || '').trim().toLowerCase();
+    if (nm) nameMap.set(nm, it.id);
+  }
+
+  const parseNum = (s) => {
+    const clean = String(s || '').replace(/[$,\s]/g, '');
+    if (!clean) return null;
+    const n = Number(clean);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  const orderMap = new Map();
+  let matchedLines = 0;
+  let unmatchedLines = 0;
+
+  for (let r = 1; r < rows.length; r++) {
+    const cols = rows[r];
+    const status = idxStatus >= 0 ? normalizeOrderStatus(cols[idxStatus]) : 'complete';
+    if (status === 'canceled') continue;
+
+    const skuKey = idxSku >= 0 ? String(cols[idxSku] || '').trim().toLowerCase() : '';
+    const itemKey = idxItem >= 0 ? String(cols[idxItem] || '').trim().toLowerCase() : '';
+    const invId = (skuKey && skuMap.get(skuKey)) || (itemKey && nameMap.get(itemKey)) || null;
+    const qty = parseNum(cols[idxQty]);
+    if (!invId || !(qty > 0)) {
+      unmatchedLines++;
+      continue;
+    }
+
+    let unitPrice = idxUnitPrice >= 0 ? parseNum(cols[idxUnitPrice]) : null;
+    if (unitPrice == null && idxLineTotal >= 0) {
+      const lt = parseNum(cols[idxLineTotal]);
+      if (lt != null && qty > 0) unitPrice = lt / qty;
+    }
+
+    const orderNo = idxOrderNo >= 0 ? String(cols[idxOrderNo] || '').trim() : '';
+    const custName = idxCustomer >= 0 ? String(cols[idxCustomer] || '').trim() : 'US Foods';
+    const dt = idxDate >= 0 ? normalizeIsoDate(cols[idxDate]) : '';
+    const sd = idxShipDate >= 0 ? normalizeIsoDate(cols[idxShipDate]) : '';
+    const key = orderNo || `${custName}|${dt}|${r}`;
+
+    if (!orderMap.has(key)) {
+      const explicitId = idxOrderId >= 0 ? parseNum(cols[idxOrderId]) : null;
+      const numericFromNo = orderNo.match(/\d+/) ? Number(orderNo.match(/\d+/)[0]) : null;
+      // Offset synthetic CSV IDs into a stable high range only if no real order ID exists
+      let id = explicitId && explicitId > 0 ? explicitId : (numericFromNo ? 90000000 + numericFromNo : 95000000 + orderMap.size + 1);
+      orderMap.set(key, {
+        id,
+        no: orderNo,
+        dt,
+        sd: sd && sd !== dt ? sd : undefined,
+        st: status,
+        cid: null,
+        cn: custName,
+        lines: [],
+      });
+    }
+    orderMap.get(key).lines.push({
+      i: invId,
+      q: roundTo(qty, 3),
+      p: unitPrice != null ? roundTo(unitPrice, 4) : null,
+    });
+    matchedLines++;
+  }
+
+  return {
+    orders: [...orderMap.values()],
+    matchedLines,
+    unmatchedLines,
+  };
+}
+
+function normAcctStr(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+export function resolveOrderAccount(order, accounts = DEFAULT_ACCOUNTS, defaultAccount = null) {
+  const defAcc = defaultAccount || accounts.find((a) => a.isDefault) || accounts[0] || DEFAULT_ACCOUNTS[0];
+  const cnNorm = normAcctStr(order?.cn);
+
+  if (cnNorm === 'us foods' || cnNorm === 'usf') return defAcc;
+
+  if (order?.cid != null) {
+    const byCid = accounts.find((a) => !a.isDefault && Number(a.wfCustomerId) === Number(order.cid));
+    if (byCid) return byCid;
+  }
+
+  if (cnNorm) {
+    const initials = cnNorm.split(' ').filter(Boolean).map((w) => w[0]).join('');
+    const byName = accounts.find((a) => {
+      if (a.isDefault) return false;
+      const an = normAcctStr(a.name);
+      const sn = normAcctStr(a.shortName);
+      return (
+        an === cnNorm ||
+        sn === cnNorm ||
+        (initials.length >= 2 && (sn === initials || normAcctStr(a.id) === initials)) ||
+        (an && (an.includes(cnNorm) || cnNorm.includes(an)))
+      );
+    });
+    if (byName) return byName;
+
+    const slug = cnNorm.replace(/\s+/g, '-').slice(0, 20) || 'other';
+    return {
+      id: `cust-${slug}`,
+      name: order.cn || 'Other Customer',
+      shortName: (order.cn || 'Other').slice(0, 12),
+      color: '#64748b',
+      isDefault: false,
+      isAdHoc: true,
+    };
+  }
+
+  return defAcc;
+}
+
+function computePeriodCutoffIso(period, nowDate = new Date()) {
+  if (!period || period === 'all') return '';
+  const d = new Date(nowDate.getTime());
+  if (period === '30d') {
+    d.setDate(d.getDate() - 30);
+  } else if (period === '90d') {
+    d.setDate(d.getDate() - 90);
+  } else if (period === 'ytd') {
+    d.setMonth(0, 1);
+  } else if (period === '12m') {
+    d.setFullYear(d.getFullYear() - 1);
+  } else {
+    return '';
+  }
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatMonthLabel(ym) {
+  const [y, m] = String(ym || '').split('-');
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const mi = Number(m) - 1;
+  if (!y || mi < 0 || mi > 11) return ym;
+  return `${months[mi]} '${y.slice(-2)}`;
+}
+
+/**
+ * Compute real volume-weighted Profits, Blended Gross Margin, Margin Band Mix,
+ * Top Money Makers vs Margin Drags, Customer Profitability, and Monthly Trend.
+ *
+ * Uses actual billed order prices against current True Cascaded BOM Cost
+ * (automatically reflecting live What-If overrides!).
+ */
+export function computeProfitsModel(catalog, model, salesOrders = [], options = {}) {
+  const period = options.period || '12m';
+  const includeOpen = Boolean(options.includeOpen);
+  const accountView = options.accountView || 'all';
+  const hiddenAccountSet = new Set(options.hiddenAccountIds || []);
+  const whatIfPriceDeltas = options.whatIfPriceDeltas || {};
+  const hasPriceWhatIf = Object.values(whatIfPriceDeltas).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005);
+  const settings = { ...DEFAULT_SETTINGS, ...(options.settings || {}) };
+  const nowDate = options.nowDate ? new Date(options.nowDate) : new Date();
+
+  const accounts = model?.accounts || DEFAULT_ACCOUNTS;
+  const defaultAccount = model?.defaultAccount || accounts.find((a) => a.isDefault) || accounts[0];
+  const fgById = new Map((model?.fgRows || []).map((f) => [f.id, f]));
+
+  const cutoffIso = computePeriodCutoffIso(period, nowDate);
+  const ordersList = Array.isArray(salesOrders) ? salesOrders : [];
+
+  let orderCount = 0;
+  let openOrderCountInWindow = 0;
+  let completeOrderCountInWindow = 0;
+  let totalCases = 0;
+  let totalRevenue = 0;
+  let baseTotalRevenue = 0;
+  let totalCogs = 0;
+  let baseTotalCogs = 0;
+  let totalLaborHours = 0;
+  let totalLaborCost = 0;
+  let fallbackPriceLines = 0;
+  let skippedNonFgLines = 0;
+  let minDate = '';
+  let maxDate = '';
+
+  const prodAgg = new Map();
+  const custAgg = new Map();
+  const monthAgg = new Map();
+
+  for (const rawOrd of ordersList) {
+    const ord = normalizeSalesOrder(rawOrd);
+    if (!ord || ord.st === 'canceled' || !ord.lines.length) continue;
+
+    const effDate = ord.dt || ord.sd || '';
+    if (cutoffIso && effDate && effDate < cutoffIso) continue;
+
+    const acc = resolveOrderAccount(ord, accounts, defaultAccount);
+    if (hiddenAccountSet.has(acc.id)) continue;
+    if (accountView !== 'all' && acc.id !== accountView) continue;
+
+    const isComplete = ord.st === 'complete' || ord.st === 'archived';
+    const isOpenPending = !isComplete;
+    if (isComplete) completeOrderCountInWindow++;
+    else openOrderCountInWindow++;
+
+    if (!includeOpen && isOpenPending) continue;
+
+    let orderHasValidLine = false;
+    const orderFgSeen = new Set();
+
+    for (const ln of ord.lines) {
+      const fg = fgById.get(ln.i);
+      if (!fg || fg.isIgnored) {
+        skippedNonFgLines++;
+        continue;
+      }
+
+      const qty = ln.q;
+      let baseUnitPrice = ln.p;
+      if (baseUnitPrice == null || !Number.isFinite(baseUnitPrice)) {
+        const resolved = resolveFgForAccount(fg, acc.id, settings);
+        baseUnitPrice = resolved.price || 0;
+        fallbackPriceLines++;
+      }
+
+      const priceDelta = Number(whatIfPriceDeltas[fg.id]) || 0;
+      const simUnitPrice = Math.max(0, baseUnitPrice + priceDelta);
+
+      const unitCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
+      const baseUnitCost = fg.cascadedUnit ?? 0;
+      const lineBaseRev = qty * baseUnitPrice;
+      const lineRev = qty * simUnitPrice;
+      const lineCogs = qty * unitCost;
+      const lineBaseCogs = qty * baseUnitCost;
+      const lineProfit = lineRev - lineCogs;
+      const lineBaseProfit = lineBaseRev - lineBaseCogs;
+      const lineLaborHrs = qty * (fg.totalLaborHrs || 0);
+      const lineLaborCost = qty * (fg.totalLabor || 0);
+
+      orderHasValidLine = true;
+      totalCases += qty;
+      baseTotalRevenue += lineBaseRev;
+      totalRevenue += lineRev;
+      totalCogs += lineCogs;
+      baseTotalCogs += lineBaseCogs;
+      totalLaborHours += lineLaborHrs;
+      totalLaborCost += lineLaborCost;
+
+      // Product aggregation
+      let pa = prodAgg.get(fg.id);
+      if (!pa) {
+        pa = {
+          fgId: fg.id,
+          fg,
+          name: fg.name,
+          sku: fg.sku,
+          uom: fg.uom,
+          casesSold: 0,
+          orderCount: 0,
+          baseRevenue: 0,
+          revenue: 0,
+          cogs: 0,
+          baseCogs: 0,
+          profit: 0,
+          baseProfit: 0,
+          laborHours: 0,
+          laborCost: 0,
+          byAccount: new Map(),
+        };
+        prodAgg.set(fg.id, pa);
+      }
+      pa.casesSold += qty;
+      if (!orderFgSeen.has(fg.id)) {
+        pa.orderCount += 1;
+        orderFgSeen.add(fg.id);
+      }
+      pa.baseRevenue += lineBaseRev;
+      pa.revenue += lineRev;
+      pa.cogs += lineCogs;
+      pa.baseCogs += lineBaseCogs;
+      pa.profit += lineProfit;
+      pa.baseProfit += lineBaseProfit;
+      pa.laborHours += lineLaborHrs;
+      pa.laborCost += lineLaborCost;
+
+      let pac = pa.byAccount.get(acc.id);
+      if (!pac) {
+        pac = {
+          accountId: acc.id,
+          accountName: acc.name,
+          accountShort: acc.shortName || acc.name,
+          accountColor: acc.color || '#334155',
+          cases: 0,
+          revenue: 0,
+          cogs: 0,
+          profit: 0,
+        };
+        pa.byAccount.set(acc.id, pac);
+      }
+      pac.cases += qty;
+      pac.revenue += lineRev;
+      pac.cogs += lineCogs;
+      pac.profit += lineProfit;
+
+      // Customer aggregation
+      let ca = custAgg.get(acc.id);
+      if (!ca) {
+        ca = {
+          accountId: acc.id,
+          accountName: acc.name,
+          accountShort: acc.shortName || acc.name,
+          accountColor: acc.color || '#334155',
+          isDefault: Boolean(acc.isDefault),
+          orderIds: new Set(),
+          skuProfitMap: new Map(),
+          casesSold: 0,
+          baseRevenue: 0,
+          revenue: 0,
+          cogs: 0,
+          baseCogs: 0,
+          profit: 0,
+          baseProfit: 0,
+        };
+        custAgg.set(acc.id, ca);
+      }
+      ca.orderIds.add(ord.id);
+      ca.casesSold += qty;
+      ca.baseRevenue += lineBaseRev;
+      ca.revenue += lineRev;
+      ca.cogs += lineCogs;
+      ca.baseCogs += lineBaseCogs;
+      ca.profit += lineProfit;
+      ca.baseProfit += lineBaseProfit;
+      ca.skuProfitMap.set(fg.id, (ca.skuProfitMap.get(fg.id) || 0) + lineProfit);
+
+      // Monthly bucket
+      const ym = effDate ? effDate.slice(0, 7) : '';
+      if (ym) {
+        let ma = monthAgg.get(ym);
+        if (!ma) {
+          ma = { month: ym, label: formatMonthLabel(ym), orderIds: new Set(), cases: 0, revenue: 0, cogs: 0, profit: 0 };
+          monthAgg.set(ym, ma);
+        }
+        ma.orderIds.add(ord.id);
+        ma.cases += qty;
+        ma.revenue += lineRev;
+        ma.cogs += lineCogs;
+        ma.profit += lineProfit;
+      }
+    }
+
+    if (orderHasValidLine) {
+      orderCount++;
+      if (effDate) {
+        if (!minDate || effDate < minDate) minDate = effDate;
+        if (!maxDate || effDate > maxDate) maxDate = effDate;
+      }
+    }
+  }
+
+  const totalProfit = totalRevenue - totalCogs;
+  const baseTotalProfit = baseTotalRevenue - baseTotalCogs;
+  const whatIfProfitDelta = totalProfit - baseTotalProfit;
+  const whatIfRevenueDelta = totalRevenue - baseTotalRevenue;
+  const whatIfCogsDelta = totalCogs - baseTotalCogs;
+  const hasAnyWhatIf = Boolean(model?.hasWhatIf || hasPriceWhatIf);
+  const blendedMargin = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : null;
+  const baseBlendedMargin = baseTotalRevenue > 0 ? (baseTotalProfit / baseTotalRevenue) * 100 : null;
+  const whatIfMarginDeltaPts =
+    blendedMargin != null && baseBlendedMargin != null ? blendedMargin - baseBlendedMargin : null;
+  const profitPerLaborHour = totalLaborHours > 0 ? totalProfit / totalLaborHours : null;
+
+  // Compute total positive profit for clean Pareto contribution shares
+  let totalPositiveProfit = 0;
+  for (const pa of prodAgg.values()) {
+    if (pa.profit > 0) totalPositiveProfit += pa.profit;
+  }
+
+  // Margin band breakdown (revenue & profit mix by product margin band)
+  const bands = {
+    negative: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
+    low: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
+    watch: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
+    healthy: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
+  };
+
+  const productRows = [];
+  for (const pa of prodAgg.values()) {
+    const baseAvgBilledPrice = pa.casesSold > 0 ? pa.baseRevenue / pa.casesSold : 0;
+    const avgBilledPrice = pa.casesSold > 0 ? pa.revenue / pa.casesSold : 0;
+    const priceDelta = Number(whatIfPriceDeltas[pa.fgId]) || 0;
+    const margin = pa.revenue > 0 ? (pa.profit / pa.revenue) * 100 : null;
+    const baseMargin = pa.baseRevenue > 0 ? (pa.baseProfit / pa.baseRevenue) * 100 : null;
+    const band = classifyMarginBand(margin, avgBilledPrice, settings);
+    const revWithout = totalRevenue - pa.revenue;
+    const profWithout = totalProfit - pa.profit;
+    const marginWithout = revWithout > 0 ? (profWithout / revWithout) * 100 : null;
+    const marginDragPts = blendedMargin != null && marginWithout != null ? blendedMargin - marginWithout : 0;
+    const profitSharePct = totalPositiveProfit > 0 ? (pa.profit / totalPositiveProfit) * 100 : null;
+    const revSharePct = totalRevenue > 0 ? (pa.revenue / totalRevenue) * 100 : null;
+    const profitPerLaborHr = pa.laborHours > 0 ? pa.profit / pa.laborHours : null;
+    const whatIfDelta = pa.profit - pa.baseProfit;
+    const priceToFloor = priceForMargin(pa.fg.whatIfUnit, settings.redThreshold);
+    const liftToFloorDelta =
+      priceToFloor != null && priceToFloor > baseAvgBilledPrice ? roundTo(priceToFloor - baseAvgBilledPrice, 2) : 0;
+    const liftToFloorProfit = liftToFloorDelta * pa.casesSold;
+
+    if (bands[band]) {
+      bands[band].revenue += pa.revenue;
+      bands[band].profit += pa.profit;
+      bands[band].cases += pa.casesSold;
+      bands[band].skuCount += 1;
+    }
+
+    const accountBreakdown = [...pa.byAccount.values()]
+      .map((ab) => ({
+        ...ab,
+        margin: ab.revenue > 0 ? (ab.profit / ab.revenue) * 100 : null,
+        avgPrice: ab.cases > 0 ? ab.revenue / ab.cases : 0,
+      }))
+      .sort((a, b) => b.profit - a.profit);
+
+    productRows.push({
+      fgId: pa.fgId,
+      fg: pa.fg,
+      name: pa.name,
+      sku: pa.sku,
+      uom: pa.uom,
+      casesSold: roundTo(pa.casesSold, 2),
+      orderCount: pa.orderCount,
+      baseAvgBilledPrice,
+      avgBilledPrice,
+      priceDelta,
+      isPriceOverridden: Math.abs(priceDelta) >= 0.005,
+      unitCost: pa.fg.whatIfUnit,
+      baseUnitCost: pa.fg.cascadedUnit,
+      baseRevenue: pa.baseRevenue,
+      revenue: pa.revenue,
+      cogs: pa.cogs,
+      profit: pa.profit,
+      baseProfit: pa.baseProfit,
+      whatIfProfitDelta: whatIfDelta,
+      margin,
+      baseMargin,
+      band,
+      profitSharePct,
+      revSharePct,
+      marginDragPts,
+      laborHours: pa.laborHours,
+      laborCost: pa.laborCost,
+      profitPerLaborHr,
+      plusOneDollarImpact: pa.casesSold,
+      priceToFloor,
+      liftToFloorDelta,
+      liftToFloorProfit,
+      priceVsCatalog: pa.fg.effectivePrice > 0 ? avgBilledPrice - pa.fg.effectivePrice : null,
+      accountBreakdown,
+    });
+  }
+
+  for (const bk of Object.keys(bands)) {
+    bands[bk].revSharePct = totalRevenue > 0 ? (bands[bk].revenue / totalRevenue) * 100 : 0;
+  }
+
+  productRows.sort((a, b) => b.profit - a.profit);
+
+  // Volume-weighted Real Spend Levers across Labor, Raw Materials & Packaging
+  const leafById = new Map((model?.leafItems || []).map((li) => [li.id, li]));
+  const leafUsageMap = model?.leafUsagePerUnit;
+  const inputSpendAgg = new Map();
+  if (leafUsageMap) {
+    for (const pr of productRows) {
+      const lm = leafUsageMap.get(pr.fgId);
+      if (!lm) continue;
+      for (const [leafId, qtyPerCase] of lm.entries()) {
+        const li = leafById.get(leafId);
+        if (!li) continue;
+        const usedQty = pr.casesSold * qtyPerCase;
+        if (!(usedQty > 0)) continue;
+        let agg = inputSpendAgg.get(leafId);
+        if (!agg) {
+          agg = {
+            id: li.id,
+            name: li.name,
+            sku: li.sku,
+            category: li.category,
+            property: li.property,
+            uom: li.uom,
+            stdCost: li.stdCost,
+            simCost: li.simCost,
+            isOverridden: li.isOverridden,
+            totalQty: 0,
+            baseSpend: 0,
+            simSpend: 0,
+            fgCount: 0,
+          };
+          inputSpendAgg.set(leafId, agg);
+        }
+        agg.totalQty += usedQty;
+        agg.baseSpend += usedQty * li.stdCost;
+        agg.simSpend += usedQty * li.simCost;
+        agg.fgCount += 1;
+      }
+    }
+  }
+
+  const allInputLevers = [...inputSpendAgg.values()].map((a) => ({
+    ...a,
+    spendDelta: a.simSpend - a.baseSpend,
+    profitImpact: a.baseSpend - a.simSpend, // Lower cost = positive profit impact
+    tenPctSavings: a.baseSpend * 0.1,
+    oneDollarImpact: a.totalQty,
+  }));
+
+  const laborLevers = [LABOR_BAKERY_ID, LABOR_PACKAGING_ID]
+    .map((lid) => allInputLevers.find((x) => x.id === lid))
+    .filter(Boolean);
+
+  const topInputLevers = allInputLevers
+    .filter((x) => x.id !== LABOR_BAKERY_ID && x.id !== LABOR_PACKAGING_ID && x.property === 'raw_material' && x.baseSpend > 0)
+    .sort((a, b) => b.baseSpend - a.baseSpend);
+
+  // Rank Pricing Levers:
+  // Any item with an active simulated price OR under redThreshold gets prioritized by volume leverage (+$1/cs),
+  // followed by highest-volume overall sellers so Carl always sees his biggest dollar-move opportunities!
+  const topPriceLevers = productRows
+    .slice()
+    .sort((a, b) => {
+      const aLow = (a.baseMargin != null && a.baseMargin < settings.redThreshold) || a.baseProfit < 0 ? 1 : 0;
+      const bLow = (b.baseMargin != null && b.baseMargin < settings.redThreshold) || b.baseProfit < 0 ? 1 : 0;
+      if (aLow !== bLow) return bLow - aLow;
+      return b.casesSold - a.casesSold;
+    });
+
+  // Aggregate potential of fixing losers / lifting under-threshold items to floor
+  const fixLosersPotential = productRows.reduce((s, r) => s + (r.baseProfit < 0 ? Math.abs(r.baseProfit) : 0), 0);
+  const liftToFloorPotential = productRows.reduce((s, r) => s + r.liftToFloorProfit, 0);
+
+  const positiveRows = productRows.filter((r) => r.profit > 0);
+  const top10Profit = positiveRows.slice(0, 10).reduce((s, r) => s + r.profit, 0);
+  const top10ProfitSharePct = totalPositiveProfit > 0 ? (top10Profit / totalPositiveProfit) * 100 : null;
+  const losingRows = productRows.filter((r) => r.profit < -0.005);
+  const losingSkuCount = losingRows.length;
+  const losingDollars = losingRows.reduce((s, r) => s + r.profit, 0);
+
+  const topProfitGenerators = positiveRows.slice(0, 5);
+  const topMarginDrags = productRows
+    .filter((r) => r.profit < 0 || r.marginDragPts < -0.05 || (r.margin != null && r.margin < settings.redThreshold))
+    .sort((a, b) => {
+      // Losing-dollar items come first (biggest loss first), then biggest negative margin drag
+      const aLoss = a.profit < 0 ? 1 : 0;
+      const bLoss = b.profit < 0 ? 1 : 0;
+      if (aLoss !== bLoss) return bLoss - aLoss;
+      if (aLoss && bLoss) return a.profit - b.profit;
+      return a.marginDragPts - b.marginDragPts;
+    })
+    .slice(0, 5);
+
+  const customerRows = [...custAgg.values()]
+    .map((ca) => {
+      let topFgId = null;
+      let topFgProfit = -Infinity;
+      for (const [fid, pr] of ca.skuProfitMap.entries()) {
+        if (pr > topFgProfit) {
+          topFgProfit = pr;
+          topFgId = fid;
+        }
+      }
+      const topFg = topFgId != null ? fgById.get(topFgId) : null;
+      const margin = ca.revenue > 0 ? (ca.profit / ca.revenue) * 100 : null;
+      return {
+        accountId: ca.accountId,
+        accountName: ca.accountName,
+        accountShort: ca.accountShort,
+        accountColor: ca.accountColor,
+        isDefault: ca.isDefault,
+        orderCount: ca.orderIds.size,
+        skuCount: ca.skuProfitMap.size,
+        casesSold: roundTo(ca.casesSold, 2),
+        revenue: ca.revenue,
+        cogs: ca.cogs,
+        profit: ca.profit,
+        whatIfProfitDelta: ca.profit - ca.baseProfit,
+        blendedMargin: margin,
+        band: classifyMarginBand(margin, ca.revenue > 0 ? 1 : 0, settings),
+        profitSharePct: totalPositiveProfit > 0 ? (ca.profit / totalPositiveProfit) * 100 : null,
+        revSharePct: totalRevenue > 0 ? (ca.revenue / totalRevenue) * 100 : null,
+        topProduct: topFg ? { id: topFg.id, name: topFg.name, profit: topFgProfit } : null,
+      };
+    })
+    .sort((a, b) => b.profit - a.profit);
+
+  const monthlySeries = [...monthAgg.values()]
+    .sort((a, b) => a.month.localeCompare(b.month))
+    .map((ma) => ({
+      month: ma.month,
+      label: ma.label,
+      orderCount: ma.orderIds.size,
+      cases: roundTo(ma.cases, 2),
+      revenue: ma.revenue,
+      cogs: ma.cogs,
+      profit: ma.profit,
+      margin: ma.revenue > 0 ? (ma.profit / ma.revenue) * 100 : null,
+    }));
+
+  const activeCatalogCount = (model?.fgRows || []).filter((f) => !f.isIgnored && f.effectivePrice > 0 && f.bomId).length;
+  const zeroSalesFgCount = Math.max(0, activeCatalogCount - productRows.length);
+
+  return {
+    hasSalesData: ordersList.length > 0,
+    hasFilteredSales: orderCount > 0 && totalRevenue > 0,
+    hasPriceWhatIf,
+    hasAnyWhatIf,
+    period,
+    includeOpen,
+    accountView,
+    orderCount,
+    completeOrderCountInWindow,
+    openOrderCountInWindow,
+    totalCases: roundTo(totalCases, 2),
+    baseTotalRevenue,
+    totalRevenue,
+    whatIfRevenueDelta,
+    totalCogs,
+    baseTotalCogs,
+    whatIfCogsDelta,
+    totalProfit,
+    baseTotalProfit,
+    whatIfProfitDelta,
+    blendedMargin,
+    baseBlendedMargin,
+    whatIfMarginDeltaPts,
+    totalLaborHours,
+    totalLaborCost,
+    profitPerLaborHour,
+    bands,
+    productRows,
+    productById: new Map(productRows.map((r) => [r.fgId, r])),
+    topProfitGenerators,
+    topMarginDrags,
+    topPriceLevers,
+    laborLevers,
+    topInputLevers,
+    fixLosersPotential,
+    liftToFloorPotential,
+    top10ProfitSharePct,
+    losingSkuCount,
+    losingDollars,
+    zeroSalesFgCount,
+    customerRows,
+    monthlySeries,
+    dateRange: { minDate, maxDate },
+    fallbackPriceLines,
+    skippedNonFgLines,
   };
 }

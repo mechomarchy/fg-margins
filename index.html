@@ -9,14 +9,14 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FG Margins" />
-  <link rel="manifest" href="./manifest.json?v=4" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=4" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=4" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=4" />
+  <link rel="manifest" href="./manifest.json?v=5" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=5" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=5" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=5" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=4" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 </head>
 <body>
   <div class="app-shell">
@@ -34,6 +34,9 @@
         <nav class="nav-tabs" id="navTabs" role="tablist" aria-label="Workbench views">
           <button type="button" class="nav-tab active" data-tab="margins" role="tab" aria-selected="true">
             Margins
+          </button>
+          <button type="button" class="nav-tab" data-tab="profits" role="tab" aria-selected="false">
+            Profits
           </button>
           <button type="button" class="nav-tab" data-tab="whatif" role="tab" aria-selected="false">
             What-If <span class="tab-badge badge-amber" id="whatIfTabBadge" hidden>ON</span>
@@ -237,6 +240,40 @@
       </section>
 
       <!-- ================================================================
+           TAB: PROFITS & REAL VOLUME-WEIGHTED MARGIN ANALYTICS
+           ================================================================ -->
+      <section class="tab-panel" id="panel-profits" role="tabpanel" hidden>
+        <div class="profits-controls-row">
+          <div class="account-bar profits-acct-bar">
+            <div class="account-pills" id="profitsAccountPills" role="group" aria-label="Filter profits by customer account"></div>
+          </div>
+
+          <div class="profits-window-bar">
+            <div class="filter-pills" id="profitPeriodPills" role="group" aria-label="Sales time period">
+              <button type="button" class="fpill" data-pperiod="30d">30D</button>
+              <button type="button" class="fpill" data-pperiod="90d">90D</button>
+              <button type="button" class="fpill" data-pperiod="ytd">YTD</button>
+              <button type="button" class="fpill active" data-pperiod="12m">12M</button>
+              <button type="button" class="fpill" data-pperiod="all">All</button>
+            </div>
+            <button type="button" class="fpill" id="btnToggleOpenOrders" title="Include Open &amp; Pending orders alongside Complete orders">
+              + Open/Pending
+            </button>
+            <button type="button" class="fpill fpill-guide" id="btnToggleProfitsGuide" aria-expanded="false" title="Show plain-English guide to Profits metrics">
+              ? Guide
+            </button>
+            <button type="button" class="btn-sm btn-outline" id="btnSyncSalesTab" data-admin-only="1" hidden title="Read-only pull of Wherefour Sales Orders (qty, billed price, status)">
+              &#8635; Sync Sales
+            </button>
+          </div>
+        </div>
+
+        <div class="profits-guide-panel" id="profitsGuidePanel" hidden></div>
+
+        <div id="profitsBody"></div>
+      </section>
+
+      <!-- ================================================================
            TAB 2: STANDARD COST AUDIT & SYNC
            ================================================================ -->
       <section class="tab-panel" id="panel-audit" role="tabpanel" hidden>
@@ -369,6 +406,7 @@
                       <th class="num">Cost &Delta;</th>
                       <th class="num">Margin Shift</th>
                       <th class="num">Price to Hold</th>
+                      <th class="num" id="thWhatIfProfitImpact" hidden>Period Profit &Delta;</th>
                     </tr>
                   </thead>
                   <tbody id="whatIfImpactTbody"></tbody>
@@ -545,9 +583,12 @@
   <!-- Floating Cost Breakdown Chart Popover (on hover over Cost Breakdown bar) -->
   <div class="cost-popover" id="costPopover" hidden role="tooltip" aria-hidden="true"></div>
 
+  <!-- Floating Metric Explanation Tooltip (hover or tap any ? help badge) -->
+  <div class="metric-tip" id="metricTip" hidden role="tooltip" aria-hidden="true"></div>
+
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=4"></script>
+  <script type="module" src="./app.js?v=5"></script>
 </body>
 </html>

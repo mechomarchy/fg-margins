@@ -18,6 +18,9 @@ import {
   priceForMargin,
   marginPct,
   roundTo,
+  mergeSalesOrders,
+  parseWherefourOrdersCsv,
+  computeProfitsModel,
 } from './engine.js';
 
 import {
@@ -31,14 +34,16 @@ import {
 } from './data.js';
 
 import { MarginsSyncManager, DEFAULT_FIREBASE_URL } from './sync.js';
-import { WherefourBridgeClient, exportMarginsCsv, downloadTextFile } from './bridge.js';
+import { WherefourBridgeClient, exportMarginsCsv, exportProfitsCsv, downloadTextFile } from './bridge.js';
 
 /* ---------- State & Runtime ---------- */
 
-let state = null;      // Shared persisted state (catalog, accounts, accountPrices, accountCatalogs, ignoredIds, notes, settings, history, pushLogs)
+let state = null;      // Shared persisted state (catalog, accounts, accountPrices, accountCatalogs, salesOrders, ignoredIds, notes, settings, history, pushLogs)
 let prefs = loadLocalPrefs();
 let model = null;      // Derived computeModel(state.catalog, ...)
+let profitsModel = null; // Derived computeProfitsModel(state.catalog, model, state.salesOrders, ...)
 let whatIfCosts = {};  // Ephemeral simulation overrides: { [invId]: number }
+let whatIfPriceDeltas = {}; // Ephemeral profit price overrides: { [fgId]: deltaPerCase }
 let openDrawerFgId = null;
 let selectedWhereUsedId = null;
 let auditWipFilter = 'drifted';
@@ -46,6 +51,13 @@ let auditFgFilter = 'drifted';
 let whereUsedFilter = 'all';
 let drawerExpandedNodes = new Set();
 let showInactiveRows = false;
+let profitsSearchQuery = '';
+let showProfitsGuide = false;
+let showProfitsLevers = true;
+let leverPriceSearch = '';
+let leverInputSearch = '';
+let activeMetricTipKey = null;
+let activeMetricTipAnchor = null;
 
 const syncManager = new MarginsSyncManager({
   onRemoteState: handleRemoteState,
@@ -140,13 +152,48 @@ function esc(str) {
 
 function fmtUsd(v, dec = 2) {
   if (v == null || !Number.isFinite(v)) return '—';
-  return '$' + v.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec });
+  const sign = v < 0 ? '-' : '';
+  return sign + '$' + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec });
 }
 
 function fmtSignedUsd(v, dec = 2) {
   if (v == null || !Number.isFinite(v)) return '—';
   const sign = v > 0 ? '+' : v < 0 ? '-' : '';
   return sign + '$' + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec });
+}
+
+function fmtCompactUsd(v, signed = false) {
+  if (v == null || !Number.isFinite(v)) return '—';
+  const sign = signed ? (v > 0 ? '+' : v < 0 ? '-' : '') : (v < 0 ? '-' : '');
+  const abs = Math.abs(v);
+  if (abs >= 1000000) return `${sign}$${(abs / 1000000).toFixed(2)}M`;
+  if (abs >= 10000) return `${sign}$${(abs / 1000).toFixed(1)}k`;
+  return `${sign}$${abs.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
+}
+
+function fmtQty(v) {
+  if (v == null || !Number.isFinite(v)) return '—';
+  const isWhole = Math.abs(v - Math.round(v)) < 0.005;
+  return v.toLocaleString('en-US', { minimumFractionDigits: isWhole ? 0 : 1, maximumFractionDigits: isWhole ? 0 : 1 });
+}
+
+function periodShortLabel(p) {
+  return ({ '30d': '30D', '90d': '90D', ytd: 'YTD', '12m': '12M', all: 'All' }[p] || '12M');
+}
+
+function isBridgeVersionAtLeast(verStr, minMaj, minMin) {
+  if (!verStr) return false;
+  const parts = String(verStr).split('.').map(Number);
+  const maj = parts[0] || 0;
+  const min = parts[1] || 0;
+  return maj > minMaj || (maj === minMaj && min >= minMin);
+}
+
+function getOpenOrderIds() {
+  return (state?.salesOrders || [])
+    .filter((o) => o && o.st !== 'complete' && o.st !== 'archived' && o.st !== 'canceled')
+    .map((o) => Number(o.id))
+    .filter(Number.isFinite);
 }
 
 function fmtPct(v, dec = 1, signed = false) {
@@ -199,6 +246,15 @@ function recompute() {
     accountPrices: state.accountPrices,
     accountCatalogs: state.accountCatalogs,
     ignoredIds: state.ignoredIds,
+    settings: state.settings,
+  });
+  const hiddenAcctIds = prefs.editUnlocked ? [] : [...getAdminOnlyAccountSet()];
+  profitsModel = computeProfitsModel(state.catalog, model, state.salesOrders || [], {
+    period: prefs.profitPeriod || '12m',
+    includeOpen: Boolean(prefs.profitIncludeOpen),
+    accountView: prefs.accountView || 'all',
+    hiddenAccountIds: hiddenAcctIds,
+    whatIfPriceDeltas,
     settings: state.settings,
   });
 }
@@ -254,6 +310,7 @@ function handleRemoteState(remote) {
     accounts: Array.isArray(remote.accounts) && remote.accounts.length ? remote.accounts : structuredClone(DEFAULT_ACCOUNTS),
     accountPrices: remote.accountPrices || {},
     accountCatalogs: remote.accountCatalogs || {},
+    salesOrders: Array.isArray(remote.salesOrders) ? remote.salesOrders : [],
     ignoredIds: Array.isArray(remote.ignoredIds) ? remote.ignoredIds.map(Number).filter(Number.isFinite) : [],
     stagedChanges: {},
     notes: remote.notes || {},
@@ -279,7 +336,7 @@ async function init() {
     state.stagedChanges = {};
     if (localSeed) saveLocalState(state);
   }
-  if (!['margins', 'audit', 'whatif', 'whereused', 'history'].includes(prefs.activeTab)) {
+  if (!['margins', 'profits', 'audit', 'whatif', 'whereused', 'history'].includes(prefs.activeTab)) {
     prefs.activeTab = 'margins';
     saveLocalPrefs(prefs);
   }
@@ -305,7 +362,7 @@ async function init() {
 
   // Register offline PWA service worker (skip on localhost dev)
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('./sw.js?v=4').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=5').catch(() => {});
   }
 }
 
@@ -342,7 +399,10 @@ function renderTopBar() {
       prefs.accountView = 'all';
       changed = true;
     }
-    if (changed) saveLocalPrefs(prefs);
+    if (changed) {
+      saveLocalPrefs(prefs);
+      recompute();
+    }
   }
 
   // Show/hide separated Admin controls (Cost Audit, History, Quick Sync, WF Bridge, Live Sync, admin toolbar filters/actions)
@@ -376,9 +436,9 @@ function renderTopBar() {
   auditBadge.hidden = staleTotal === 0;
   auditBadge.textContent = String(staleTotal);
 
-  // What-If badge
+  // What-If badge (includes both Cost & Price levers)
   const wiBadge = document.getElementById('whatIfTabBadge');
-  const wiCount = Object.keys(whatIfCosts).length;
+  const wiCount = Object.keys(whatIfCosts).length + Object.keys(whatIfPriceDeltas).length;
   if (wiBadge) {
     wiBadge.hidden = wiCount === 0;
     wiBadge.textContent = `${wiCount} ON`;
@@ -408,13 +468,17 @@ function renderBridgePill({ connected, loggedIn }) {
   const lbl = document.getElementById('bridgeLabel');
   const quickBtn = document.getElementById('btnQuickPull');
   if (quickBtn) quickBtn.hidden = !(connected && prefs.editUnlocked);
-  if (!dot || !lbl) return;
-  if (connected) {
-    dot.className = 'dot ' + (loggedIn === false ? 'dot-amber' : 'dot-green');
-    lbl.textContent = loggedIn === false ? 'WF Sign-In' : 'WF Bridge';
-  } else {
-    dot.className = 'dot dot-muted';
-    lbl.textContent = 'Wherefour';
+  if (dot && lbl) {
+    if (connected) {
+      dot.className = 'dot ' + (loggedIn === false ? 'dot-amber' : 'dot-green');
+      lbl.textContent = loggedIn === false ? 'WF Sign-In' : 'WF Bridge';
+    } else {
+      dot.className = 'dot dot-muted';
+      lbl.textContent = 'Wherefour';
+    }
+  }
+  if (prefs.activeTab === 'profits' && model) {
+    renderProfitsTab();
   }
 }
 
@@ -438,20 +502,49 @@ function renderSimBanner() {
   const text = document.getElementById('simBannerText');
   const editBtn = document.getElementById('btnJumpWhatIf');
   const topbar = document.querySelector('.topbar');
-  const keys = Object.keys(whatIfCosts);
-  if (!keys.length) {
+  const costKeys = Object.keys(whatIfCosts);
+  const priceKeys = Object.keys(whatIfPriceDeltas);
+  if (!costKeys.length && !priceKeys.length) {
     banner.hidden = true;
     topbar?.classList.remove('sim-active');
     return;
   }
   banner.hidden = false;
   topbar?.classList.add('sim-active');
-  if (editBtn) editBtn.hidden = prefs.activeTab === 'whatif';
-  const parts = keys.slice(0, 3).map((k) => {
-    const it = state.catalog.items[Number(k)];
-    return `${it?.name || '#' + k} ${fmtUsd(it?.stdCost, 2)} → ${fmtUsd(whatIfCosts[k], 2)}`;
-  });
-  if (keys.length > 3) parts.push(`+${keys.length - 3} more`);
+  if (editBtn) {
+    const targetTab = priceKeys.length > 0 && !costKeys.length ? 'profits' : 'whatif';
+    editBtn.hidden = prefs.activeTab === targetTab || (prefs.activeTab === 'profits' && priceKeys.length > 0);
+    editBtn.textContent = targetTab === 'profits' ? 'Levers' : 'Edit';
+    editBtn.dataset.jumpTarget = targetTab;
+  }
+
+  const parts = [];
+  if (priceKeys.length && costKeys.length) {
+    parts.push(`${priceKeys.length} price + ${costKeys.length} cost levers`);
+  } else if (priceKeys.length) {
+    if (priceKeys.length <= 2) {
+      for (const k of priceKeys) {
+        const it = state.catalog.items[Number(k)];
+        parts.push(`${it?.name || '#' + k} ${fmtSignedUsd(whatIfPriceDeltas[k], 2)}/cs`);
+      }
+    } else {
+      parts.push(`${priceKeys.length} price levers active`);
+    }
+  } else {
+    for (const k of costKeys.slice(0, 2)) {
+      const it = state.catalog.items[Number(k)];
+      parts.push(`${it?.name || '#' + k} ${fmtUsd(it?.stdCost, 2)} → ${fmtUsd(whatIfCosts[k], 2)}`);
+    }
+    if (costKeys.length > 2) parts.push(`+${costKeys.length - 2} more`);
+  }
+
+  if (profitsModel?.hasFilteredSales && Math.abs(profitsModel.whatIfProfitDelta) >= 1) {
+    const ptStr =
+      profitsModel.whatIfMarginDeltaPts != null
+        ? ` (${profitsModel.whatIfMarginDeltaPts >= 0 ? '+' : ''}${profitsModel.whatIfMarginDeltaPts.toFixed(1)} pt)`
+        : '';
+    parts.push(`Real ${periodShortLabel(profitsModel.period)} Profit: ${fmtSignedUsd(profitsModel.whatIfProfitDelta, 0)}${ptStr}`);
+  }
   text.textContent = parts.join(' · ');
 }
 
@@ -493,16 +586,36 @@ function renderKpis() {
   const healthyCnt = priced.filter((r) => r.margin >= yelTh).length;
 
   const lblEl = document.getElementById('kpiAvgLabel');
-  if (lblEl) {
-    if (prefs.accountView === 'all') {
-      lblEl.textContent = 'Avg Margin (All)';
-    } else {
-      const curAcc = state.accounts.find((a) => a.id === prefs.accountView);
-      lblEl.textContent = `Avg Margin (${curAcc?.shortName || curAcc?.name || 'All'})`;
+  const valEl = document.getElementById('kpiAvgMargin');
+  const subEl = document.getElementById('kpiAvgSub');
+  const avgCard = lblEl?.closest('.kpi-card');
+  const acctScope =
+    prefs.accountView === 'all'
+      ? 'All'
+      : state.accounts.find((a) => a.id === prefs.accountView)?.shortName ||
+        state.accounts.find((a) => a.id === prefs.accountView)?.name ||
+        'All';
+
+  if (profitsModel?.hasFilteredSales && profitsModel.blendedMargin != null) {
+    const pShort = periodShortLabel(profitsModel.period);
+    if (lblEl) lblEl.textContent = `Real Margin (${acctScope} · ${pShort})`;
+    if (valEl) valEl.textContent = fmtPct(profitsModel.blendedMargin, 1);
+    if (subEl) {
+      subEl.textContent = `Catalog Avg ${fmtPct(avgMargin, 1)} · ${fmtCompactUsd(profitsModel.totalProfit)} profit`;
+    }
+    if (avgCard) {
+      avgCard.title = `Volume-weighted Gross Margin (${fmtUsd(profitsModel.totalProfit, 0)} profit ÷ ${fmtUsd(profitsModel.totalRevenue, 0)} revenue across ${profitsModel.orderCount} orders) vs unweighted Catalog Avg ${fmtPct(avgMargin, 1)}`;
+    }
+  } else {
+    if (lblEl) lblEl.textContent = `Catalog Avg (${acctScope})`;
+    if (valEl) valEl.textContent = fmtPct(avgMargin, 1);
+    if (subEl) {
+      subEl.textContent = `${priced.length} products · Avg Labor ${fmtPct(avgLabor, 0)}`;
+    }
+    if (avgCard) {
+      avgCard.title = 'Unweighted average margin across priced catalog items. Sync Sales Orders on the Profits tab for real revenue-weighted margin.';
     }
   }
-  document.getElementById('kpiAvgMargin').textContent = fmtPct(avgMargin, 1);
-  document.getElementById('kpiAvgSub').textContent = `${priced.length} products · Avg Labor ${fmtPct(avgLabor, 0)}`;
 
   document.getElementById('kpiLowCount').textContent = String(lowCnt);
   document.getElementById('kpiLowSub').textContent = negCnt > 0
@@ -539,6 +652,7 @@ function renderKpis() {
 
 function renderActiveTab() {
   if (prefs.activeTab === 'margins') renderMarginsTab();
+  else if (prefs.activeTab === 'profits') renderProfitsTab();
   else if (prefs.activeTab === 'audit') renderAuditTab();
   else if (prefs.activeTab === 'whatif') renderWhatIfTab();
   else if (prefs.activeTab === 'whereused') renderWhereUsedTab();
@@ -1213,6 +1327,876 @@ function renderMarginsTab() {
 }
 
 /* ==========================================================================
+   TAB: PROFITS & REAL VOLUME-WEIGHTED MARGIN ANALYTICS
+   ========================================================================== */
+
+const METRIC_TIPS = {
+  realMargin: {
+    title: 'Real Blended Margin vs. Catalog Avg',
+    body: 'Weighted by actual sales dollars: Total Gross Profit ÷ Total Revenue. High-volume sellers have a much bigger impact here than slow movers.',
+    ex: 'Catalog Avg gives every SKU 1 equal vote, so a few high-volume low-margin items can pull Real Margin well below Catalog Avg.',
+  },
+  grossProfit: {
+    title: 'Gross Profit ($)',
+    body: 'Actual billed revenue minus current BOM cost (ingredients, packaging, and direct labor). This is what pays rent, utilities, equipment, delivery, and net profit.',
+    ex: 'High volume × small $/case can produce big Gross Profit dollars even at a thin margin %.',
+  },
+  profitPerHr: {
+    title: 'Profit / Labor Hour ($/hr)',
+    body: 'Gross profit earned for every hour of Bakery + Packaging labor on the BOM — your return on staff and oven time after direct wages are already paid.',
+    ex: 'Higher $/hr = more money toward overhead per hour worked. Note: ~2,080 hrs ≈ 1 full-time employee/yr (verify BOM labor hours match floor speed).',
+  },
+  marginImpact: {
+    title: 'Margin Impact (+pt / −pt) & +$1/cs',
+    body: 'Shows how many percentage points this single item pulls the entire bakery’s Real Margin up (+) or down (−) compared to the rest of your sales.',
+    ex: 'The +$1/cs line below shows pure extra profit gained if you raise this product’s price by just $1/case at current volume.',
+  },
+  biggestDrains: {
+    title: 'Biggest Drains & Margin Drag',
+    body: 'Highlights items actively losing dollars (negative profit) first, followed by high-volume low-margin products pulling your overall blended margin down the most.',
+    ex: 'Focus here first for small price increases or recipe/labor tightening — small changes move huge dollars.',
+  },
+  revenueMix: {
+    title: 'Where Your Revenue & Margin Live',
+    body: 'Breaks your actual sales dollars into margin bands so you can see whether most revenue comes from healthy items or thin-margin volume drivers.',
+    ex: 'If a big slice of revenue sits under 30%, Real Blended Margin will trail Catalog Avg.',
+  },
+  levers: {
+    title: 'High-Impact Levers & Profit What-If Simulator',
+    body: 'Ranks your biggest real-dollar opportunities across both selling prices (high-volume under-30% items) and input spend (actual period spend on labor, ingredients, and packaging).',
+    ex: 'Read-only sandbox: test +$1/cs bumps, 30% margin floors, labor rates, or −5% supplier negotiations live without changing Wherefour.',
+  },
+};
+
+function helpDotHtml(tipKey) {
+  const title = METRIC_TIPS[tipKey]?.title || 'Metric explanation';
+  return `&nbsp;<span class="help-dot" data-tip="${esc(tipKey)}" tabindex="0" role="button" aria-label="Explain ${esc(title)}">?</span>`;
+}
+
+function showMetricTip(tipKey, anchorEl) {
+  const pop = document.getElementById('metricTip');
+  const info = METRIC_TIPS[tipKey];
+  if (!pop || !info || !anchorEl) return;
+
+  activeMetricTipKey = tipKey;
+  activeMetricTipAnchor = anchorEl;
+  pop.innerHTML = `
+    <div class="mt-title">${esc(info.title)}</div>
+    <div class="mt-body">${esc(info.body)}</div>
+    ${info.ex ? `<div class="mt-ex">${esc(info.ex)}</div>` : ''}
+  `;
+  pop.hidden = false;
+  pop.setAttribute('aria-hidden', 'false');
+
+  const rect = anchorEl.getBoundingClientRect();
+  const pw = pop.offsetWidth || 300;
+  const ph = pop.offsetHeight || 130;
+  const margin = 12;
+
+  let left = rect.left + rect.width / 2 - pw / 2;
+  left = Math.max(margin, Math.min(left, window.innerWidth - pw - margin));
+
+  let top = rect.bottom + 8;
+  if (top + ph > window.innerHeight - margin) {
+    top = rect.top - ph - 8;
+  }
+  top = Math.max(margin, Math.min(top, window.innerHeight - ph - margin));
+
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function hideMetricTip() {
+  const pop = document.getElementById('metricTip');
+  if (!pop) return;
+  pop.hidden = true;
+  pop.setAttribute('aria-hidden', 'true');
+  activeMetricTipKey = null;
+  activeMetricTipAnchor = null;
+}
+
+function renderProfitsGuide() {
+  const panel = document.getElementById('profitsGuidePanel');
+  const btn = document.getElementById('btnToggleProfitsGuide');
+  if (btn) {
+    btn.classList.toggle('active', showProfitsGuide);
+    btn.setAttribute('aria-expanded', String(showProfitsGuide));
+  }
+  if (!panel) return;
+  panel.hidden = !showProfitsGuide;
+  if (!showProfitsGuide) {
+    panel.innerHTML = '';
+    return;
+  }
+  panel.innerHTML = `
+    <div class="pg-head">
+      <div class="pg-head-title">
+        <span>How to Read the Profits Tab</span>
+        <span class="muted" style="font-size:11.5px;font-weight:600">Hover or tap any <strong>?</strong> badge for quick reminders</span>
+      </div>
+      <button type="button" class="btn-xs" id="btnCloseProfitsGuide">Hide Guide</button>
+    </div>
+    <div class="pg-grid">
+      <div class="pg-card">
+        <div class="pg-card-title">Real Margin vs. Catalog Avg</div>
+        <div class="pg-card-body"><strong>Real Blended Margin</strong> weights every product by actual sales dollars (Total Profit &divide; Total Revenue). Catalog Avg gives every SKU one equal vote regardless of volume.</div>
+        <div class="pg-card-ex">If high-volume sellers sit under 30%, Real Margin will be much lower than Catalog Avg.</div>
+      </div>
+      <div class="pg-card">
+        <div class="pg-card-title">High Profit $ + Low Margin %</div>
+        <div class="pg-card-body">Thin profit per case times massive case volume still brings in big gross profit dollars &mdash; while taking a large share of revenue to earn a smaller share of profit.</div>
+        <div class="pg-card-ex">Look at <strong>+$1/cs</strong>: on 10,000 cases, a $1 price bump adds +$10,000 straight to profit.</div>
+      </div>
+      <div class="pg-card">
+        <div class="pg-card-title">Margin Impact (+pt / &minus;pt)</div>
+        <div class="pg-card-body">Shows how many percentage points one product pulls the whole bakery&rsquo;s Real Margin <strong>up (+)</strong> or <strong>down (&minus;)</strong> compared to all other sales.</div>
+        <div class="pg-card-ex">&minus;2.5 pt means without that item, the rest of the bakery&rsquo;s margin would be 2.5% higher.</div>
+      </div>
+      <div class="pg-card">
+        <div class="pg-card-title">Profit / Labor Hour ($/hr)</div>
+        <div class="pg-card-body">Gross profit left over per hour of Bakery + Packaging labor (after ingredients, packaging &amp; direct wages) to cover rent, utilities, delivery, and net profit.</div>
+        <div class="pg-card-ex">Compare $/hr across items (~2,080h &asymp; 1 full-time worker/yr). Always check BOM labor speed too.</div>
+      </div>
+    </div>
+  `;
+}
+
+function buildProfitsLeversHtml(pm) {
+  const redTh = state.settings.redThreshold;
+  const pq = leverPriceSearch.trim().toLowerCase();
+  const iq = leverInputSearch.trim().toLowerCase();
+
+  // Left column: Top Pricing Levers (keep any actively simulated SKUs pinned + top volume/low-margin levers)
+  let priceRows = pm.topPriceLevers || [];
+  if (pq) {
+    priceRows = priceRows.filter((r) => r.name.toLowerCase().includes(pq) || r.sku.toLowerCase().includes(pq));
+  } else {
+    const pinned = priceRows.filter((r) => r.isPriceOverridden);
+    const rest = priceRows.filter((r) => !r.isPriceOverridden);
+    priceRows = [...pinned, ...rest].slice(0, Math.max(6, pinned.length + 3));
+  }
+  priceRows = priceRows.slice(0, 12);
+
+  // Right column: Labor + Top Real-Spend Raw Materials / Packaging
+  const laborRows = (pm.laborLevers || []).filter((l) => !iq || l.name.toLowerCase().includes(iq));
+  let rmRows = pm.topInputLevers || [];
+  if (iq) {
+    rmRows = rmRows.filter((r) =>
+      r.name.toLowerCase().includes(iq) ||
+      (r.category || '').toLowerCase().includes(iq) ||
+      (r.sku || '').toLowerCase().includes(iq)
+    );
+  } else {
+    const pinnedRm = rmRows.filter((r) => r.isOverridden);
+    const restRm = rmRows.filter((r) => !r.isOverridden);
+    rmRows = [...pinnedRm, ...restRm].slice(0, Math.max(4, pinnedRm.length + 2));
+  }
+  rmRows = rmRows.slice(0, 10);
+
+  // Preset dollar estimates
+  const top5DragsPlus1 = (pm.topMarginDrags || []).slice(0, 5).reduce((s, r) => s + r.casesSold, 0);
+  const top5Inputs5Pct = (pm.topInputLevers || []).slice(0, 5).reduce((s, x) => s + x.baseSpend * 0.05, 0);
+  const allPlus5Pct = (pm.baseTotalRevenue || 0) * 0.05;
+
+  const simActive = pm.hasAnyWhatIf;
+  const simDelta = pm.whatIfProfitDelta || 0;
+  const simPt = pm.whatIfMarginDeltaPts || 0;
+
+  return `
+    <div class="levers-card ${simActive ? 'sim-active' : ''}">
+      <div class="levers-head">
+        <div class="levers-head-left">
+          <h3>High-Impact Levers &amp; Profit Simulator ${helpDotHtml('levers')}</h3>
+          ${simActive ? `
+            <span class="levers-sim-pill ${simDelta < 0 ? 'neg' : ''}">
+              Sim: ${fmtSignedUsd(simDelta, 0)} profit (${simPt >= 0 ? '+' : ''}${simPt.toFixed(1)} pt)
+            </span>` : ''}
+        </div>
+        <div class="levers-head-right">
+          ${simActive ? `<button type="button" class="btn-danger-soft" id="btnLeversReset" style="padding:4px 10px;font-size:11.5px">Reset Levers</button>` : ''}
+          <button type="button" class="btn-xs" id="btnToggleLevers">${showProfitsLevers ? 'Collapse' : 'Open Levers'}</button>
+        </div>
+      </div>
+
+      ${showProfitsLevers ? `
+        <div class="levers-presets">
+          <span class="preset-lbl">Quick Scenarios:</span>
+          ${pm.fixLosersPotential >= 1 ? `
+            <button type="button" class="btn-preset" data-lever-preset="fix_losers" title="Raise losing SKUs just to break-even cost">
+              Fix Losers <span class="preset-val">+${fmtCompactUsd(pm.fixLosersPotential)}</span>
+            </button>` : ''}
+          ${pm.liftToFloorPotential >= 1 ? `
+            <button type="button" class="btn-preset" data-lever-preset="lift_floor" title="Raise every sold SKU under ${redTh}% margin up to ${redTh}%">
+              Lift &lt;${redTh}% to ${redTh}% <span class="preset-val">+${fmtCompactUsd(pm.liftToFloorPotential)}</span>
+            </button>` : ''}
+          ${top5DragsPlus1 >= 1 ? `
+            <button type="button" class="btn-preset" data-lever-preset="top5_plus1" title="Simulate +$1.00/case on your Top 5 Margin Drags">
+              +$1/cs Top 5 Drags <span class="preset-val">+${fmtCompactUsd(top5DragsPlus1)}</span>
+            </button>` : ''}
+          <button type="button" class="btn-preset" data-lever-preset="all_plus5pct" title="Simulate a +5% selling price increase across all sold items">
+            +5% All Prices <span class="preset-val">+${fmtCompactUsd(allPlus5Pct)}</span>
+          </button>
+          ${top5Inputs5Pct >= 1 ? `
+            <button type="button" class="btn-preset" data-lever-preset="top5_inputs_minus5" title="Simulate negotiating 5% lower cost on your top 5 raw material / packaging spend items">
+              &minus;5% Top 5 Inputs <span class="preset-val">+${fmtCompactUsd(top5Inputs5Pct)}</span>
+            </button>` : ''}
+        </div>
+
+        <div class="levers-grid">
+          <!-- Column 1: Top Pricing Levers -->
+          <div class="lever-col">
+            <div class="lever-col-head">
+              <span class="lever-col-title">Pricing Levers (High Volume / Low Margin)</span>
+              <input type="search" id="leverPriceSearch" class="lever-search" placeholder="Search any sold SKU…" value="${esc(leverPriceSearch)}" autocomplete="off" />
+            </div>
+            <div class="lever-list">
+              ${priceRows.length ? priceRows.map((r) => {
+                const canFloor = r.priceToFloor != null && r.priceToFloor > r.avgBilledPrice + 0.01;
+                const priceImpact = r.priceDelta * r.casesSold;
+                return `
+                  <div class="lever-row ${r.isPriceOverridden ? 'overridden' : ''}">
+                    <div class="lever-meta">
+                      <div class="lever-name">
+                        <span class="lever-name-txt" title="${esc(r.name)}">${esc(r.name)}</span>
+                        <span class="margin-pill mp-${r.band}" style="font-size:11px;padding:0 4px">${fmtPct(r.margin, 1)}</span>
+                      </div>
+                      <div class="lever-sub">${fmtQty(r.casesSold)} cs · avg ${fmtUsd(r.baseAvgBilledPrice)} · cost ${fmtUsd(r.unitCost)}</div>
+                    </div>
+                    <div class="lever-ctrl">
+                      <button type="button" class="btn-lstep" data-lever-pstep="${r.fgId}:-1" title="Subtract $1/case">&minus;$1</button>
+                      <input type="number" step="0.25" min="0" class="inline-input lever-in" value="${r.avgBilledPrice.toFixed(2)}" data-lever-price="${r.fgId}" title="Simulated average price per case" />
+                      <button type="button" class="btn-lstep" data-lever-pstep="${r.fgId}:1" title="Add $1/case">+$1</button>
+                      ${canFloor ? `<button type="button" class="btn-lstep btn-lstep-accent" data-lever-pfloor="${r.fgId}" title="Set price to ${fmtUsd(r.priceToFloor)} for ${redTh}% margin">${redTh}%</button>` : ''}
+                    </div>
+                    <div class="lever-impact">
+                      ${r.isPriceOverridden
+                        ? `<strong style="color:${priceImpact >= 0 ? 'var(--green)' : 'var(--red)'}">${fmtSignedUsd(priceImpact, 0)}</strong><span>${fmtSignedUsd(r.priceDelta, 2)}/cs</span>`
+                        : `<strong style="color:var(--fg-secondary)">+${fmtCompactUsd(r.plusOneDollarImpact)}</strong><span>per +$1/cs</span>`}
+                    </div>
+                  </div>
+                `;
+              }).join('') : '<div class="muted" style="font-size:12px;padding:8px 0">No sold SKUs match your search.</div>'}
+            </div>
+          </div>
+
+          <!-- Column 2: Labor & Top Spend Inputs -->
+          <div class="lever-col">
+            <div class="lever-col-head">
+              <span class="lever-col-title">Cost &amp; Labor Levers (Ranked by Real Spend)</span>
+              <input type="search" id="leverInputSearch" class="lever-search" placeholder="Search labor or RM…" value="${esc(leverInputSearch)}" autocomplete="off" />
+            </div>
+            <div class="lever-list">
+              ${laborRows.map((l) => `
+                <div class="lever-row ${l.isOverridden ? 'overridden' : ''}">
+                  <div class="lever-meta">
+                    <div class="lever-name">
+                      <span class="lever-name-txt">${esc(l.name)}</span>
+                      <span class="flag-pill fp-amber">Labor</span>
+                    </div>
+                    <div class="lever-sub">${l.totalQty.toLocaleString('en-US', { maximumFractionDigits: 0 })} hrs · ${fmtCompactUsd(l.baseSpend)} spend</div>
+                  </div>
+                  <div class="lever-ctrl">
+                    <button type="button" class="btn-lstep" data-lever-cstep="${l.id}:-1" title="Subtract $1/hr">&minus;$1</button>
+                    <input type="number" step="0.25" min="0" class="inline-input lever-in" value="${l.simCost.toFixed(2)}" data-lever-cost="${l.id}" title="Simulated hourly rate" />
+                    <button type="button" class="btn-lstep" data-lever-cstep="${l.id}:1" title="Add $1/hr">+$1</button>
+                  </div>
+                  <div class="lever-impact">
+                    ${l.isOverridden
+                      ? `<strong style="color:${l.profitImpact >= 0 ? 'var(--green)' : 'var(--red)'}">${fmtSignedUsd(l.profitImpact, 0)}</strong><span>${fmtSignedUsd(l.simCost - l.stdCost, 2)}/hr</span>`
+                      : `<strong style="color:var(--fg-secondary)">&plusmn;${fmtCompactUsd(l.oneDollarImpact)}</strong><span>per $1/hr</span>`}
+                  </div>
+                </div>
+              `).join('')}
+
+              ${rmRows.map((rm) => {
+                const dec = rm.stdCost < 0.1 ? 4 : 2;
+                const pctDiff = rm.stdCost > 0 ? ((rm.simCost - rm.stdCost) / rm.stdCost) * 100 : 0;
+                return `
+                  <div class="lever-row ${rm.isOverridden ? 'overridden' : ''}">
+                    <div class="lever-meta">
+                      <div class="lever-name">
+                        <span class="lever-name-txt" title="${esc(rm.name)}">${esc(rm.name)}</span>
+                      </div>
+                      <div class="lever-sub">${fmtCompactUsd(rm.baseSpend)} spend · ${fmtQty(rm.totalQty)} ${esc(rm.uom)} · ${rm.fgCount} ${rm.fgCount === 1 ? 'SKU' : 'SKUs'}</div>
+                    </div>
+                    <div class="lever-ctrl">
+                      <button type="button" class="btn-lstep" data-lever-cpct="${rm.id}:-10" title="Simulate 10% lower cost">&minus;10%</button>
+                      <button type="button" class="btn-lstep" data-lever-cpct="${rm.id}:-5" title="Simulate 5% lower cost">&minus;5%</button>
+                      <input type="number" step="${rm.stdCost < 0.1 ? '0.005' : '0.05'}" min="0" class="inline-input lever-in" value="${rm.simCost.toFixed(dec)}" data-lever-cost="${rm.id}" title="Simulated cost per ${esc(rm.uom)}" />
+                      <button type="button" class="btn-lstep" data-lever-cpct="${rm.id}:10" title="Simulate 10% higher cost">+10%</button>
+                    </div>
+                    <div class="lever-impact">
+                      ${rm.isOverridden
+                        ? `<strong style="color:${rm.profitImpact >= 0 ? 'var(--green)' : 'var(--red)'}">${fmtSignedUsd(rm.profitImpact, 0)}</strong><span>${pctDiff >= 0 ? '+' : ''}${pctDiff.toFixed(1)}%</span>`
+                        : `<strong style="color:var(--fg-secondary)">+${fmtCompactUsd(rm.tenPctSavings)}</strong><span>per &minus;10%</span>`}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+              ${!laborRows.length && !rmRows.length ? '<div class="muted" style="font-size:12px;padding:8px 0">No inputs match your search.</div>' : ''}
+            </div>
+          </div>
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function buildMonthlyProfitSvg(monthlySeries) {
+  if (!Array.isArray(monthlySeries) || monthlySeries.length < 2) return '';
+  const data = monthlySeries.slice(-12);
+  const w = 520;
+  const h = 112;
+  const padL = 8;
+  const padR = 8;
+  const padT = 16;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const maxVal = Math.max(1, ...data.map((d) => Math.max(d.revenue, Math.abs(d.profit))));
+  const slotW = plotW / data.length;
+  const barW = Math.max(8, Math.min(28, slotW * 0.62));
+
+  const bars = data.map((d, idx) => {
+    const cx = padL + idx * slotW + slotW / 2;
+    const x = cx - barW / 2;
+    const revH = Math.max(2, (d.revenue / maxVal) * plotH);
+    const revY = padT + (plotH - revH);
+    const profH = Math.max(2, (Math.max(0, d.profit) / maxVal) * plotH);
+    const profY = padT + (plotH - profH);
+    const isNeg = d.profit < 0;
+    const tip = `${d.label}: ${fmtUsd(d.revenue, 0)} rev · ${fmtSignedUsd(d.profit, 0)} profit (${fmtPct(d.margin, 1)}) · ${fmtQty(d.cases)} cases (${d.orderCount} orders)`;
+    return `
+      <g>
+        <title>${esc(tip)}</title>
+        <rect x="${x.toFixed(1)}" y="${revY.toFixed(1)}" width="${barW.toFixed(1)}" height="${revH.toFixed(1)}" rx="3" fill="#dbe2ee" />
+        <rect x="${x.toFixed(1)}" y="${profY.toFixed(1)}" width="${barW.toFixed(1)}" height="${profH.toFixed(1)}" rx="3" fill="${isNeg ? '#c81e1e' : '#157a3c'}" opacity="0.88" />
+        ${d.margin != null ? `<text x="${cx.toFixed(1)}" y="${Math.max(11, revY - 4).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${d.margin < state.settings.redThreshold ? '#c81e1e' : d.margin < state.settings.yellowThreshold ? '#b45309' : '#157a3c'}">${Math.round(d.margin)}%</text>` : ''}
+        <text x="${cx.toFixed(1)}" y="${(h - 6).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="600" fill="#5b6474">${esc(d.label.replace(/\s'\d{2}$/, ''))}</text>
+      </g>
+    `;
+  }).join('');
+
+  return `
+    <div class="monthly-chart-wrap">
+      <div class="monthly-chart-head">
+        <span>Monthly Revenue vs. Gross Profit &amp; Margin %</span>
+        <span style="display:inline-flex;gap:10px;font-weight:600">
+          <span><i class="sw" style="background:#dbe2ee"></i> Revenue</span>
+          <span><i class="sw" style="background:#157a3c"></i> Profit</span>
+        </span>
+      </div>
+      <svg class="monthly-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Monthly revenue and gross profit chart">
+        <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="#dfe3eb" stroke-width="1" />
+        ${bars}
+      </svg>
+    </div>
+  `;
+}
+
+function renderProfitsAccountBar() {
+  const wrap = document.getElementById('profitsAccountPills');
+  if (!wrap) return;
+  const defAcc = model.defaultAccount;
+  const adminOnlySet = getAdminOnlyAccountSet();
+
+  const pills = [];
+  pills.push(`
+    <button type="button" class="acct-pill ${prefs.accountView === 'all' ? 'active' : ''}" data-pacct="all">
+      <span>All Accounts</span>
+    </button>
+  `);
+  pills.push(`
+    <button type="button" class="acct-pill ${prefs.accountView === defAcc.id ? 'active' : ''}" data-pacct="${esc(defAcc.id)}">
+      <span class="acct-dot" style="background:${esc(defAcc.color)}"></span>
+      <span>${esc(defAcc.name)}</span>
+    </button>
+  `);
+
+  for (const acc of state.accounts) {
+    if (acc.isDefault) continue;
+    const isAdminOnly = adminOnlySet.has(acc.id);
+    if (isAdminOnly && !prefs.editUnlocked) continue;
+    pills.push(`
+      <button type="button" class="acct-pill ${isAdminOnly ? 'acct-pill-admin' : ''} ${prefs.accountView === acc.id ? 'active' : ''}" data-pacct="${esc(acc.id)}">
+        <span class="acct-dot" style="background:${esc(acc.color || '#334155')}"></span>
+        <span>${esc(acc.shortName || acc.name)}</span>
+      </button>
+    `);
+  }
+  // If user drilled into an ad-hoc historical customer not yet in state.accounts, keep an active pill visible
+  if (prefs.accountView !== 'all' && !state.accounts.some((a) => a.id === prefs.accountView)) {
+    const adHoc = profitsModel?.customerRows?.find((c) => c.accountId === prefs.accountView);
+    const label = adHoc?.accountName || prefs.accountView.replace(/^cust-/, '');
+    pills.push(`
+      <button type="button" class="acct-pill active" data-pacct="${esc(prefs.accountView)}">
+        <span class="acct-dot" style="background:${esc(adHoc?.accountColor || '#64748b')}"></span>
+        <span>${esc(label)}</span>
+      </button>
+    `);
+  }
+  wrap.innerHTML = pills.join('');
+
+  // Period pills & Open/Pending toggle state
+  document.querySelectorAll('#profitPeriodPills .fpill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.pperiod === (prefs.profitPeriod || '12m'));
+  });
+  const openBtn = document.getElementById('btnToggleOpenOrders');
+  if (openBtn) {
+    const openCnt = profitsModel?.openOrderCountInWindow || 0;
+    openBtn.classList.toggle('active', Boolean(prefs.profitIncludeOpen));
+    openBtn.textContent = openCnt > 0 ? `+ Open/Pending (${openCnt})` : '+ Open/Pending';
+  }
+}
+
+function renderProfitsTab() {
+  renderProfitsAccountBar();
+  renderProfitsGuide();
+  const body = document.getElementById('profitsBody');
+  if (!body || !profitsModel) return;
+
+  const pm = profitsModel;
+  const needsExtUpgrade = bridge.connected && !isBridgeVersionAtLeast(bridge.extensionVersion, 2, 2);
+
+  // Empty state: no sales orders synced yet
+  if (!pm.hasSalesData) {
+    body.innerHTML = `
+      <div class="profits-empty-card">
+        <h2>Unlock Real Blended Margin &amp; Profit Generators</h2>
+        <p class="muted">
+          Sync your Wherefour Sales Orders (read-only) to weight every Finished Good by real cases sold and actual billed prices &mdash; showing what actually generates your profits, what drags margin down, and live dollar impact in What-If.
+        </p>
+        ${prefs.editUnlocked ? `
+          <div class="profits-empty-actions">
+            <button type="button" class="btn-primary" id="btnProfitsSyncNow" ${bridge.connected && !needsExtUpgrade ? '' : 'disabled'}>
+              &#8635; Sync 12-Month Sales Orders from Wherefour
+            </button>
+            <label class="btn-outline file-btn">
+              Import Wherefour Orders CSV
+              <input type="file" id="fileProfitsCsvImport" accept=".csv,text/csv" hidden />
+            </label>
+          </div>
+          ${needsExtUpgrade ? `
+            <p class="muted" style="margin-top:12px;font-size:12px;color:var(--amber)">
+              Your browser is running Wherefour Bridge <strong>v${esc(bridge.extensionVersion)}</strong>. Open <code>chrome://extensions</code> and click <strong>Reload</strong> on Wherefour Margins Bridge to activate <strong>v2.2.0</strong> Sales Order Sync (or import a Wherefour Orders CSV above).
+            </p>` : !bridge.connected ? `
+            <p class="muted" style="margin-top:12px;font-size:12px">
+              Open this app in Chromium with the Wherefour Bridge extension active to sync directly, or import a Wherefour Orders report CSV above.
+            </p>` : ''}
+        ` : `
+          <p class="muted" style="font-size:12.5px">
+            Unlock <strong>Admin Mode</strong> (top right) to sync Wherefour Sales Orders once &mdash; then real profits &amp; blended margins sync live to all View-mode devices.
+          </p>
+        `}
+      </div>
+    `;
+    return;
+  }
+
+  // Has sales data overall, but 0 matching orders for current period/account/status filter
+  if (!pm.hasFilteredSales) {
+    body.innerHTML = `
+      <div class="profits-empty-card">
+        <h2>No Matching Orders in This Window</h2>
+        <p class="muted">
+          ${pm.openOrderCountInWindow > 0 && !pm.includeOpen
+            ? `Found <strong>${pm.openOrderCountInWindow}</strong> Open/Pending orders in this period, but Complete orders only is selected.`
+            : `No completed orders found for this customer and ${periodShortLabel(pm.period)} window.`}
+        </p>
+        <div class="profits-empty-actions">
+          ${pm.openOrderCountInWindow > 0 && !pm.includeOpen ? `<button type="button" class="btn-primary" id="btnProfitsEnableOpen">Include Open/Pending (${pm.openOrderCountInWindow})</button>` : ''}
+          ${prefs.profitPeriod !== 'all' ? `<button type="button" class="btn-outline" id="btnProfitsShowAllTime">Switch to All Synced Orders</button>` : ''}
+          ${prefs.accountView !== 'all' ? `<button type="button" class="btn-outline" id="btnProfitsShowAllAccts">Show All Accounts</button>` : ''}
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  // Compute unweighted catalog avg for side-by-side comparison
+  const visibleCatalogRows = getVisibleActiveMarginRowsForCurrentAccount().filter((r) => r.margin != null);
+  const catalogAvg = visibleCatalogRows.length
+    ? visibleCatalogRows.reduce((s, r) => s + r.margin, 0) / visibleCatalogRows.length
+    : null;
+  const gapPts = pm.blendedMargin != null && catalogAvg != null ? pm.blendedMargin - catalogAvg : null;
+
+  const redTh = state.settings.redThreshold;
+  const yelTh = state.settings.yellowThreshold;
+  const marginToneCls =
+    pm.blendedMargin == null ? '' :
+    pm.blendedMargin < redTh ? 'pkpi-red' :
+    pm.blendedMargin < yelTh ? 'pkpi-amber' : 'pkpi-green';
+
+  const lowAndNegRevPct = pm.bands.negative.revSharePct + pm.bands.low.revSharePct;
+  const laborShareOfCogs = pm.totalCogs > 0 ? (pm.totalLaborCost / pm.totalCogs) * 100 : null;
+
+  // Sub-view & table rows
+  const subView = prefs.profitSubView || 'products';
+  const q = profitsSearchQuery.trim().toLowerCase();
+  const sortBy = prefs.profitSortBy || 'profit';
+  const sortDir = prefs.profitSortDir === 'asc' ? 1 : -1;
+
+  const sortCls = (key) => {
+    if (sortBy !== key) return 'sortable';
+    return sortDir === -1 ? 'sortable active-sort desc' : 'sortable active-sort';
+  };
+
+  let tableHtml = '';
+  let countNote = '';
+
+  if (subView === 'customers') {
+    let custs = pm.customerRows.slice();
+    if (q) {
+      custs = custs.filter((c) =>
+        c.accountName.toLowerCase().includes(q) ||
+        (c.topProduct?.name || '').toLowerCase().includes(q)
+      );
+    }
+    custs.sort((a, b) => {
+      switch (sortBy) {
+        case 'name': return a.accountName.localeCompare(b.accountName) * sortDir;
+        case 'cases': return (a.casesSold - b.casesSold) * sortDir;
+        case 'revenue': return (a.revenue - b.revenue) * sortDir;
+        case 'margin': return ((a.blendedMargin ?? -9999) - (b.blendedMargin ?? -9999)) * sortDir;
+        case 'profit':
+        default: return (a.profit - b.profit) * sortDir;
+      }
+    });
+    countNote = `Showing ${custs.length} customers · Click any customer row to drill down into their products`;
+    tableHtml = `
+      <div class="table-card">
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="${sortCls('name')}" data-psort="name">Customer Account</th>
+                <th class="ctr">Orders</th>
+                <th class="ctr ${sortCls('cases')}" data-psort="cases">Cases</th>
+                <th class="ctr ${sortCls('revenue')}" data-psort="revenue">Revenue</th>
+                <th class="ctr">COGS</th>
+                <th class="ctr ${sortCls('profit')}" data-psort="profit">Gross Profit ${helpDotHtml('grossProfit')}</th>
+                <th class="ctr ${sortCls('margin')}" data-psort="margin">Real Margin ${helpDotHtml('realMargin')}</th>
+                <th>Top Profit Item</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${custs.length ? custs.map((c) => `
+                <tr class="clickable" data-profit-cust="${esc(c.accountId)}">
+                  <td>
+                    <span class="acct-badge">
+                      <span class="acct-dot" style="background:${esc(c.accountColor)}"></span>
+                      ${esc(c.accountName)}
+                    </span>
+                    <span class="sub-val">${c.skuCount} active SKUs bought</span>
+                  </td>
+                  <td class="ctr num">${c.orderCount}</td>
+                  <td class="ctr num"><strong>${fmtQty(c.casesSold)}</strong></td>
+                  <td class="ctr num">
+                    <strong>${fmtUsd(c.revenue, 0)}</strong>
+                    <span class="sub-val">${fmtPct(c.revSharePct, 1)} of rev</span>
+                  </td>
+                  <td class="ctr num">${fmtUsd(c.cogs, 0)}</td>
+                  <td class="ctr num">
+                    <strong style="color:${c.profit < 0 ? 'var(--red)' : 'var(--green)'}">${fmtSignedUsd(c.profit, 0)}</strong>
+                    ${pm.hasAnyWhatIf && Math.abs(c.whatIfProfitDelta) >= 1
+                      ? `<span class="sub-val amber">sim ${fmtSignedUsd(c.whatIfProfitDelta, 0)}</span>`
+                      : `<span class="sub-val">${fmtPct(c.profitSharePct, 1)} of profit</span>`}
+                  </td>
+                  <td class="ctr"><span class="margin-pill mp-${c.band}">${fmtPct(c.blendedMargin, 1)}</span></td>
+                  <td>
+                    ${c.topProduct
+                      ? `<div style="font-weight:700;font-size:12.5px">${esc(c.topProduct.name)}</div><span class="sub-val">${fmtSignedUsd(c.topProduct.profit, 0)} profit</span>`
+                      : '<span class="muted">—</span>'}
+                  </td>
+                </tr>
+              `).join('') : '<tr><td colspan="8" class="muted" style="text-align:center;padding:24px">No customers match your search.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  } else {
+    let prods = pm.productRows.slice();
+    if (subView === 'drains') {
+      prods = prods.filter((r) => r.profit < 0 || r.marginDragPts < -0.05 || (r.margin != null && r.margin < redTh));
+    }
+    if (q) {
+      prods = prods.filter((r) =>
+        r.name.toLowerCase().includes(q) ||
+        r.sku.toLowerCase().includes(q) ||
+        r.accountBreakdown.some((a) => a.accountName.toLowerCase().includes(q))
+      );
+    }
+    prods.sort((a, b) => {
+      if (subView === 'drains' && sortBy === 'profit' && sortDir === -1) {
+        // Default sort in Drains tab: money losers first, then worst margin drag
+        const aLoss = a.profit < 0 ? 1 : 0;
+        const bLoss = b.profit < 0 ? 1 : 0;
+        if (aLoss !== bLoss) return bLoss - aLoss;
+        if (aLoss && bLoss) return a.profit - b.profit;
+        return a.marginDragPts - b.marginDragPts;
+      }
+      switch (sortBy) {
+        case 'name': return a.name.localeCompare(b.name) * sortDir;
+        case 'cases': return (a.casesSold - b.casesSold) * sortDir;
+        case 'avgPrice': return (a.avgBilledPrice - b.avgBilledPrice) * sortDir;
+        case 'revenue': return (a.revenue - b.revenue) * sortDir;
+        case 'margin': return ((a.margin ?? -9999) - (b.margin ?? -9999)) * sortDir;
+        case 'marginDrag': return (a.marginDragPts - b.marginDragPts) * sortDir;
+        case 'profitPerHr': return ((a.profitPerLaborHr ?? -9999) - (b.profitPerLaborHr ?? -9999)) * sortDir;
+        case 'profit':
+        default: return (a.profit - b.profit) * sortDir;
+      }
+    });
+
+    const maxAbsShare = Math.max(1, ...prods.map((r) => Math.abs(r.profitSharePct || 0)));
+    countNote =
+      `Showing ${prods.length} ${subView === 'drains' ? 'low-margin / money-losing items' : 'sold finished goods'}` +
+      (pm.zeroSalesFgCount > 0 && subView === 'products' ? ` (${pm.zeroSalesFgCount} catalog items had 0 orders in window)` : '') +
+      ' · Click any row for full recipe & pricing';
+
+    tableHtml = `
+      <div class="table-card">
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="${sortCls('name')}" data-psort="name">Finished Good / SKU</th>
+                <th class="ctr ${sortCls('cases')}" data-psort="cases">Cases Sold</th>
+                <th class="ctr ${sortCls('avgPrice')}" data-psort="avgPrice">Avg Price</th>
+                <th class="ctr ${sortCls('revenue')}" data-psort="revenue">Revenue</th>
+                <th class="ctr ${sortCls('profit')}" data-psort="profit">Gross Profit ${helpDotHtml('grossProfit')}</th>
+                <th class="ctr ${sortCls('margin')}" data-psort="margin">Real Margin</th>
+                <th class="ctr ${sortCls('marginDrag')}" data-psort="marginDrag">Margin Impact ${helpDotHtml('marginImpact')}</th>
+                <th class="ctr ${sortCls('profitPerHr')}" data-psort="profitPerHr">Profit / Hr ${helpDotHtml('profitPerHr')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${prods.length ? prods.map((r) => {
+                const shareW = Math.min(100, (Math.abs(r.profitSharePct || 0) / maxAbsShare) * 100);
+                const dragCls = r.marginDragPts < -0.1 ? 'up' : r.marginDragPts > 0.1 ? 'down' : '';
+                const priceDiffNote = r.isPriceOverridden
+                  ? `<span class="sub-val amber">sim ${fmtSignedUsd(r.priceDelta, 2)}/cs (was ${fmtUsd(r.baseAvgBilledPrice)})</span>`
+                  : r.priceVsCatalog != null && Math.abs(r.priceVsCatalog) >= 0.25
+                    ? `<span class="sub-val">${fmtSignedUsd(r.priceVsCatalog)} vs list</span>`
+                    : `<span class="sub-val">cost ${fmtUsd(r.unitCost)}</span>`;
+                return `
+                  <tr class="clickable ${r.profit < 0 ? 'row-negative' : ''} ${r.isPriceOverridden ? 'row-staged' : ''}" data-fg-id="${r.fgId}">
+                    <td>
+                      <div class="prod-name">
+                        <span>${esc(r.name)}</span>
+                        ${r.sku ? `<span class="sku-tag">${esc(r.sku)}</span>` : ''}
+                      </div>
+                      <div class="profit-share-bar" title="${fmtPct(r.profitSharePct, 1)} share of positive gross profit">
+                        <div class="profit-share-fill ${r.profit < 0 ? 'loss' : ''}" style="width:${shareW.toFixed(1)}%"></div>
+                      </div>
+                    </td>
+                    <td class="ctr num">
+                      <strong>${fmtQty(r.casesSold)}</strong>
+                      <span class="sub-val">${r.orderCount} ${r.orderCount === 1 ? 'order' : 'orders'}</span>
+                    </td>
+                    <td class="ctr num">
+                      <strong>${fmtUsd(r.avgBilledPrice)}</strong>
+                      ${priceDiffNote}
+                    </td>
+                    <td class="ctr num">
+                      <strong>${fmtUsd(r.revenue, 0)}</strong>
+                      <span class="sub-val">${fmtPct(r.revSharePct, 1)} rev</span>
+                    </td>
+                    <td class="ctr num">
+                      <strong style="color:${r.profit < 0 ? 'var(--red)' : 'var(--green)'}">${fmtSignedUsd(r.profit, 0)}</strong>
+                      ${pm.hasAnyWhatIf && Math.abs(r.whatIfProfitDelta) >= 1
+                        ? `<span class="sub-val amber">sim ${fmtSignedUsd(r.whatIfProfitDelta, 0)}</span>`
+                        : `<span class="sub-val">${r.profitSharePct != null ? fmtPct(r.profitSharePct, 1) + ' share' : '—'}</span>`}
+                    </td>
+                    <td class="ctr">
+                      <span class="margin-pill mp-${r.band}">${fmtPct(r.margin, 1)}</span>
+                    </td>
+                    <td class="ctr num">
+                      <span class="sub-val ${dragCls}" style="display:inline;font-size:12px;font-weight:800">${r.marginDragPts >= 0 ? '+' : ''}${r.marginDragPts.toFixed(2)} pt</span>
+                      <span class="sub-val">+$1/cs = +${fmtCompactUsd(r.plusOneDollarImpact)}</span>
+                    </td>
+                    <td class="ctr num">
+                      <strong>${r.profitPerLaborHr != null ? fmtUsd(r.profitPerLaborHr, 0) + '/hr' : '—'}</strong>
+                      <span class="sub-val">${r.laborHours > 0 ? r.laborHours.toFixed(1) + 'h' : '0 labor'}</span>
+                    </td>
+                  </tr>
+                `;
+              }).join('') : `<tr><td colspan="8" class="muted" style="text-align:center;padding:24px">${subView === 'drains' ? 'No money-losing or margin-dragging SKUs in this view!' : 'No products match your search.'}</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  const bandRows = [
+    { key: 'healthy', label: `Healthy (≥ ${yelTh}%)`, color: 'var(--green)', data: pm.bands.healthy },
+    { key: 'watch', label: `Watch (${redTh}–${yelTh}%)`, color: '#d97706', data: pm.bands.watch },
+    { key: 'low', label: `Under ${redTh}%`, color: 'var(--red)', data: pm.bands.low },
+    { key: 'negative', label: 'Below Cost (< 0%)', color: '#991b1b', data: pm.bands.negative },
+  ];
+
+  body.innerHTML = `
+    <!-- Profit Summary KPI Row -->
+    <div class="profits-kpi-grid">
+      <div class="pkpi-card ${marginToneCls}">
+        <span class="pkpi-label">Real Blended Margin ${helpDotHtml('realMargin')}</span>
+        <span class="pkpi-value">${fmtPct(pm.blendedMargin, 1)}</span>
+        <span class="pkpi-sub">
+          ${pm.hasAnyWhatIf && pm.whatIfMarginDeltaPts != null && Math.abs(pm.whatIfMarginDeltaPts) >= 0.05
+            ? `What-If: ${pm.whatIfMarginDeltaPts >= 0 ? '+' : ''}${pm.whatIfMarginDeltaPts.toFixed(1)} pts (was ${fmtPct(pm.baseBlendedMargin, 1)})`
+            : catalogAvg != null
+              ? `Catalog Avg ${fmtPct(catalogAvg, 1)} (${gapPts >= 0 ? '+' : ''}${gapPts.toFixed(1)} pt gap)`
+              : `${pm.orderCount} orders`}
+        </span>
+      </div>
+
+      <div class="pkpi-card ${pm.totalProfit < 0 ? 'pkpi-red' : 'pkpi-green'}">
+        <span class="pkpi-label">Total Gross Profit ${helpDotHtml('grossProfit')}</span>
+        <span class="pkpi-value">${fmtCompactUsd(pm.totalProfit, pm.totalProfit < 0)}</span>
+        <span class="pkpi-sub">
+          ${pm.hasAnyWhatIf && Math.abs(pm.whatIfProfitDelta) >= 1
+            ? `What-If impact: ${fmtSignedUsd(pm.whatIfProfitDelta, 0)}`
+            : pm.top10ProfitSharePct != null
+              ? `Top 10 SKUs = ${pm.top10ProfitSharePct.toFixed(0)}% of profit`
+              : `${pm.productRows.length} SKUs sold`}
+        </span>
+      </div>
+
+      <div class="pkpi-card">
+        <span class="pkpi-label">Total Revenue</span>
+        <span class="pkpi-value">${fmtCompactUsd(pm.totalRevenue)}</span>
+        <span class="pkpi-sub">
+          ${pm.hasPriceWhatIf && Math.abs(pm.whatIfRevenueDelta) >= 1
+            ? `Price sim: ${fmtSignedUsd(pm.whatIfRevenueDelta, 0)}`
+            : `${fmtQty(pm.totalCases)} cases · ${pm.orderCount} ${pm.includeOpen ? 'orders' : 'completed orders'}`}
+        </span>
+      </div>
+
+      <div class="pkpi-card">
+        <span class="pkpi-label">Total BOM COGS</span>
+        <span class="pkpi-value">${fmtCompactUsd(pm.totalCogs)}</span>
+        <span class="pkpi-sub">
+          ${model.hasWhatIf && Math.abs(pm.whatIfCogsDelta) >= 1
+            ? `Cost sim: ${fmtSignedUsd(pm.whatIfCogsDelta, 0)}`
+            : `Labor ${fmtCompactUsd(pm.totalLaborCost)}${laborShareOfCogs != null ? ` (${laborShareOfCogs.toFixed(0)}% of COGS)` : ''}`}
+        </span>
+      </div>
+
+      <div class="pkpi-card pkpi-indigo">
+        <span class="pkpi-label">Profit / Labor Hour ${helpDotHtml('profitPerHr')}</span>
+        <span class="pkpi-value">${pm.profitPerLaborHour != null ? fmtUsd(pm.profitPerLaborHour, 2) : '—'}</span>
+        <span class="pkpi-sub">${pm.totalLaborHours > 0 ? `${pm.totalLaborHours.toLocaleString('en-US', { maximumFractionDigits: 0 })} total labor hrs` : 'No labor hours logged'}</span>
+      </div>
+    </div>
+
+    ${buildProfitsLeversHtml(pm)}
+
+    <!-- Insights Row: Margin Band Revenue Mix + Monthly Trend | Top Money Makers vs Drains -->
+    <div class="profits-insights-grid">
+      <div class="card-box">
+        <div class="section-head" style="margin-bottom:4px">
+          <h3>Where Your Revenue &amp; Margin Live ${helpDotHtml('revenueMix')}</h3>
+          <span class="muted" style="font-size:11.5px">${pm.dateRange.minDate && pm.dateRange.maxDate ? `${pm.dateRange.minDate} → ${pm.dateRange.maxDate}` : ''}</span>
+        </div>
+        <div class="muted" style="font-size:12px">
+          <strong>${lowAndNegRevPct.toFixed(1)}%</strong> of revenue comes from Under-${redTh}% items${pm.losingSkuCount > 0 ? ` · <span style="color:var(--red);font-weight:700">${pm.losingSkuCount} ${pm.losingSkuCount === 1 ? 'SKU' : 'SKUs'} losing ${fmtUsd(Math.abs(pm.losingDollars), 0)}</span>` : ''}.
+        </div>
+        <div class="band-mix-bar" title="Share of revenue by product margin band">
+          <div class="bm-seg bm-healthy" style="width:${pm.bands.healthy.revSharePct.toFixed(1)}%"></div>
+          <div class="bm-seg bm-watch" style="width:${pm.bands.watch.revSharePct.toFixed(1)}%"></div>
+          <div class="bm-seg bm-low" style="width:${pm.bands.low.revSharePct.toFixed(1)}%"></div>
+          <div class="bm-seg bm-neg" style="width:${pm.bands.negative.revSharePct.toFixed(1)}%"></div>
+        </div>
+        <div class="band-mix-rows">
+          ${bandRows.map((b) => `
+            <div class="band-mix-item">
+              <div class="band-mix-head">
+                <span class="band-mix-lbl"><i class="band-mix-dot" style="background:${b.color}"></i>${esc(b.label)}</span>
+                <span class="muted">${b.data.skuCount} ${b.data.skuCount === 1 ? 'SKU' : 'SKUs'}</span>
+              </div>
+              <div class="band-mix-nums">
+                <strong>${b.data.revSharePct.toFixed(1)}% rev</strong>
+                <span>${fmtCompactUsd(b.data.revenue)}</span>
+              </div>
+              <div class="band-mix-sub">Profit: <strong style="color:${b.data.profit < 0 ? 'var(--red)' : 'var(--fg-secondary)'}">${fmtSignedUsd(b.data.profit, 0)}</strong> · ${fmtQty(b.data.cases)} cs</div>
+            </div>
+          `).join('')}
+        </div>
+        ${buildMonthlyProfitSvg(pm.monthlySeries)}
+      </div>
+
+      <div class="card-box">
+        <div class="leader-split">
+          <div class="leader-col leader-col-green">
+            <h4><span>Top Money Makers</span><span>Profit $</span></h4>
+            <div class="leader-list">
+              ${pm.topProfitGenerators.length ? pm.topProfitGenerators.map((r) => `
+                <button type="button" class="leader-row" data-fg-id="${r.fgId}">
+                  <div class="leader-top">
+                    <span class="leader-name" title="${esc(r.name)}">${esc(r.name)}</span>
+                    <span class="leader-val" style="color:var(--green)">${fmtSignedUsd(r.profit, 0)}</span>
+                  </div>
+                  <div class="leader-sub">
+                    <span>${fmtQty(r.casesSold)} cs · ${fmtPct(r.margin, 1)}</span>
+                    <span>${r.profitSharePct != null ? r.profitSharePct.toFixed(1) + '% share' : ''}</span>
+                  </div>
+                </button>
+              `).join('') : '<div class="muted" style="font-size:12px">No positive-profit SKUs in this window.</div>'}
+            </div>
+          </div>
+
+          <div class="leader-col leader-col-red">
+            <h4><span>Biggest Drains / Drag ${helpDotHtml('biggestDrains')}</span><span>Impact</span></h4>
+            <div class="leader-list">
+              ${pm.topMarginDrags.length ? pm.topMarginDrags.map((r) => `
+                <button type="button" class="leader-row" data-fg-id="${r.fgId}">
+                  <div class="leader-top">
+                    <span class="leader-name" title="${esc(r.name)}">${esc(r.name)}</span>
+                    <span class="leader-val" style="color:var(--red)">${r.profit < 0 ? fmtSignedUsd(r.profit, 0) : `${r.marginDragPts.toFixed(1)} pt`}</span>
+                  </div>
+                  <div class="leader-sub">
+                    <span>${fmtQty(r.casesSold)} cs · ${fmtPct(r.margin, 1)}</span>
+                    <span>+$1/cs = +${fmtCompactUsd(r.plusOneDollarImpact)}</span>
+                  </div>
+                </button>
+              `).join('') : `<div class="muted" style="font-size:12px">No under-${redTh}% margin drags in this window!</div>`}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Table Toolbar & Sub-view Switcher -->
+    <div class="profits-table-toolbar">
+      <div class="filter-pills" id="profitSubViewPills">
+        <button type="button" class="fpill ${subView === 'products' ? 'active' : ''}" data-psub="products">By Product (${pm.productRows.length})</button>
+        <button type="button" class="fpill ${subView === 'customers' ? 'active' : ''}" data-psub="customers">By Customer (${pm.customerRows.length})</button>
+        <button type="button" class="fpill fpill-red ${subView === 'drains' ? 'active' : ''}" data-psub="drains">Money Losers &amp; Drags</button>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;justify-content:flex-end">
+        <div class="search-wrap" style="max-width:270px;min-width:180px">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="search" id="profitsSearch" class="search-input" placeholder="Search product, SKU, customer…" value="${esc(profitsSearchQuery)}" autocomplete="off" />
+        </div>
+        ${prefs.editUnlocked ? `
+          <button type="button" class="btn-sm btn-outline" id="btnExportProfitsCsv" title="Download Excel-ready Profits CSV">CSV</button>
+        ` : ''}
+      </div>
+    </div>
+
+    <div class="table-meta-bar">
+      <span>${esc(countNote)}</span>
+      <span>${pm.fallbackPriceLines > 0 ? `Note: ${pm.fallbackPriceLines} order lines used catalog price fallback` : 'Actual billed order prices vs current BOM cost'}</span>
+    </div>
+
+    ${tableHtml}
+  `;
+}
+
+/* ==========================================================================
    TAB 2: STANDARD COST AUDIT & SYNC
    ========================================================================== */
 
@@ -1418,15 +2402,25 @@ function renderWhatIfTab() {
 
   const sumLine = document.getElementById('simSummaryLine');
   const tbody = document.getElementById('whatIfImpactTbody');
+  const thProf = document.getElementById('thWhatIfProfitImpact');
+  const showProfitCol = Boolean(profitsModel?.hasFilteredSales);
+  if (thProf) {
+    thProf.hidden = !showProfitCol;
+    thProf.textContent = `${periodShortLabel(profitsModel?.period || '12m')} Profit Δ`;
+  }
 
   if (!impacted.length) {
     sumLine.textContent = 'No simulated overrides active yet.';
-    tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px;">Adjust Labor rates or any Raw Material cost above to preview live BOM cascades across all active Finished Goods.</td></tr>';
+    tbody.innerHTML = `<tr><td colspan="${showProfitCol ? 8 : 7}" class="muted" style="text-align:center;padding:24px;">Adjust Labor rates or any Raw Material cost above to preview live BOM cascades across all active Finished Goods.</td></tr>`;
     return;
   }
 
   const droppedUnder30 = impacted.filter((f) => f.basePrice > 0 && f.marginTrue >= state.settings.redThreshold && f.marginEffective < state.settings.redThreshold).length;
-  sumLine.textContent = `${impacted.length} FGs impacted · ${droppedUnder30} newly pushed under ${state.settings.redThreshold}% margin`;
+  const realImpactText =
+    showProfitCol && Math.abs(profitsModel.whatIfProfitDelta) >= 1
+      ? ` · Real ${periodShortLabel(profitsModel.period)} Profit: ${fmtSignedUsd(profitsModel.whatIfProfitDelta, 0)} (${profitsModel.whatIfMarginDeltaPts >= 0 ? '+' : ''}${(profitsModel.whatIfMarginDeltaPts || 0).toFixed(1)} pt)`
+      : '';
+  sumLine.textContent = `${impacted.length} FGs impacted · ${droppedUnder30} newly pushed under ${state.settings.redThreshold}% margin${realImpactText}`;
 
   tbody.innerHTML = impacted.map((f) => {
     const refPrice = f.effectivePrice;
@@ -1434,6 +2428,7 @@ function renderWhatIfTab() {
     const simMargin = marginPct(refPrice, f.whatIfUnit);
     const holdPrice = baseMargin != null && baseMargin > 0 ? priceForMargin(f.whatIfUnit, baseMargin) : null;
     const mShift = baseMargin != null && simMargin != null ? simMargin - baseMargin : null;
+    const pRow = showProfitCol ? profitsModel.productById.get(f.id) : null;
     return `
       <tr class="clickable" data-fg-id="${f.id}">
         <td><strong>${esc(f.name)}</strong> ${f.sku ? `<span class="sku-tag">${esc(f.sku)}</span>` : ''}</td>
@@ -1443,6 +2438,7 @@ function renderWhatIfTab() {
         <td class="num"><span class="${f.whatIfDelta > 0 ? 'sub-val up' : 'sub-val down'}">${fmtSignedUsd(f.whatIfDelta)}</span></td>
         <td class="num">${simMargin != null ? `${fmtPct(baseMargin)} → <strong>${fmtPct(simMargin)}</strong> (${mShift >= 0 ? '+' : ''}${mShift.toFixed(1)}pt)` : '—'}</td>
         <td class="num">${holdPrice != null ? fmtUsd(holdPrice) : '—'}</td>
+        ${showProfitCol ? `<td class="num">${pRow ? `<span class="${pRow.whatIfProfitDelta < 0 ? 'sub-val up' : 'sub-val down'}" style="display:inline;font-size:12.5px;font-weight:800">${fmtSignedUsd(pRow.whatIfProfitDelta, 0)}</span>` : '<span class="muted">0 sold</span>'}</td>` : ''}
       </tr>
     `;
   }).join('');
@@ -1861,6 +2857,29 @@ function renderDrawer(fgId) {
         </div>` : ''}
     </div>
 
+    ${(() => {
+      const pr = profitsModel?.hasFilteredSales ? profitsModel.productById.get(f.id) : null;
+      if (!pr) return '';
+      return `
+        <div class="drawer-card">
+          <h4>
+            <span>Sales &amp; Profit (${periodShortLabel(profitsModel.period)}${profitsModel.includeOpen ? ' · Incl. Open' : ''})</span>
+            <span>${pr.orderCount} ${pr.orderCount === 1 ? 'Order' : 'Orders'}</span>
+          </h4>
+          <div class="stat-row">
+            <div class="stat-mini"><span>Cases Sold</span><strong>${fmtQty(pr.casesSold)}</strong></div>
+            <div class="stat-mini"><span>Revenue</span><strong>${fmtCompactUsd(pr.revenue)}</strong></div>
+            <div class="stat-mini"><span>Gross Profit</span><strong style="color:${pr.profit < 0 ? 'var(--red)' : 'var(--green)'}">${fmtSignedUsd(pr.profit, 0)}</strong></div>
+            <div class="stat-mini"><span>Real Margin</span><strong>${fmtPct(pr.margin, 1)}</strong></div>
+          </div>
+          ${pr.accountBreakdown.length > 1 ? `
+            <div class="sub-val" style="margin-top:8px;white-space:normal;line-height:1.5">
+              By Account: ${pr.accountBreakdown.map((ab) => `${esc(ab.accountShort)} ${fmtQty(ab.cases)} cs (${fmtSignedUsd(ab.profit, 0)} · ${fmtPct(ab.margin, 0)})`).join(' · ')}
+            </div>` : ''}
+        </div>
+      `;
+    })()}
+
     <!-- Section 3: Multi-Level BOM Explorer -->
     ${tree && tree.children.length ? `
       <div class="drawer-card">
@@ -1891,6 +2910,8 @@ function openBridgeModal() {
   const statusBadge = bridge.connected
     ? `<span class="flag-pill fp-green">Connected (v${esc(bridge.extensionVersion)})</span>`
     : `<span class="flag-pill fp-amber">Not Detected on This Browser</span>`;
+  const salesCount = (state.salesOrders || []).length;
+  const needsExtUpgrade = bridge.connected && !isBridgeVersionAtLeast(bridge.extensionVersion, 2, 2);
 
   body.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
@@ -1898,11 +2919,17 @@ function openBridgeModal() {
       ${statusBadge}
     </div>
     <p class="muted" style="margin-top:0">
-      Pulls live inventory prices, standard costs, formulas, Price Tiers, and new Customer Orders from your logged-in Wherefour tab.
+      Pulls live inventory prices, standard costs, formulas, Price Tiers, and Sales Orders from your logged-in Wherefour tab.
       <strong>Read-only:</strong> this tool never writes to or modifies Wherefour.
     </p>
+    ${needsExtUpgrade ? `
+      <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:9px;padding:8px 11px;font-size:12px;margin-bottom:10px">
+        Extension v${esc(bridge.extensionVersion)} detected &mdash; reload the unpacked extension in <code>chrome://extensions</code> to activate <strong>v2.2.0</strong> full Sales Order Sync (with US Foods quantities &amp; billed prices).
+      </div>` : ''}
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0">
       <button type="button" class="btn-primary" id="btnModalQuickRefresh" ${bridge.connected ? '' : 'disabled'}>&#9889; Quick Sync (~10s · Prices, Costs, Tiers &amp; Orders)</button>
+      <button type="button" class="btn-outline" id="btnModalPullSales" ${bridge.connected && !needsExtUpgrade ? '' : 'disabled'}>&#8635; ${salesCount > 0 ? `Sync New Sales Orders (${salesCount} cached)` : 'Sync 12-Month Sales Orders (~15s)'}</button>
+      ${salesCount > 0 ? `<button type="button" class="btn-outline" id="btnModalBackfillSales" ${bridge.connected && !needsExtUpgrade ? '' : 'disabled'}>Re-sync Full 12M Sales</button>` : ''}
       <button type="button" class="btn-outline" id="btnModalPullLive" ${bridge.connected ? '' : 'disabled'}>Full Pull (~25s · Incl. All BOMs &amp; WO Avg)</button>
       <button type="button" class="btn-outline" id="btnModalCheckSession" ${bridge.connected ? '' : 'disabled'}>Check Wherefour Login</button>
     </div>
@@ -1913,7 +2940,12 @@ function openBridgeModal() {
         Import Snapshot JSON
         <input type="file" id="fileModalImport" accept=".json,application/json" hidden />
       </label>
-      <button type="button" class="btn-outline" id="btnModalExportCsv">Export All-Accounts Margins CSV</button>
+      <label class="btn-outline file-btn">
+        Import Wherefour Orders CSV
+        <input type="file" id="fileModalSalesCsv" accept=".csv,text/csv" hidden />
+      </label>
+      <button type="button" class="btn-outline" id="btnModalExportCsv">Export Margins CSV</button>
+      ${salesCount > 0 ? `<button type="button" class="btn-outline" id="btnModalExportProfitsCsv">Export Profits CSV</button>` : ''}
     </div>
   `;
   document.getElementById('bridgeModal').hidden = false;
@@ -2011,6 +3043,64 @@ function openPinModal() {
    ACTIONS: LIVE READ-ONLY PULL & IMPORT
    ========================================================================== */
 
+async function runSalesSync(fullBackfill = false) {
+  if (!requireEditUnlocked()) return;
+  if (!bridge.connected) {
+    openBridgeModal();
+    return;
+  }
+  if (!isBridgeVersionAtLeast(bridge.extensionVersion, 2, 2)) {
+    toast('Reload the Wherefour Bridge extension in chrome://extensions to enable v2.2.0 Sales Sync.', 'red');
+    openBridgeModal();
+    return;
+  }
+  try {
+    handleBridgeProgress({
+      current: 2,
+      total: 100,
+      message: fullBackfill || !state.catalog.salesSyncedOrderId
+        ? 'Syncing 12-month Wherefour Sales Orders (incl. US Foods)…'
+        : 'Checking new & open Wherefour Sales Orders…',
+    });
+    const raw = await bridge.pullSalesOrders({
+      salesSyncedOrderId: fullBackfill ? null : (state.catalog.salesSyncedOrderId || null),
+      openOrderIds: fullBackfill ? [] : getOpenOrderIds(),
+      monthsBack: 12,
+      fullBackfill,
+    });
+    if (Array.isArray(raw.sales_orders)) {
+      state.salesOrders = mergeSalesOrders(fullBackfill ? [] : state.salesOrders, raw.sales_orders);
+    }
+    if (raw.sales_synced_order_id) {
+      state.catalog.salesSyncedOrderId = Math.max(
+        Number(state.catalog.salesSyncedOrderId) || 0,
+        Number(raw.sales_synced_order_id) || 0
+      ) || null;
+    }
+    if (raw.last_order_id) {
+      state.catalog.lastOrderId = Math.max(Number(state.catalog.lastOrderId) || 0, Number(raw.last_order_id) || 0) || null;
+    }
+    if (Array.isArray(raw.recent_order_items) && raw.recent_order_items.length) {
+      const synced = syncAccountsFromWherefourTiers(
+        state.catalog,
+        state.accounts,
+        state.accountPrices,
+        state.accountCatalogs,
+        raw.recent_order_items
+      );
+      state.accounts = synced.accounts;
+      state.accountPrices = synced.accountPrices;
+      state.accountCatalogs = synced.accountCatalogs;
+    }
+    commitSharedChange(true);
+    toast(`Sales Sync complete — ${(state.salesOrders || []).length} orders loaded!`, 'green');
+  } catch (err) {
+    toast('Sales Sync failed: ' + err.message, 'red');
+  } finally {
+    handleBridgeProgress({ done: true });
+  }
+}
+
 async function runQuickRefresh() {
   if (!requireEditUnlocked()) return;
   if (!bridge.connected) {
@@ -2022,10 +3112,13 @@ async function runQuickRefresh() {
     return runLivePull();
   }
   try {
-    handleBridgeProgress({ current: 2, total: 100, message: 'Quick Sync: refreshing prices, standard costs, Price Tiers & new orders…' });
-    const raw = await bridge.quickRefresh(existingIds, state.catalog.lastOrderId || null);
+    handleBridgeProgress({ current: 2, total: 100, message: 'Quick Sync: refreshing prices, standard costs, Price Tiers & orders…' });
+    const raw = await bridge.quickRefresh(existingIds, {
+      salesSyncedOrderId: state.catalog.salesSyncedOrderId || null,
+      openOrderIds: getOpenOrderIds(),
+    });
     const merged = mergeQuickRefresh(state.catalog, raw);
-    applyCatalogUpdate(merged, 'Quick Sync from Wherefour', raw.recent_order_items || []);
+    applyCatalogUpdate(merged, 'Quick Sync from Wherefour', raw.recent_order_items || [], raw.sales_orders || null);
     toast('Quick Sync complete — prices, costs, Price Tiers & orders refreshed!', 'green');
   } catch (err) {
     toast('Quick Sync failed: ' + err.message, 'red');
@@ -2042,7 +3135,10 @@ async function runLivePull() {
   }
   try {
     handleBridgeProgress({ current: 1, total: 100, message: 'Full Pull (5x concurrent): connecting to Wherefour…' });
-    const raw = await bridge.pullSnapshot(state.catalog.lastOrderId || null);
+    const raw = await bridge.pullSnapshot({
+      salesSyncedOrderId: state.catalog.salesSyncedOrderId || null,
+      openOrderIds: getOpenOrderIds(),
+    });
     applyImportedSnapshot(raw, 'Live Wherefour Full Pull');
     toast('Full Wherefour pull imported & recalculated!', 'green');
   } catch (err) {
@@ -2052,11 +3148,19 @@ async function runLivePull() {
   }
 }
 
-function applyCatalogUpdate(newCatalog, label, recentOrderItems = []) {
+function applyCatalogUpdate(newCatalog, label, recentOrderItems = [], incomingSalesOrders = null) {
   const prevLastOrd = Number(state.catalog?.lastOrderId) || 0;
   const nextLastOrd = Number(newCatalog.lastOrderId) || 0;
   newCatalog.lastOrderId = Math.max(prevLastOrd, nextLastOrd) || null;
+
+  const prevSalesOrd = Number(state.catalog?.salesSyncedOrderId) || 0;
+  const nextSalesOrd = Number(newCatalog.salesSyncedOrderId) || 0;
+  newCatalog.salesSyncedOrderId = Math.max(prevSalesOrd, nextSalesOrd) || null;
   state.catalog = newCatalog;
+
+  if (Array.isArray(incomingSalesOrders)) {
+    state.salesOrders = mergeSalesOrders(state.salesOrders || [], incomingSalesOrders);
+  }
 
   // Auto-sync all Wherefour Price Tiers, Customer tier attachments & incremental Customer Orders
   const synced = syncAccountsFromWherefourTiers(
@@ -2078,7 +3182,34 @@ function applyCatalogUpdate(newCatalog, label, recentOrderItems = []) {
 }
 
 function applyImportedSnapshot(raw, label = 'Imported Wherefour Snapshot') {
-  applyCatalogUpdate(normalizeCatalog(raw), label, raw?.recent_order_items || []);
+  applyCatalogUpdate(
+    normalizeCatalog(raw),
+    label,
+    raw?.recent_order_items || [],
+    Array.isArray(raw?.sales_orders) ? raw.sales_orders : null
+  );
+}
+
+function handleSalesCsvImport(file) {
+  if (!file) return;
+  if (!requireEditUnlocked()) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const res = parseWherefourOrdersCsv(String(reader.result || ''), state.catalog);
+      if (!res.orders.length) {
+        toast('No matching Finished Good lines found in that CSV.', 'red');
+        return;
+      }
+      state.salesOrders = mergeSalesOrders(state.salesOrders || [], res.orders);
+      commitSharedChange(true);
+      document.getElementById('bridgeModal').hidden = true;
+      toast(`Imported ${res.orders.length} orders (${res.matchedLines} FG lines)!`, 'green');
+    } catch (err) {
+      toast('CSV import failed: ' + err.message, 'red');
+    }
+  };
+  reader.readAsText(file);
 }
 
 function toggleIgnoreItem(invId) {
@@ -2133,6 +3264,7 @@ function handleFileImport(file) {
         const imported = createInitialStateFromSeed(parsed);
         state = {
           ...imported,
+          salesOrders: imported.salesOrders.length ? imported.salesOrders : (state.salesOrders || []),
           notes: { ...(state.notes || {}), ...(imported.notes || {}) },
         };
         commitSharedChange(true);
@@ -2176,7 +3308,11 @@ function bindEvents() {
       if (prefs.activeTab === 'audit' || prefs.activeTab === 'history') {
         prefs.activeTab = 'margins';
       }
+      if (!isAccountVisibleInCurrentMode(prefs.accountView)) {
+        prefs.accountView = 'all';
+      }
       saveLocalPrefs(prefs);
+      recompute();
       renderAll();
       toast('Locked back into View-only mode.');
     } else {
@@ -2208,17 +3344,319 @@ function bindEvents() {
       prefs.marginFilter = prefs.marginFilter === act ? 'all' : act;
     }
     saveLocalPrefs(prefs);
+    recompute();
     renderAll();
   });
 
-  // Account bar clicks
+  // Account bar clicks (Margins)
   document.getElementById('accountPills').addEventListener('click', (e) => {
     const btn = e.target.closest('.acct-pill');
     if (!btn) return;
     prefs.accountView = btn.dataset.acct;
     saveLocalPrefs(prefs);
+    recompute();
     renderKpis();
     renderMarginsTab();
+  });
+
+  // Profits Tab controls & delegated events
+  document.getElementById('profitsAccountPills')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.acct-pill[data-pacct]');
+    if (!btn) return;
+    prefs.accountView = btn.dataset.pacct;
+    saveLocalPrefs(prefs);
+    recompute();
+    renderKpis();
+    renderProfitsTab();
+  });
+
+  document.getElementById('profitPeriodPills')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.fpill[data-pperiod]');
+    if (!btn) return;
+    prefs.profitPeriod = btn.dataset.pperiod;
+    saveLocalPrefs(prefs);
+    recompute();
+    renderKpis();
+    renderProfitsTab();
+  });
+
+  document.getElementById('btnToggleOpenOrders')?.addEventListener('click', () => {
+    prefs.profitIncludeOpen = !prefs.profitIncludeOpen;
+    saveLocalPrefs(prefs);
+    recompute();
+    renderKpis();
+    renderProfitsTab();
+  });
+
+  document.getElementById('btnToggleProfitsGuide')?.addEventListener('click', () => {
+    showProfitsGuide = !showProfitsGuide;
+    renderProfitsGuide();
+  });
+
+  document.getElementById('profitsGuidePanel')?.addEventListener('click', (e) => {
+    if (e.target.id === 'btnCloseProfitsGuide') {
+      showProfitsGuide = false;
+      renderProfitsGuide();
+    }
+  });
+
+  // Clean hover & tap tooltips for any ? help badge
+  document.addEventListener('mouseover', (e) => {
+    const dot = e.target.closest('.help-dot[data-tip]');
+    if (dot) showMetricTip(dot.dataset.tip, dot);
+  });
+  document.addEventListener('mouseout', (e) => {
+    const dot = e.target.closest('.help-dot[data-tip]');
+    if (dot && !dot.contains(e.relatedTarget)) hideMetricTip();
+  });
+  document.addEventListener('focusin', (e) => {
+    const dot = e.target.closest('.help-dot[data-tip]');
+    if (dot) showMetricTip(dot.dataset.tip, dot);
+  });
+  document.addEventListener('focusout', (e) => {
+    if (e.target.closest('.help-dot[data-tip]')) hideMetricTip();
+  });
+  document.addEventListener('click', (e) => {
+    const dot = e.target.closest('.help-dot[data-tip]');
+    if (dot) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (activeMetricTipKey === dot.dataset.tip && activeMetricTipAnchor === dot) hideMetricTip();
+      else showMetricTip(dot.dataset.tip, dot);
+      return;
+    }
+    if (activeMetricTipKey) hideMetricTip();
+  }, true);
+  window.addEventListener('scroll', hideMetricTip, { passive: true });
+
+  document.getElementById('btnSyncSalesTab')?.addEventListener('click', () => runSalesSync(false));
+
+  const profitsBody = document.getElementById('profitsBody');
+  profitsBody?.addEventListener('click', (e) => {
+    const subBtn = e.target.closest('.fpill[data-psub]');
+    if (subBtn) {
+      prefs.profitSubView = subBtn.dataset.psub;
+      saveLocalPrefs(prefs);
+      renderProfitsTab();
+      return;
+    }
+
+    // High-Impact Levers: toggle, reset, presets, price & cost steppers
+    if (e.target.id === 'btnToggleLevers') {
+      showProfitsLevers = !showProfitsLevers;
+      renderProfitsTab();
+      return;
+    }
+    if (e.target.id === 'btnLeversReset') {
+      whatIfCosts = {};
+      whatIfPriceDeltas = {};
+      recompute();
+      renderAll();
+      toast('Reset all simulated price & cost levers.');
+      return;
+    }
+    const presetBtn = e.target.closest('[data-lever-preset]');
+    if (presetBtn && profitsModel?.hasFilteredSales) {
+      const kind = presetBtn.dataset.leverPreset;
+      const pm = profitsModel;
+      if (kind === 'fix_losers') {
+        whatIfPriceDeltas = {};
+        for (const r of pm.productRows) {
+          if (r.baseProfit < -0.01 && r.unitCost > r.baseAvgBilledPrice) {
+            whatIfPriceDeltas[r.fgId] = roundTo(r.unitCost - r.baseAvgBilledPrice, 2);
+          }
+        }
+        toast('Simulated break-even pricing on money-losing SKUs.');
+      } else if (kind === 'lift_floor') {
+        whatIfPriceDeltas = {};
+        for (const r of pm.productRows) {
+          if (r.liftToFloorDelta >= 0.01) {
+            whatIfPriceDeltas[r.fgId] = r.liftToFloorDelta;
+          }
+        }
+        toast(`Simulated lifting under-${state.settings.redThreshold}% SKUs to ${state.settings.redThreshold}% floor.`);
+      } else if (kind === 'top5_plus1') {
+        whatIfPriceDeltas = {};
+        for (const r of (pm.topMarginDrags || []).slice(0, 5)) {
+          whatIfPriceDeltas[r.fgId] = 1.0;
+        }
+        toast('Simulated +$1.00/case on Top 5 Margin Drags.');
+      } else if (kind === 'all_plus5pct') {
+        whatIfPriceDeltas = {};
+        for (const r of pm.productRows) {
+          if (r.baseAvgBilledPrice > 0) {
+            whatIfPriceDeltas[r.fgId] = roundTo(r.baseAvgBilledPrice * 0.05, 2);
+          }
+        }
+        toast('Simulated +5% price increase across all sold SKUs.');
+      } else if (kind === 'top5_inputs_minus5') {
+        for (const rm of (pm.topInputLevers || []).slice(0, 5)) {
+          whatIfCosts[rm.id] = roundTo(rm.stdCost * 0.95, rm.stdCost < 0.1 ? 4 : 2);
+        }
+        toast('Simulated −5% cost savings on Top 5 raw material / packaging spend items.');
+      }
+      recompute();
+      renderAll();
+      return;
+    }
+
+    const pStepBtn = e.target.closest('[data-lever-pstep]');
+    if (pStepBtn) {
+      const [idStr, deltaStr] = pStepBtn.dataset.leverPstep.split(':');
+      const fgId = Number(idStr);
+      const step = Number(deltaStr);
+      const next = roundTo((Number(whatIfPriceDeltas[fgId]) || 0) + step, 2);
+      if (Math.abs(next) < 0.005) delete whatIfPriceDeltas[fgId];
+      else whatIfPriceDeltas[fgId] = next;
+      recompute();
+      renderAll();
+      return;
+    }
+
+    const pFloorBtn = e.target.closest('[data-lever-pfloor]');
+    if (pFloorBtn) {
+      const fgId = Number(pFloorBtn.dataset.leverPfloor);
+      const r = profitsModel?.productById?.get(fgId);
+      if (r && r.priceToFloor != null) {
+        const delta = roundTo(r.priceToFloor - r.baseAvgBilledPrice, 2);
+        if (Math.abs(delta) < 0.005) delete whatIfPriceDeltas[fgId];
+        else whatIfPriceDeltas[fgId] = delta;
+        recompute();
+        renderAll();
+      }
+      return;
+    }
+
+    const cStepBtn = e.target.closest('[data-lever-cstep]');
+    if (cStepBtn) {
+      const [idStr, deltaStr] = cStepBtn.dataset.leverCstep.split(':');
+      const id = Number(idStr);
+      const step = Number(deltaStr);
+      const orig = state.catalog.items[id]?.stdCost ?? 0;
+      const cur = whatIfCosts[id] ?? orig;
+      const next = Math.max(0, roundTo(cur + step, 2));
+      if (Math.abs(next - orig) < 0.005) delete whatIfCosts[id];
+      else whatIfCosts[id] = next;
+      recompute();
+      renderAll();
+      return;
+    }
+
+    const cPctBtn = e.target.closest('[data-lever-cpct]');
+    if (cPctBtn) {
+      const [idStr, pctStr] = cPctBtn.dataset.leverCpct.split(':');
+      const id = Number(idStr);
+      const pct = Number(pctStr);
+      const orig = state.catalog.items[id]?.stdCost ?? 0;
+      const cur = whatIfCosts[id] ?? orig;
+      const dec = orig < 0.1 ? 4 : 2;
+      const next = Math.max(0, roundTo(cur * (1 + pct / 100), dec));
+      if (Math.abs(next - orig) < 0.0005) delete whatIfCosts[id];
+      else whatIfCosts[id] = next;
+      recompute();
+      renderAll();
+      return;
+    }
+    const th = e.target.closest('th.sortable[data-psort]');
+    if (th) {
+      const s = th.dataset.psort;
+      if (prefs.profitSortBy === s) {
+        prefs.profitSortDir = prefs.profitSortDir === 'desc' ? 'asc' : 'desc';
+      } else {
+        prefs.profitSortBy = s;
+        prefs.profitSortDir = s === 'name' ? 'asc' : 'desc';
+      }
+      saveLocalPrefs(prefs);
+      renderProfitsTab();
+      return;
+    }
+    const leaderBtn = e.target.closest('.leader-row[data-fg-id]');
+    if (leaderBtn) {
+      openDrawer(Number(leaderBtn.dataset.fgId));
+      return;
+    }
+    const custRow = e.target.closest('tr[data-profit-cust]');
+    if (custRow) {
+      prefs.accountView = custRow.dataset.profitCust;
+      prefs.profitSubView = 'products';
+      saveLocalPrefs(prefs);
+      recompute();
+      renderKpis();
+      renderProfitsTab();
+      return;
+    }
+    if (e.target.id === 'btnProfitsSyncNow') {
+      runSalesSync(false);
+    } else if (e.target.id === 'btnProfitsEnableOpen') {
+      prefs.profitIncludeOpen = true;
+      saveLocalPrefs(prefs);
+      recompute();
+      renderKpis();
+      renderProfitsTab();
+    } else if (e.target.id === 'btnProfitsShowAllTime') {
+      prefs.profitPeriod = 'all';
+      saveLocalPrefs(prefs);
+      recompute();
+      renderKpis();
+      renderProfitsTab();
+    } else if (e.target.id === 'btnProfitsShowAllAccts') {
+      prefs.accountView = 'all';
+      saveLocalPrefs(prefs);
+      recompute();
+      renderKpis();
+      renderProfitsTab();
+    } else if (e.target.id === 'btnExportProfitsCsv') {
+      exportProfitsCsv(profitsModel, prefs.profitSubView === 'customers' ? 'customers' : 'products');
+      toast('Downloaded profits CSV.', 'green');
+    }
+  });
+
+  profitsBody?.addEventListener('input', (e) => {
+    if (e.target.id === 'profitsSearch' || e.target.id === 'leverPriceSearch' || e.target.id === 'leverInputSearch') {
+      const targetId = e.target.id;
+      const pos = e.target.selectionStart;
+      if (targetId === 'profitsSearch') profitsSearchQuery = e.target.value;
+      else if (targetId === 'leverPriceSearch') leverPriceSearch = e.target.value;
+      else if (targetId === 'leverInputSearch') leverInputSearch = e.target.value;
+      renderProfitsTab();
+      const nextInp = document.getElementById(targetId);
+      if (nextInp) {
+        nextInp.focus();
+        try { nextInp.setSelectionRange(pos, pos); } catch {}
+      }
+    }
+  });
+
+  profitsBody?.addEventListener('change', (e) => {
+    if (e.target.id === 'fileProfitsCsvImport') {
+      handleSalesCsvImport(e.target.files?.[0]);
+      e.target.value = '';
+      return;
+    }
+    const priceInp = e.target.closest('input[data-lever-price]');
+    if (priceInp) {
+      const fgId = Number(priceInp.dataset.leverPrice);
+      const val = Number(priceInp.value);
+      const r = profitsModel?.productById?.get(fgId);
+      if (r && Number.isFinite(val) && val >= 0) {
+        const delta = roundTo(val - r.baseAvgBilledPrice, 2);
+        if (Math.abs(delta) < 0.005) delete whatIfPriceDeltas[fgId];
+        else whatIfPriceDeltas[fgId] = delta;
+        recompute();
+        renderAll();
+      }
+      return;
+    }
+    const costInp = e.target.closest('input[data-lever-cost]');
+    if (costInp) {
+      const id = Number(costInp.dataset.leverCost);
+      const val = Number(costInp.value);
+      const orig = state.catalog.items[id]?.stdCost ?? 0;
+      if (!Number.isFinite(val) || Math.abs(val - orig) < 0.0001) delete whatIfCosts[id];
+      else whatIfCosts[id] = Math.max(0, val);
+      recompute();
+      renderAll();
+    }
   });
 
   // Margins toolbar
@@ -2414,14 +3852,15 @@ function bindEvents() {
 
   const resetWhatIf = () => {
     whatIfCosts = {};
+    whatIfPriceDeltas = {};
     recompute();
     renderAll();
     toast('What-If simulation reset.');
   };
   document.getElementById('btnSimResetAll').addEventListener('click', resetWhatIf);
   document.getElementById('btnResetWhatIf').addEventListener('click', resetWhatIf);
-  document.getElementById('btnJumpWhatIf').addEventListener('click', () => {
-    prefs.activeTab = 'whatif';
+  document.getElementById('btnJumpWhatIf').addEventListener('click', (e) => {
+    prefs.activeTab = e.currentTarget?.dataset?.jumpTarget || 'whatif';
     saveLocalPrefs(prefs);
     renderAll();
   });
@@ -2457,6 +3896,12 @@ function bindEvents() {
     if (e.target.id === 'btnModalQuickRefresh') {
       document.getElementById('bridgeModal').hidden = true;
       runQuickRefresh();
+    } else if (e.target.id === 'btnModalPullSales') {
+      document.getElementById('bridgeModal').hidden = true;
+      runSalesSync(false);
+    } else if (e.target.id === 'btnModalBackfillSales') {
+      document.getElementById('bridgeModal').hidden = true;
+      runSalesSync(true);
     } else if (e.target.id === 'btnModalPullLive') {
       document.getElementById('bridgeModal').hidden = true;
       runLivePull();
@@ -2471,11 +3916,17 @@ function bindEvents() {
     } else if (e.target.id === 'btnModalExportCsv') {
       exportMarginsCsv(model, 'all');
       toast('Exported All-Accounts Margins CSV.', 'green');
+    } else if (e.target.id === 'btnModalExportProfitsCsv') {
+      exportProfitsCsv(profitsModel, 'products');
+      toast('Exported Product Profits CSV.', 'green');
     }
   });
   document.getElementById('bridgeModalBody').addEventListener('change', (e) => {
     if (e.target.id === 'fileModalImport') {
       handleFileImport(e.target.files?.[0]);
+      e.target.value = '';
+    } else if (e.target.id === 'fileModalSalesCsv') {
+      handleSalesCsvImport(e.target.files?.[0]);
       e.target.value = '';
     }
   });
@@ -2541,6 +3992,7 @@ function bindEvents() {
       prefs.editUnlocked = true;
       saveLocalPrefs(prefs);
       document.getElementById('pinModal').hidden = true;
+      recompute();
       renderAll();
       toast('Admin mode unlocked!', 'green');
     } else {
@@ -2548,9 +4000,11 @@ function bindEvents() {
     }
   });
 
-  // Escape closes drawer or open modals
+  // Escape closes drawer, tooltips, or open modals
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    hideMetricTip();
+    hideCostPopover();
     document.querySelectorAll('.modal-backdrop').forEach((m) => { m.hidden = true; });
     if (openDrawerFgId != null) closeDrawer();
   });

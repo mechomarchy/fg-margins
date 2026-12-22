@@ -326,6 +326,29 @@ function parsePriceTierPage(html, tierId) {
   return { id: Number(tierId), name, active, maxPage: getMaxPage(doc), items };
 }
 
+function normalizeWfDate(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s === '--' || s === '-') return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (!m) return '';
+  const mm = m[1].padStart(2, '0');
+  const dd = m[2].padStart(2, '0');
+  const yr = m[3].length === 2 ? `20${m[3]}` : m[3];
+  return `${yr}-${mm}-${dd}`;
+}
+
+function normalizeOrderStatus(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return 'unknown';
+  if (s.includes('cancel')) return 'canceled';
+  if (s.includes('archiv')) return 'archived';
+  if (s.includes('complet') || s.includes('ship') || s.includes('deliver') || s.includes('invoic') || s.includes('clos')) return 'complete';
+  if (s.includes('open') || s.includes('progress')) return 'open';
+  if (s.includes('pend') || s.includes('draft') || s.includes('hold')) return 'pending';
+  return s;
+}
+
 function parseOrdersListPage(html) {
   const doc = parseDoc(html);
   // Capture current filter form inputs so Rails session filters can be restored cleanly
@@ -342,28 +365,48 @@ function parseOrdersListPage(html) {
 
   // Header-aware column indexes
   const ths = [...doc.querySelectorAll('table thead th')].map((th) => th.textContent.replace(/\s+/g, ' ').trim().toLowerCase());
+  const idxOrderNo = ths.findIndex((h) => h.includes('order #') || h.includes('order no') || h === 'order' || h === 'number');
   const idxCust = ths.findIndex((h) => h.includes('customer'));
   const idxStatus = ths.findIndex((h) => h === 'status');
   const idxDate = ths.findIndex((h) => h.includes('order date'));
+  const idxShipDate = ths.findIndex((h) => h.includes('ship date'));
+  const idxTotal = ths.findIndex((h) => h === 'total' || h.includes('order total'));
 
   const orders = [];
+  const seenIds = new Set();
   doc.querySelectorAll('table tbody tr').forEach((tr) => {
-    const editHref = tr.querySelector('a[href*="/customers/orders/"][href*="/edit"]')?.getAttribute('href') || '';
-    const m = editHref.match(/\/customers\/orders\/(\d+)\/edit/);
+    const link =
+      tr.querySelector('a[href*="/customers/orders/"][href*="/edit"]') ||
+      tr.querySelector('a[href*="/customers/orders/"]');
+    const href = link?.getAttribute('href') || '';
+    const m = href.match(/\/customers\/orders\/(\d+)(?:\/edit)?(?:[?#]|$)/);
     if (!m) return;
+    const orderId = Number(m[1]);
+    if (!Number.isFinite(orderId) || seenIds.has(orderId)) return;
+    seenIds.add(orderId);
+
     const tds = [...tr.querySelectorAll('td')].map((td) => td.textContent.replace(/\s+/g, ' ').trim());
+    const rawOrderNo = idxOrderNo >= 0 ? (tds[idxOrderNo] || '') : '';
+    const rawStatus = idxStatus >= 0 ? (tds[idxStatus] || '') : (tds[8] || '');
+    const rawDate = idxDate >= 0 ? (tds[idxDate] || '') : (tds[3] || '');
+    const rawShip = idxShipDate >= 0 ? (tds[idxShipDate] || '') : '';
+    const rawTotal = idxTotal >= 0 ? parseMoney(tds[idxTotal]) : null;
     orders.push({
-      order_id: Number(m[1]),
+      order_id: orderId,
+      order_number: rawOrderNo,
       customer_name: idxCust >= 0 ? (tds[idxCust] || '') : (tds[7] || ''),
-      status: idxStatus >= 0 ? (tds[idxStatus] || '') : (tds[8] || ''),
-      order_date: idxDate >= 0 ? (tds[idxDate] || '') : (tds[3] || ''),
+      status: normalizeOrderStatus(rawStatus),
+      status_raw: rawStatus,
+      order_date: normalizeWfDate(rawDate),
+      ship_date: normalizeWfDate(rawShip),
+      total: rawTotal,
     });
   });
 
   return { orders, maxPage: getMaxPage(doc), filterParams };
 }
 
-function parseOrderEditPage(html, orderId) {
+function parseOrderEditPage(html, orderId, listMeta = {}) {
   const doc = parseDoc(html);
   const custEl = doc.querySelector('select[name="order[customer_id]"], input[name="order[customer_id]"]');
   const customerId = custEl?.value ? Number(custEl.value) : null;
@@ -371,19 +414,111 @@ function parseOrderEditPage(html, orderId) {
   if (custEl && custEl.tagName === 'SELECT' && custEl.selectedIndex >= 0) {
     customerName = custEl.options[custEl.selectedIndex]?.textContent?.trim() || '';
   }
+  if (!customerName) {
+    customerName = listMeta?.customer_name || '';
+  }
+
+  const orderNumber =
+    doc.querySelector('input[name="order[order_number]"]')?.value?.trim() ||
+    listMeta?.order_number ||
+    '';
+
+  const statusSel = doc.querySelector('select[name="order[order_status_id]"]');
+  let statusRaw = listMeta?.status_raw || listMeta?.status || '';
+  if (statusSel && statusSel.selectedIndex >= 0) {
+    const optTxt = statusSel.options[statusSel.selectedIndex]?.textContent?.trim();
+    if (optTxt) statusRaw = optTxt;
+  } else if (statusSel?.value) {
+    const statusIdMap = { '686': 'pending', '687': 'open', '688': 'complete', '689': 'archived', '690': 'canceled' };
+    if (statusIdMap[statusSel.value]) statusRaw = statusIdMap[statusSel.value];
+  }
+  const status = normalizeOrderStatus(statusRaw);
+
+  const orderDate =
+    normalizeWfDate(doc.querySelector('input[name="order[order_date]"]')?.value) ||
+    normalizeWfDate(listMeta?.order_date) ||
+    '';
+  const shipDate =
+    normalizeWfDate(doc.querySelector('input[name="order[ship_date]"]')?.value) ||
+    normalizeWfDate(listMeta?.ship_date) ||
+    '';
 
   const itemIds = [];
+  const lines = [];
+
   doc.querySelectorAll('.document-item').forEach((row) => {
-    const destroyVal = row.querySelector('input[name*="[_destroy]"]')?.value;
-    if (destroyVal === 'true' || destroyVal === '1') return;
-    const invRaw = row.querySelector('input[name*="[inventory_id]"]')?.value || row.dataset?.inventoryId;
+    const invInput = row.querySelector('input[name*="[inventory_id]"], select[name*="[inventory_id]"]');
+    const nameAttr = invInput?.getAttribute('name') || '';
+    if (nameAttr.includes('NEW_RECORD')) return;
+
+    const destroyEl = row.querySelector('input[name*="[_destroy]"]');
+    const destroyVal = destroyEl?.value;
+    if (destroyVal === 'true' || destroyVal === '1' || destroyEl?.checked) return;
+
+    let invRaw = invInput?.value || row.dataset?.inventoryId;
+    if (!invRaw) {
+      const link = row.querySelector('a[href*="/inventory/"]');
+      const lm = (link?.getAttribute('href') || '').match(/\/inventory\/(\d+)/);
+      if (lm) invRaw = lm[1];
+    }
     const invId = Number(invRaw);
-    if (Number.isFinite(invId) && invId > 0 && !itemIds.includes(invId)) {
-      itemIds.push(invId);
+    if (!Number.isFinite(invId) || invId <= 0) return;
+
+    if (!itemIds.includes(invId)) itemIds.push(invId);
+
+    // Quantity (count) — works for both editable inputs and disabled/readonly inputs on shipped orders
+    const countEl = row.querySelector('input[name*="[count]"]');
+    let qty = countEl?.value != null && countEl.value !== '' ? Number(countEl.value) : null;
+    if (qty == null || !Number.isFinite(qty)) {
+      const dsQty = row.dataset?.count ?? row.dataset?.quantity;
+      if (dsQty != null && dsQty !== '') qty = Number(dsQty);
+    }
+
+    // Actual billed unit price (override_unit_price takes precedence when populated; else unit_price)
+    const ovEl = row.querySelector('input[name*="[override_unit_price]"]');
+    const upEl = row.querySelector('input[name*="[unit_price]"]');
+    const ovRaw = String(ovEl?.value ?? '').trim();
+    const upRaw = String(upEl?.value ?? '').trim();
+    let unitPrice = null;
+    if (ovRaw !== '' && Number.isFinite(Number(ovRaw)) && Number(ovRaw) > 0) {
+      unitPrice = Number(ovRaw);
+    } else if (upRaw !== '' && Number.isFinite(Number(upRaw)) && Number(upRaw) > 0) {
+      unitPrice = Number(upRaw);
+    } else if (ovRaw !== '' && Number.isFinite(Number(ovRaw)) && Number(ovRaw) === 0 && upRaw === '') {
+      unitPrice = 0;
+    } else if (upRaw !== '' && Number.isFinite(Number(upRaw)) && Number(upRaw) === 0) {
+      unitPrice = 0;
+    }
+
+    // Fallback: parse price / qty from visible text cells if locked DOM removed input values
+    if (unitPrice == null && qty > 0) {
+      const totalEl = row.querySelector('input[name*="[total]"], [data-line-total], .line-total');
+      const totVal = parseMoney(totalEl?.value ?? totalEl?.textContent);
+      if (totVal != null && totVal >= 0) {
+        unitPrice = Math.round((totVal / qty) * 10000) / 10000;
+      }
+    }
+
+    if (qty != null && Number.isFinite(qty) && qty > 0) {
+      lines.push({
+        i: invId,
+        q: Math.round(qty * 1000) / 1000,
+        p: unitPrice != null && Number.isFinite(unitPrice) ? Math.round(unitPrice * 10000) / 10000 : null,
+      });
     }
   });
 
-  return { order_id: Number(orderId), customer_id: customerId, customer_name: customerName, item_ids: itemIds };
+  return {
+    order_id: Number(orderId),
+    order_number: orderNumber,
+    order_date: orderDate,
+    ship_date: shipDate,
+    status,
+    customer_id: customerId,
+    customer_name: customerName,
+    item_ids: itemIds,
+    lines,
+  };
 }
 
 function parseCustomersListPage(html) {
@@ -433,7 +568,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case 'parseOrdersListPage':
         sendResponse({ ok: true, data: parseOrdersListPage(msg.html) }); break;
       case 'parseOrderEditPage':
-        sendResponse({ ok: true, data: parseOrderEditPage(msg.html, msg.orderId) }); break;
+        sendResponse({ ok: true, data: parseOrderEditPage(msg.html, msg.orderId, msg.listMeta) }); break;
       default:
         sendResponse({ ok: false, error: 'Unknown offscreen op: ' + msg.op });
     }
