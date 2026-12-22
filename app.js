@@ -480,24 +480,71 @@ async function init() {
 
   // Register offline PWA service worker (skip on localhost dev)
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('./sw.js?v=8').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=9').catch(() => {});
   }
 }
 
 /* ---------- Render Master ---------- */
 
-function syncMarginsViewportHeight() {
+function syncViewportHeights() {
   const mainEl = document.querySelector('.main-content');
-  const vp = document.getElementById('marginsScrollViewport');
-  const isLocked = prefs?.activeTab === 'margins' && window.innerWidth > 720;
-  mainEl?.classList.toggle('margins-locked', isLocked);
-  if (!vp) return;
-  if (isLocked) {
-    const top = vp.getBoundingClientRect().top;
-    const avail = Math.max(260, Math.floor(window.innerHeight - top - 12));
-    vp.style.height = `${avail}px`;
-  } else {
-    vp.style.height = '';
+  const tab = prefs?.activeTab;
+  const isDesktop = window.innerWidth > 720;
+  const isLockedTab = isDesktop && (tab === 'margins' || tab === 'profits' || tab === 'whereused');
+  mainEl?.classList.toggle('viewport-locked', isLockedTab);
+
+  // 1. Margins scroll viewport
+  const marginsVp = document.getElementById('marginsScrollViewport');
+  const marginsCard = document.getElementById('marginsTableCard');
+  const multiList = document.getElementById('multiGroupList');
+  const inactiveSec = document.getElementById('inactiveSection');
+  if (marginsVp) {
+    const isMarginsLocked = isDesktop && tab === 'margins';
+    const isSingleCardMode =
+      isMarginsLocked &&
+      Boolean(marginsCard && !marginsCard.hidden) &&
+      Boolean(!multiList || multiList.hidden) &&
+      Boolean(!inactiveSec || inactiveSec.hidden);
+    const isGroupedMode =
+      isMarginsLocked &&
+      Boolean(multiList && !multiList.hidden);
+    marginsVp.classList.toggle('single-card-mode', isSingleCardMode);
+    marginsVp.classList.toggle('grouped-mode', isGroupedMode);
+    if (isMarginsLocked) {
+      const top = marginsVp.getBoundingClientRect().top;
+      const avail = Math.max(260, Math.floor(window.innerHeight - top - 12));
+      marginsVp.style.height = `${avail}px`;
+      if (marginsCard) {
+        marginsCard.style.height = isSingleCardMode ? `${avail}px` : '';
+      }
+    } else {
+      marginsVp.style.height = '';
+      if (marginsCard) marginsCard.style.height = '';
+    }
+  }
+
+  // 2. Profits fixed-window table card
+  const profitsCard = document.getElementById('profitsTableCard');
+  if (profitsCard) {
+    if (isDesktop && tab === 'profits') {
+      const top = profitsCard.getBoundingClientRect().top;
+      const avail = Math.max(240, Math.floor(window.innerHeight - top - 12));
+      profitsCard.style.height = `${avail}px`;
+    } else {
+      profitsCard.style.height = '';
+    }
+  }
+
+  // 3. Inventory Use fixed-window table card
+  const wuCard = document.getElementById('wuTableCard');
+  if (wuCard) {
+    if (isDesktop && tab === 'whereused') {
+      const top = wuCard.getBoundingClientRect().top;
+      const avail = Math.max(240, Math.floor(window.innerHeight - top - 12));
+      wuCard.style.height = `${avail}px`;
+    } else {
+      wuCard.style.height = '';
+    }
   }
 }
 
@@ -506,7 +553,7 @@ function renderAll() {
   renderSimBanner();
   renderKpis();
   renderActiveTab();
-  syncMarginsViewportHeight();
+  syncViewportHeights();
   if (openDrawerFgId != null) renderDrawer(openDrawerFgId);
   if (openInsightsModalMode && !document.getElementById('insightsModal')?.hidden) {
     renderInsightsModal();
@@ -1444,6 +1491,7 @@ function renderMarginsTab() {
       inactiveTbody.innerHTML = '';
     }
   }
+  syncViewportHeights();
 }
 
 /* ==========================================================================
@@ -1599,6 +1647,7 @@ function renderProfitsGuide() {
   panel.hidden = !showProfitsGuide;
   if (!showProfitsGuide) {
     panel.innerHTML = '';
+    syncViewportHeights();
     return;
   }
   panel.innerHTML = `
@@ -1632,6 +1681,7 @@ function renderProfitsGuide() {
       </div>
     </div>
   `;
+  syncViewportHeights();
 }
 
 function openInsightsModal() {
@@ -1804,6 +1854,7 @@ function renderProfitsTab() {
   const body = document.getElementById('profitsBody');
   const kpiMount = document.getElementById('profitsKpiMount');
   if (!body || !profitsModel) return;
+  const prevProfitsScroll = document.getElementById('profitsTableScroll')?.scrollTop || 0;
 
   const pm = profitsModel;
   const needsExtUpgrade = bridge.connected && !isBridgeVersionAtLeast(bridge.extensionVersion, 2, 2);
@@ -1972,8 +2023,8 @@ function renderProfitsTab() {
       (affectedCusts.length ? ` (${affectedCusts.length} affected by simulation pinned at top)` : '') +
       ' · Click any customer row to drill down into their products';
     tableHtml = `
-      <div class="table-card">
-        <div class="table-scroll">
+      <div class="table-card scroll-table-card" id="profitsTableCard">
+        <div class="table-scroll" id="profitsTableScroll">
           <table class="data-table">
             <thead>
               <tr>
@@ -2103,8 +2154,8 @@ function renderProfitsTab() {
     };
 
     tableHtml = `
-      <div class="table-card">
-        <div class="table-scroll">
+      <div class="table-card scroll-table-card" id="profitsTableCard">
+        <div class="table-scroll" id="profitsTableScroll">
           <table class="data-table">
             <thead>
               <tr>
@@ -2224,6 +2275,9 @@ function renderProfitsTab() {
 
     ${tableHtml}
   `;
+  syncViewportHeights();
+  const nextProfitsScroll = document.getElementById('profitsTableScroll');
+  if (nextProfitsScroll && prevProfitsScroll > 0) nextProfitsScroll.scrollTop = prevProfitsScroll;
 }
 
 /* ==========================================================================
@@ -2734,6 +2788,7 @@ function renderWhereUsedTab() {
   document.getElementById('whereUsedTbody').innerHTML = list.length
     ? `${simItems.map(renderWuRow).join('')}${dividerHtml}${otherItems.map(renderWuRow).join('')}`
     : `<tr><td colspan="${colSpan}" class="muted" style="text-align:center;padding:28px;">No inputs match your search.</td></tr>`;
+  syncViewportHeights();
 }
 
 /* ==========================================================================
@@ -4623,8 +4678,9 @@ function bindEvents() {
       simEnabled = true;
       recompute();
       renderAll();
-      if (!wasSim && Object.prototype.hasOwnProperty.call(whatIfCosts, id) && window.scrollY > 240) {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (!wasSim && Object.prototype.hasOwnProperty.call(whatIfCosts, id)) {
+        const wuSc = document.getElementById('wuTableScroll');
+        if (wuSc && wuSc.scrollTop > 120) wuSc.scrollTo({ top: 0, behavior: 'smooth' });
       }
       return;
     }
@@ -4644,8 +4700,9 @@ function bindEvents() {
       simEnabled = true;
       recompute();
       renderAll();
-      if (!wasSim && Object.prototype.hasOwnProperty.call(whatIfCosts, id) && window.scrollY > 240) {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (!wasSim && Object.prototype.hasOwnProperty.call(whatIfCosts, id)) {
+        const wuSc = document.getElementById('wuTableScroll');
+        if (wuSc && wuSc.scrollTop > 120) wuSc.scrollTo({ top: 0, behavior: 'smooth' });
       }
       return;
     }
@@ -4673,8 +4730,9 @@ function bindEvents() {
     simEnabled = true;
     recompute();
     renderAll();
-    if (!wasSim && Object.prototype.hasOwnProperty.call(whatIfCosts, id) && window.scrollY > 240) {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (!wasSim && Object.prototype.hasOwnProperty.call(whatIfCosts, id)) {
+      const wuSc = document.getElementById('wuTableScroll');
+      if (wuSc && wuSc.scrollTop > 120) wuSc.scrollTo({ top: 0, behavior: 'smooth' });
     }
   });
   wuPanel.addEventListener('keydown', (e) => {
@@ -4818,33 +4876,34 @@ function bindEvents() {
     }
   });
 
-  // Keep sticky Profits header pinned cleanly right under .topbar & size fixed Margins scroll window
+  // Keep fixed-viewport scroll windows sized cleanly across Margins, Profits & Inventory Use
   const appShell = document.querySelector('.app-shell');
   const topbarEl = document.querySelector('.topbar');
   const marginsDockEl = document.getElementById('marginsHeaderDock');
+  const profitsStickyEl = document.getElementById('profitsStickyHeader');
+  const wuKpiEl = document.getElementById('wuKpiStrip');
   const syncStickyMetrics = () => {
     if (appShell && topbarEl) {
       appShell.style.setProperty('--topbar-h', `${Math.round(topbarEl.getBoundingClientRect().height)}px`);
     }
-    syncMarginsViewportHeight();
+    syncViewportHeights();
   };
   syncStickyMetrics();
   if (typeof ResizeObserver !== 'undefined') {
     const ro = new ResizeObserver(syncStickyMetrics);
     if (topbarEl) ro.observe(topbarEl);
     if (marginsDockEl) ro.observe(marginsDockEl);
+    if (profitsStickyEl) ro.observe(profitsStickyEl);
+    if (wuKpiEl) ro.observe(wuKpiEl);
   }
   window.addEventListener('resize', syncStickyMetrics, { passive: true });
-  document.getElementById('marginsScrollViewport')?.addEventListener('scroll', () => {
+  const marginsVpEl = document.getElementById('marginsScrollViewport');
+  marginsVpEl?.addEventListener('scroll', () => {
     hideCostPopover();
     hideMetricTip();
+    marginsVpEl.classList.toggle('is-scrolled', marginsVpEl.scrollTop > 2);
   }, { passive: true });
-  const updateStickyShadow = () => {
-    const sh = document.getElementById('profitsStickyHeader');
-    if (sh) sh.classList.toggle('is-stuck', window.scrollY > 4);
-  };
-  window.addEventListener('scroll', updateStickyShadow, { passive: true });
-  updateStickyShadow();
+  document.getElementById('wuTableScroll')?.addEventListener('scroll', hideMetricTip, { passive: true });
 
   // Escape closes drawer, tooltips, or open modals
   document.addEventListener('keydown', (e) => {

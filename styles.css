@@ -479,37 +479,84 @@ html, body {
    ========================================================================== */
 
 .main-content {
-  padding: 12px 18px 80px;
+  padding: 12px 18px 40px;
   flex: 1;
   min-width: 0;
 }
-.main-content.margins-locked {
+.main-content.viewport-locked {
   padding-bottom: 12px;
 }
 .tab-panel {
   min-width: 0;
 }
 
-/* Fixed top section + scrollable bottom window on Margins tab */
+/* Fixed top section + rounded scrollable table windows (Margins, Profits, Inventory Use) */
 .margins-header-dock {
   flex-shrink: 0;
 }
 .margins-scroll-viewport {
   overflow-y: auto;
-  min-height: 280px;
-  padding-bottom: 64px;
+  min-height: 260px;
+  padding-bottom: 16px;
+  border-radius: var(--radius-md);
   scrollbar-gutter: stable;
 }
-.margins-scroll-viewport .table-card,
+.margins-scroll-viewport.single-card-mode {
+  overflow: hidden;
+  padding-bottom: 0;
+}
+.margins-scroll-viewport.grouped-mode {
+  background: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  padding-bottom: 0;
+}
+.margins-scroll-viewport.grouped-mode .multi-group-list {
+  gap: 0;
+}
+.margins-scroll-viewport.grouped-mode .acct-group-card,
+.margins-scroll-viewport.grouped-mode .multi-group-card {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.margins-scroll-viewport.grouped-mode .acct-group-card + .acct-group-card,
+.margins-scroll-viewport.grouped-mode .multi-group-card + .multi-group-card {
+  border-top: 2px solid var(--border-strong);
+}
+.margins-scroll-viewport.single-card-mode #marginsTableCard {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.margins-scroll-viewport.single-card-mode #marginsTableCard .table-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
 .margins-scroll-viewport .acct-group-card,
 .margins-scroll-viewport .multi-group-card {
   overflow: clip;
 }
-@media (min-width: 901px) {
-  .margins-scroll-viewport .table-scroll {
+.scroll-table-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.scroll-table-card .table-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+@media (min-width: 721px) {
+  .margins-scroll-viewport .acct-group-card .table-scroll {
     overflow: visible;
   }
-  #marginsTable thead th {
+  .scroll-table-card .data-table thead th,
+  .margins-scroll-viewport.single-card-mode #marginsTable thead th {
     position: sticky;
     top: 0;
     z-index: 6;
@@ -1433,18 +1480,8 @@ html, body {
    ========================================================================== */
 
 .profits-sticky-header {
-  position: sticky;
-  top: var(--topbar-h, 58px);
-  z-index: 30;
-  background: var(--bg-board);
-  margin: -12px -18px 12px;
-  padding: 12px 18px 10px;
-  border-bottom: 1px solid transparent;
-  transition: box-shadow 0.15s ease, border-color 0.15s ease;
-}
-.profits-sticky-header.is-stuck {
-  border-bottom-color: var(--border-card);
-  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.08);
+  margin: 0 0 12px;
+  padding: 0;
 }
 .profits-sticky-header .profits-kpi-grid {
   margin-bottom: 0;
@@ -2744,9 +2781,10 @@ html, body {
   .topbar { padding: 9px 12px; }
   .nav-tabs { max-width: 100%; overflow-x: auto; flex-wrap: nowrap; }
   .nav-tab { white-space: nowrap; flex-shrink: 0; }
-  .main-content { padding: 10px 12px 84px; }
-  .main-content.margins-locked { padding-bottom: 84px; }
-  .margins-scroll-viewport { height: auto !important; overflow: visible; padding-bottom: 0; }
+  .main-content { padding: 10px 12px 48px; }
+  .main-content.viewport-locked { padding-bottom: 48px; }
+  .margins-scroll-viewport,
+  .scroll-table-card { height: auto !important; overflow: visible; padding-bottom: 0; }
   .margins-scroll-viewport .table-card,
   .margins-scroll-viewport .acct-group-card,
   .margins-scroll-viewport .multi-group-card { overflow: hidden; }

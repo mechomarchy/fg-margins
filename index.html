@@ -9,14 +9,14 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="The Calculator" />
-  <link rel="manifest" href="./manifest.json?v=8" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=8" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=8" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=8" />
+  <link rel="manifest" href="./manifest.json?v=9" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=9" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=9" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=9" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=8" />
+  <link rel="stylesheet" href="./styles.css?v=9" />
 </head>
 <body>
   <div class="app-shell">
@@ -385,8 +385,8 @@
           <span id="whereUsedCountNote">Adjust any labor rate or ingredient cost to simulate live BOM &amp; profit impact · Click a row to see every Finished Good using it</span>
         </div>
 
-        <div class="table-card wu-list-card">
-          <div class="table-scroll">
+        <div class="table-card wu-list-card scroll-table-card" id="wuTableCard">
+          <div class="table-scroll" id="wuTableScroll">
             <table class="data-table wu-main-table">
               <thead>
                 <tr>
@@ -581,6 +581,6 @@
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=8"></script>
+  <script type="module" src="./app.js?v=9"></script>
 </body>
 </html>
