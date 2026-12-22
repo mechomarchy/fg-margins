@@ -2461,6 +2461,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     topPriceLevers,
     laborLevers,
     topInputLevers,
+    inputLeverById: new Map(allInputLevers.map((x) => [x.id, x])),
     fixLosersPotential,
     liftToFloorPotential,
     top10ProfitSharePct,

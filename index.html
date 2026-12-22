@@ -9,14 +9,14 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="The Calculator" />
-  <link rel="manifest" href="./manifest.json?v=7" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=7" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=7" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=7" />
+  <link rel="manifest" href="./manifest.json?v=8" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=8" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=8" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=8" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=7" />
+  <link rel="stylesheet" href="./styles.css?v=8" />
 </head>
 <body>
   <div class="app-shell">
@@ -79,20 +79,6 @@
         </button>
       </div>
     </header>
-
-    <!-- Floating Simulation Status Dock (position:fixed — zero page layout shift!) -->
-    <div class="sim-banner" id="simBanner" hidden role="status" aria-live="polite">
-      <div class="sim-banner-inner">
-        <span class="dot dot-amber" id="simBannerDot" aria-hidden="true"></span>
-        <strong id="simBannerLabel">Simulation:</strong>
-        <span id="simBannerText"></span>
-      </div>
-      <div class="sim-banner-actions">
-        <button type="button" class="btn-xs sim-toggle-btn on" id="btnToggleSimBanner" data-toggle-sim="1" title="Toggle simulation ON/OFF to compare against baseline without resetting">Sim: ON</button>
-        <button type="button" class="btn-xs sim-dock-edit" id="btnJumpWhatIf">Edit</button>
-        <button type="button" class="btn-xs sim-dock-reset" id="btnResetWhatIf">Reset</button>
-      </div>
-    </div>
 
     <!-- Active Sync / Bridge Progress Strip -->
     <div class="progress-banner" id="progressBanner" hidden>
@@ -376,35 +362,40 @@
       </section>
 
       <!-- ================================================================
-           TAB 3: INVENTORY USE EXPLORER (RMs, OHs, WIPs)
+           TAB 3: INVENTORY USE & COST LEVERS (Labor, RMs, Packaging, WIPs)
            ================================================================ -->
       <section class="tab-panel" id="panel-whereused" role="tabpanel" hidden>
+        <div class="wu-kpi-grid" id="wuKpiStrip"></div>
+
         <div class="profits-table-toolbar">
           <div class="filter-pills" id="whereUsedFilter">
             <button type="button" class="fpill active" data-wu="all">All Inputs</button>
+            <button type="button" class="fpill" data-wu="labor">Labor</button>
             <button type="button" class="fpill" data-wu="raw_material">Raw Materials</button>
             <button type="button" class="fpill" data-wu="packaging">Packaging</button>
             <button type="button" class="fpill" data-wu="work_in_progress">WIPs</button>
           </div>
           <div class="search-wrap" style="max-width:300px;min-width:200px">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input type="search" id="whereUsedSearch" class="search-input" placeholder="Search raw materials, labor, packaging, or WIPs…" autocomplete="off" />
+            <input type="search" id="whereUsedSearch" class="search-input" placeholder="Search labor, raw materials, packaging, or WIPs…" autocomplete="off" />
           </div>
         </div>
 
         <div class="table-meta-bar">
-          <span id="whereUsedCountNote">Click any input row to expand every Finished Good using it (including indirect WIP usage)</span>
+          <span id="whereUsedCountNote">Adjust any labor rate or ingredient cost to simulate live BOM &amp; profit impact · Click a row to see every Finished Good using it</span>
         </div>
 
         <div class="table-card wu-list-card">
           <div class="table-scroll">
-            <table class="data-table">
+            <table class="data-table wu-main-table">
               <thead>
                 <tr>
                   <th class="sortable" data-wusort="name">Input Item</th>
                   <th class="sortable" data-wusort="category">Category</th>
-                  <th class="num sortable" data-wusort="cost">Std Cost</th>
-                  <th class="num sortable active-sort desc" data-wusort="fgCount">FGs Used In</th>
+                  <th class="ctr sortable" data-wusort="fgCount">Used In</th>
+                  <th class="num sortable active-sort desc" data-wusort="spend" id="thWuSpend">12M Spend</th>
+                  <th class="ctr sortable" data-wusort="cost">Unit Cost / Sim</th>
+                  <th class="num sortable" data-wusort="impact" id="thWuImpact">Sim Impact</th>
                 </tr>
               </thead>
               <tbody id="whereUsedTbody"></tbody>
@@ -520,20 +511,19 @@
   </div>
 
   <!-- ====================================================================
-       MODAL: PROFITS INSIGHTS POP-UP (REVENUE MIX OR MONEY MAKERS / DRAINS)
+       MODAL: WHERE YOUR REVENUE & MARGIN LIVE (REVENUE MIX & MONTHLY TREND)
        ==================================================================== -->
   <div class="modal-backdrop" id="insightsModal" hidden>
     <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="insightsModalTitle">
       <div class="modal-header">
         <div>
-          <h2 id="insightsModalTitle">Profit Insights</h2>
+          <h2 id="insightsModalTitle">Where Your Revenue &amp; Margin Live</h2>
           <p class="muted" id="insightsModalSub"></p>
         </div>
         <button type="button" class="icon-close" data-close-modal="insightsModal">&times;</button>
       </div>
       <div class="modal-body" id="insightsModalBody"></div>
       <div class="modal-footer">
-        <button type="button" class="btn-outline" id="btnInsightsModalSwitch">Switch View</button>
         <button type="button" class="btn-primary" data-close-modal="insightsModal">Close</button>
       </div>
     </div>
@@ -591,6 +581,6 @@
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=7"></script>
+  <script type="module" src="./app.js?v=8"></script>
 </body>
 </html>

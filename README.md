@@ -18,10 +18,10 @@ Zero-build Omarchy White PWA & Read-Only Companion Chromium Extension for tracki
   - **Interactive Multi-Level Formula Tree**: edit any pull's cost directly on the right (Enter or click outside to apply globally across all recipes) and expand sub-WIP recipes inline.
 - **Profits Tab, Real Blended Margin & Live Levers**:
   - Syncs historical and open Wherefour Sales Orders (read-only, including US Foods quantities and actual billed prices) to compute **Real Blended Margin** (`Total Gross Profit ÷ Total Revenue`) alongside unweighted **Catalog Avg**.
-  - Pop-up insight modals for **Where Your Revenue & Margin Live** (margin-band revenue mix + monthly revenue/profit SVG chart) and **Top 15 Money Makers & Biggest Drains** (ranked by true percentage-point margin drag so small one-off orders never crowd out real volume drags).
-  - Collapsible side-by-side **Pricing Levers** (all active FGs) and **Cost & Labor Levers** (all active BOM inputs ranked by real spend) with per-pane live search, automatic consolidation of simulated & affected items to the top, global **`Sim: ON / OFF`** A/B toggle, universal **Reset**, and **By Product**, **By Customer**, and **Money Losers & Drags** drill-downs, `?` tooltips, and an expandable **`? Guide`** bar.
-- **Inventory Use Explorer**:
-  - Trace any raw material, packaging item, labor rate, or WIP across every Finished Good that uses it, with sortable columns and inline BOM drill-downs.
+  - Clicking the **Real Blended Margin** KPI card opens the **Where Your Revenue & Margin Live** modal (4-band revenue mix + monthly revenue/profit SVG chart) with zero extra toolbar clutter.
+  - **By Product**, **By Customer**, and **Money Losers & Drags** drill-downs (with affected simulated products automatically consolidated to the top), `?` tooltips, and an expandable **`? Guide`** bar.
+- **Inventory Use & Cost Levers**:
+  - Unified input command center for every **Labor** rate, **Raw Material**, **Packaging** item, and **WIP**: shows real period spend & usage, live inline cost simulation (`±$1/hr` for labor, `±10%` or direct cost entry for ingredients/packaging) with auto-consolidation of simulated inputs to the top, global **`Sim: ON / OFF`** A/B toggle, sortable columns, and inline Where-Used BOM drill-downs with live simulated cost deltas.
 - **Clean View Mode vs. PIN-Gated Admin Tools**:
   - **View Mode** shows **Margins**, **Profits**, and **Inventory Use** while strictly excluding hidden Admin-only customer accounts from all margin and profit rollups.
   - Unlocking **Admin Mode** with your private salted SHA-256 PIN reveals **Cost Audit**, **History**, **Quick Sync**, **WF Bridge**, **Live Sync**, **Sync Sales**, **Edit Catalog**, audit filters, **CSV / Print**, notes, thresholds, and **Change PIN**.
