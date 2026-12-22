@@ -11,6 +11,8 @@ import {
   mergeSalesOrders,
   parseWherefourOrdersCsv,
   computeProfitsModel,
+  buildAccountCatalogFromSales,
+  computeProductSandbox,
   LABOR_BAKERY_ID,
   LABOR_PACKAGING_ID,
   KNOWN_502_ITEM_ID,
@@ -327,6 +329,55 @@ assert.ok(pCombined.laborLevers.length > 0, 'Must expose real-volume labor spend
 const butterLever = pCombined.topInputLevers.find((x) => x.id === 101);
 assert.ok(butterLever && Math.abs(butterLever.baseSpend - 110) < 1e-6, `Expected $110 real Butter spend, got ${butterLever?.baseSpend}`);
 
+// Unsold active FGs must also appear in topPriceLevers (sorted after sold items) so every FG is scrollable & tweakable
+const pOnly301Sold = computeProfitsModel(profitCatalog, profitModel, [mergedOrders[0]], {
+  period: '12m',
+  includeOpen: false,
+  whatIfPriceDeltas: { 300: 2.0 },
+  nowDate: '2026-12-21T12:00:00Z',
+});
+assert.equal(pOnly301Sold.topPriceLevers.length, 2, 'Both sold and unsold active FGs must populate Pricing Levers');
+assert.equal(pOnly301Sold.topPriceLevers[1].fgId, 300);
+assert.equal(pOnly301Sold.topPriceLevers[1].casesSold, 0);
+assert.equal(pOnly301Sold.priceLeverById.get(300).avgBilledPrice, 22.0, 'Price lever simulation should update unsold FG preview price');
+
+// Tiny 1-case negative-profit special order must NOT outrank a high-volume low-margin drag in topMarginDrags
+const tinyLossOrders = [
+  ...mergedOrders,
+  { id: 1099, no: 'SO1099', dt: '2026-12-19', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 300, q: 1, p: 8.0 }] },
+];
+const pDragRank = computeProfitsModel(profitCatalog, profitModel, tinyLossOrders, {
+  period: '12m',
+  includeOpen: false,
+  nowDate: '2026-12-21T12:00:00Z',
+});
+assert.equal(pDragRank.topMarginDrags[0].fgId, 301, 'High-volume margin drag must rank #1 over tiny low-volume loss');
+
+// Product Drawer Sandbox Tests: price bump + cheaper box + higher batch yield + faster pkg labor + breakeven volume
+// FG #300 baseline: basePrice=$20.00, cost=$8.90 (ingredients $3.00, pkg $1.50, bakery $2.40 [0.10h/cs], pkgLabor $2.00 [0.10h/cs]), yield=10
+const sb1 = computeProductSandbox(
+  profitCatalog,
+  profitModel,
+  300,
+  {
+    priceDelta: 2.0,
+    batchYield: 12,
+    pkgHrsBatch: 0.5,
+    lineOverrides: { '102': { unitCost: 1.0 } },
+    simCases: 500,
+  },
+  { casesSold: 200, avgBilledPrice: 20.0, revenue: 4000, profit: 2220 }
+);
+assert.equal(sb1.isDirty, true);
+assert.ok(Math.abs(sb1.simComponents.packaging - 1.0) < 1e-6, 'Packaging must stay $1.00/cs despite yield increase');
+assert.ok(Math.abs(sb1.simComponents.ingredients - 2.5) < 1e-6, 'Ingredients must scale by 10/12 ($3.00 -> $2.50)');
+assert.ok(Math.abs(sb1.simComponents.laborBakery - 2.0) < 1e-6, 'Bakery labor must scale by 10/12 ($2.40 -> $2.00)');
+assert.ok(Math.abs(sb1.simComponents.laborPackaging - (1.0 * 10) / 12) < 1e-6, 'Pkg labor halved then scaled by 10/12');
+assert.equal(sb1.simPrimaryPrice, 22.0);
+assert.ok(sb1.breakevenVolPct < 0, 'Higher profit/case should allow negative break-even volume drop');
+assert.equal(sb1.simCases, 500);
+assert.ok(sb1.simPeriodProfit > sb1.basePeriodProfit);
+
 // CSV Import parser test
 const csvSample = [
   'Order #,Order Date,Status,Customer,SKU,Item Name,Qty,Unit Price',
@@ -338,5 +389,38 @@ const csvParsed = parseWherefourOrdersCsv(csvSample, profitCatalog);
 assert.equal(csvParsed.orders.length, 1);
 assert.equal(csvParsed.matchedLines, 2);
 assert.equal(csvParsed.orders[0].lines.length, 2);
+
+// Curated / locked customer catalog tests
+const lockedSync = syncAccountsFromWherefourTiers(
+  quickMerged,
+  synced.accounts,
+  synced.accountPrices,
+  { [betaAcc.id]: [301] },
+  [{ order_id: 900099, customer_id: 5002, customer_name: 'Beta Bistro', item_ids: [300] }],
+  { lockedCatalogAccountIds: [betaAcc.id] }
+);
+assert.deepEqual(
+  lockedSync.accountCatalogs[betaAcc.id],
+  [301],
+  'Locked customer catalog must not have stray tier or order items auto-added on sync'
+);
+const lockedModel = computeModel(profitCatalog, {
+  accounts: [
+    { id: 'usf', name: 'US Foods', shortName: 'USF', isDefault: true, color: '#1d4ed8' },
+    { id: 'sysco', name: 'Sysco', shortName: 'Sysco', isDefault: false, color: '#0891b2' },
+  ],
+  accountPrices: { 300: { sysco: 22.0 }, 301: { sysco: 6.0 } },
+  accountCatalogs: { sysco: [301] },
+  settings: { lockedCatalogAccountIds: ['sysco'] },
+});
+assert.equal(
+  lockedModel.fgRows.find((f) => f.id === 300).customAccounts.length,
+  0,
+  'Locked catalog excludes non-curated custom tier prices from All Accounts / Multi-Account rows'
+);
+assert.equal(lockedModel.fgRows.find((f) => f.id === 301).customAccounts.length, 1);
+
+const rebuiltSysco = buildAccountCatalogFromSales(profitCatalog, profitModel.accounts, mergedOrders, 'sysco');
+assert.deepEqual(rebuiltSysco, [300], 'Rebuild from sales must derive exact ordered FGs for customer');
 
 console.log('ALL SYNTHETIC ENGINE UNIT TESTS PASSED 100%!');

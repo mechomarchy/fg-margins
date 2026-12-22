@@ -35,6 +35,7 @@ export const DEFAULT_SETTINGS = {
   defaultTargetMargin: 45,
   editPinHash: '',
   adminOnlyAccountIds: [],
+  lockedCatalogAccountIds: [],
   wipDecimals: 4,
   fgDecimals: 2,
 };
@@ -78,8 +79,10 @@ export function syncAccountsFromWherefourTiers(
   existingAccounts = DEFAULT_ACCOUNTS,
   existingAccountPrices = {},
   existingAccountCatalogs = {},
-  recentOrderItems = []
+  recentOrderItems = [],
+  options = {}
 ) {
+  const lockedCatalogSet = new Set(Array.isArray(options?.lockedCatalogAccountIds) ? options.lockedCatalogAccountIds : []);
   const isBogusAccount = (a) => !a || /^(edit|view|show|delete|clone)$/i.test(String(a.name || a.id || '').trim());
   const accounts = structuredClone(existingAccounts && existingAccounts.length ? existingAccounts : DEFAULT_ACCOUNTS)
     .filter((a) => !isBogusAccount(a));
@@ -187,6 +190,7 @@ export function syncAccountsFromWherefourTiers(
     const acc = findAccountForTier(t);
     if (!acc) continue;
     if (!accountCatalogs[acc.id]) accountCatalogs[acc.id] = [];
+    const isLockedCatalog = lockedCatalogSet.has(acc.id);
     const catSet = new Set(accountCatalogs[acc.id]);
 
     // Replace stale synced tier overrides for this live-managed account so removed Wherefour adjustments clear cleanly
@@ -200,7 +204,7 @@ export function syncAccountsFromWherefourTiers(
     for (const ov of t.overrides || []) {
       const it = catalog.items?.[ov.invId];
       if (!it || it.retired || it.property !== 'finished_good') continue;
-      catSet.add(it.id);
+      if (!isLockedCatalog) catSet.add(it.id);
       const bp = Number(it.basePrice) || 0;
       if (bp <= 0) continue;
       let eff = bp;
@@ -216,7 +220,7 @@ export function syncAccountsFromWherefourTiers(
     accountCatalogs[acc.id] = [...catSet];
   }
 
-  // Merge incremental Wherefour Customer Orders into customer accounts & purchased catalogs
+  // Merge incremental Wherefour Customer Orders into customer accounts & purchased catalogs (skipping manually locked catalogs)
   for (const ord of recentOrderItems || []) {
     const acc = matchOrCreateCustomerAccount({
       customerId: ord.customer_id || null,
@@ -224,6 +228,7 @@ export function syncAccountsFromWherefourTiers(
     });
     if (!acc) continue;
     if (!accountCatalogs[acc.id]) accountCatalogs[acc.id] = [];
+    if (lockedCatalogSet.has(acc.id)) continue;
     const catSet = new Set(accountCatalogs[acc.id]);
     for (const rawId of ord.item_ids || []) {
       const iid = Number(rawId);
@@ -236,6 +241,28 @@ export function syncAccountsFromWherefourTiers(
   }
 
   return { accounts, accountPrices, accountCatalogs };
+}
+
+/**
+ * Rebuild a single customer's purchased item IDs strictly from synced salesOrders
+ * (ignoring any previously cross-contaminated entries).
+ */
+export function buildAccountCatalogFromSales(catalog, accounts, salesOrders = [], accountId) {
+  const defAcc = accounts.find((a) => a.isDefault) || accounts[0];
+  const ids = new Set();
+  for (const rawOrd of salesOrders || []) {
+    const ord = normalizeSalesOrder(rawOrd);
+    if (!ord || ord.st === 'canceled' || !ord.lines.length) continue;
+    const acc = resolveOrderAccount(ord, accounts, defAcc);
+    if (acc.id !== accountId) continue;
+    for (const ln of ord.lines) {
+      const it = catalog?.items?.[ln.i];
+      if (it && !it.retired && it.property === 'finished_good') {
+        ids.add(it.id);
+      }
+    }
+  }
+  return [...ids];
 }
 
 /**
@@ -488,6 +515,11 @@ export function computeModel(catalog, options = {}) {
   const accountCatalogs = options.accountCatalogs || {};
   const ignoredSet = new Set((options.ignoredIds || []).map(Number));
   const settings = { ...DEFAULT_SETTINGS, ...(options.settings || {}) };
+  const lockedCatalogSet = new Set(Array.isArray(settings.lockedCatalogAccountIds) ? settings.lockedCatalogAccountIds : []);
+  const lockedCatalogItemSets = new Map();
+  for (const aid of lockedCatalogSet) {
+    lockedCatalogItemSets.set(aid, new Set((accountCatalogs[aid] || []).map(Number).filter(Number.isFinite)));
+  }
 
   const defaultAccount = accounts.find((a) => a.isDefault) || accounts[0];
   const accountById = new Map(accounts.map((a) => [a.id, a]));
@@ -911,6 +943,7 @@ export function computeModel(catalog, options = {}) {
     const customAccountEntries = [];
     for (const [accId, accPriceRaw] of Object.entries(rawItemAccPrices)) {
       if (accId === defaultAccount.id) continue;
+      if (lockedCatalogItemSets.has(accId) && !lockedCatalogItemSets.get(accId).has(id)) continue;
       const acc = accountById.get(accId);
       const pVal = Number(accPriceRaw);
       if (!acc || !Number.isFinite(pVal) || pVal <= 0) continue;
@@ -2058,6 +2091,28 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     }
   }
 
+  // Include remaining active BOM raw materials/packaging ($0 spend in current window) alphabetically so every RM is searchable/scrollable
+  for (const li of model?.leafItems || []) {
+    if (li.id === LABOR_BAKERY_ID || li.id === LABOR_PACKAGING_ID) continue;
+    if (li.property !== 'raw_material' || !(li.usedInFgCount > 0)) continue;
+    if (inputSpendAgg.has(li.id)) continue;
+    inputSpendAgg.set(li.id, {
+      id: li.id,
+      name: li.name,
+      sku: li.sku,
+      category: li.category,
+      property: li.property,
+      uom: li.uom,
+      stdCost: li.stdCost,
+      simCost: li.simCost,
+      isOverridden: li.isOverridden,
+      totalQty: 0,
+      baseSpend: 0,
+      simSpend: 0,
+      fgCount: li.usedInFgCount,
+    });
+  }
+
   const allInputLevers = [...inputSpendAgg.values()].map((a) => ({
     ...a,
     spendDelta: a.simSpend - a.baseSpend,
@@ -2071,13 +2126,86 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     .filter(Boolean);
 
   const topInputLevers = allInputLevers
-    .filter((x) => x.id !== LABOR_BAKERY_ID && x.id !== LABOR_PACKAGING_ID && x.property === 'raw_material' && x.baseSpend > 0)
-    .sort((a, b) => b.baseSpend - a.baseSpend);
+    .filter((x) => x.id !== LABOR_BAKERY_ID && x.id !== LABOR_PACKAGING_ID && x.property === 'raw_material')
+    .sort((a, b) => {
+      if (b.baseSpend !== a.baseSpend) return b.baseSpend - a.baseSpend;
+      return a.name.localeCompare(b.name);
+    });
 
-  // Rank Pricing Levers:
-  // Any item with an active simulated price OR under redThreshold gets prioritized by volume leverage (+$1/cs),
-  // followed by highest-volume overall sellers so Carl always sees his biggest dollar-move opportunities!
-  const topPriceLevers = productRows
+  // Build complete Pricing Levers list: all sold items (ranked by low-margin + volume) PLUS all remaining active catalog FGs for the active account scope
+  const soldLeverById = new Map(productRows.map((r) => [r.fgId, r]));
+  const activeAccObj = accountView === 'all' ? null : accounts.find((a) => a.id === accountView);
+  const lockedCatSet = new Set(Array.isArray(settings.lockedCatalogAccountIds) ? settings.lockedCatalogAccountIds : []);
+  let scopedAccountFgSet = null;
+  if (activeAccObj && !activeAccObj.isDefault) {
+    scopedAccountFgSet = new Set((model?.accountCatalogs?.[activeAccObj.id] || []).map(Number).filter(Number.isFinite));
+    if (!lockedCatSet.has(activeAccObj.id)) {
+      for (const fg of model?.fgRows || []) {
+        if (fg.customAccounts.some((ca) => ca.accountId === activeAccObj.id)) {
+          scopedAccountFgSet.add(fg.id);
+        }
+      }
+    }
+  }
+
+  const unsoldPriceLevers = [];
+  for (const fg of model?.fgRows || []) {
+    if (fg.isIgnored || !fg.bomId || !(fg.effectivePrice > 0)) continue;
+    if (soldLeverById.has(fg.id)) continue;
+    if (scopedAccountFgSet && !scopedAccountFgSet.has(fg.id)) continue;
+
+    const resolved = resolveFgForAccount(fg, accountView === 'all' ? defaultAccount.id : accountView, settings);
+    const baseAvgBilledPrice = resolved.price || fg.effectivePrice || 0;
+    const priceDelta = Number(whatIfPriceDeltas[fg.id]) || 0;
+    const avgBilledPrice = Math.max(0, baseAvgBilledPrice + priceDelta);
+    const unitCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
+    const baseMargin = marginPct(baseAvgBilledPrice, fg.cascadedUnit);
+    const margin = marginPct(avgBilledPrice, unitCost);
+    const band = classifyMarginBand(margin, avgBilledPrice, settings);
+    const priceToFloor = priceForMargin(unitCost, settings.redThreshold);
+    const liftToFloorDelta =
+      priceToFloor != null && priceToFloor > baseAvgBilledPrice ? roundTo(priceToFloor - baseAvgBilledPrice, 2) : 0;
+
+    unsoldPriceLevers.push({
+      fgId: fg.id,
+      fg,
+      name: fg.name,
+      sku: fg.sku,
+      uom: fg.uom,
+      casesSold: 0,
+      orderCount: 0,
+      baseAvgBilledPrice,
+      avgBilledPrice,
+      priceDelta,
+      isPriceOverridden: Math.abs(priceDelta) >= 0.005,
+      unitCost,
+      baseUnitCost: fg.cascadedUnit,
+      baseRevenue: 0,
+      revenue: 0,
+      cogs: 0,
+      profit: 0,
+      baseProfit: 0,
+      whatIfProfitDelta: 0,
+      margin,
+      baseMargin,
+      band,
+      profitSharePct: null,
+      revSharePct: 0,
+      marginDragPts: 0,
+      laborHours: 0,
+      laborCost: 0,
+      profitPerLaborHr: null,
+      plusOneDollarImpact: 0,
+      priceToFloor,
+      liftToFloorDelta,
+      liftToFloorProfit: 0,
+      priceVsCatalog: 0,
+      accountBreakdown: [],
+    });
+  }
+  unsoldPriceLevers.sort((a, b) => a.name.localeCompare(b.name));
+
+  const soldPriceLevers = productRows
     .slice()
     .sort((a, b) => {
       const aLow = (a.baseMargin != null && a.baseMargin < settings.redThreshold) || a.baseProfit < 0 ? 1 : 0;
@@ -2085,6 +2213,9 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
       if (aLow !== bLow) return bLow - aLow;
       return b.casesSold - a.casesSold;
     });
+
+  const topPriceLevers = [...soldPriceLevers, ...unsoldPriceLevers];
+  const priceLeverById = new Map(topPriceLevers.map((r) => [r.fgId, r]));
 
   // Aggregate potential of fixing losers / lifting under-threshold items to floor
   const fixLosersPotential = productRows.reduce((s, r) => s + (r.baseProfit < 0 ? Math.abs(r.baseProfit) : 0), 0);
@@ -2097,18 +2228,11 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
   const losingSkuCount = losingRows.length;
   const losingDollars = losingRows.reduce((s, r) => s + r.profit, 0);
 
-  const topProfitGenerators = positiveRows.slice(0, 5);
+  const topProfitGenerators = positiveRows.slice(0, 15);
   const topMarginDrags = productRows
-    .filter((r) => r.profit < 0 || r.marginDragPts < -0.05 || (r.margin != null && r.margin < settings.redThreshold))
-    .sort((a, b) => {
-      // Losing-dollar items come first (biggest loss first), then biggest negative margin drag
-      const aLoss = a.profit < 0 ? 1 : 0;
-      const bLoss = b.profit < 0 ? 1 : 0;
-      if (aLoss !== bLoss) return bLoss - aLoss;
-      if (aLoss && bLoss) return a.profit - b.profit;
-      return a.marginDragPts - b.marginDragPts;
-    })
-    .slice(0, 5);
+    .filter((r) => r.marginDragPts < -0.02 || (r.profit < 0 && r.marginDragPts < -0.001))
+    .sort((a, b) => a.marginDragPts - b.marginDragPts || a.profit - b.profit)
+    .slice(0, 15);
 
   const customerRows = [...custAgg.values()]
     .map((ca) => {
@@ -2190,6 +2314,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     bands,
     productRows,
     productById: new Map(productRows.map((r) => [r.fgId, r])),
+    priceLeverById,
     topProfitGenerators,
     topMarginDrags,
     topPriceLevers,
@@ -2206,5 +2331,301 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     dateRange: { minDate, maxDate },
     fallbackPriceLines,
     skippedNonFgLines,
+  };
+}
+
+/**
+ * Compute an isolated per-product interactive What-If sandbox for the Inspector Drawer.
+ * Supports simultaneous simulation of:
+ *   - Selling price adjustment (`priceDelta` per case)
+ *   - Batch yield (`batchYield` — spreads ingredients & labor across new yield while keeping per-case packaging constant)
+ *   - Direct/total Bakery & Packaging labor batch hours (`bakeryHrsBatch`, `pkgHrsBatch`)
+ *   - Inline BOM line overrides (`lineOverrides[path] = { unitCost?, qtyPerUnit? }`) at any depth
+ *   - Forecast volume (`simCases`)
+ */
+export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow = null, settings = DEFAULT_SETTINGS) {
+  const id = Number(fgId);
+  const fg = (model?.fgRows || []).find((f) => f.id === id);
+  if (!fg) return null;
+
+  const baseCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
+  const baseYield = fg.yieldQty > 0 ? fg.yieldQty : 1;
+  const tree = fg.bomId ? buildBomTree(catalog, model, id) : null;
+  const lineOverrides = sim.lineOverrides || {};
+
+  const bucketKeyForLeaf = (node) => {
+    if (node.id === LABOR_BAKERY_ID) return 'laborBakery';
+    if (node.id === LABOR_PACKAGING_ID) return 'laborPackaging';
+    if (node.id === OVERHEAD_EXPENSES_ID || node.id === WATER_ID || node.property === 'overhead') return 'overhead';
+    if ((node.category || '').toLowerCase() === 'packaging') return 'packaging';
+    if (node.property === 'raw_material') return 'ingredients';
+    return 'unresolved';
+  };
+
+  let hasLineOverrides = false;
+
+  const evalNode = (node, parentPath, qtyScaleFromParent = 1) => {
+    const nodePath = parentPath ? `${parentPath}>${node.id}` : String(node.id);
+    const ov = lineOverrides[nodePath] || null;
+    const baseQty = node.pullQtyPerRootUnit * qtyScaleFromParent;
+    const simQty = ov && ov.qtyPerUnit != null && Number.isFinite(Number(ov.qtyPerUnit))
+      ? Math.max(0, Number(ov.qtyPerUnit))
+      : baseQty;
+    const qtyModified = ov && ov.qtyPerUnit != null && Math.abs(simQty - baseQty) >= 0.0001;
+
+    const baseUnitCost = node.whatIfUnit;
+    let simUnitCost = baseUnitCost;
+    let costModified = false;
+    const comps = { ingredients: 0, packaging: 0, laborBakery: 0, laborPackaging: 0, overhead: 0, unresolved: 0 };
+    let simChildren = [];
+    let anyChildModified = false;
+
+    const hasExplicitCostOv = ov && ov.unitCost != null && Number.isFinite(Number(ov.unitCost));
+    if (hasExplicitCostOv) {
+      simUnitCost = Math.max(0, Number(ov.unitCost));
+      costModified = Math.abs(simUnitCost - baseUnitCost) >= 0.0001;
+    }
+
+    if (node.children && node.children.length > 0 && !hasExplicitCostOv) {
+      const childRatio = baseQty > 0 ? simQty / baseQty : 0;
+      let sumChildrenLineCost = 0;
+      for (const ch of node.children) {
+        const res = evalNode(ch, nodePath, childRatio * qtyScaleFromParent);
+        simChildren.push(res);
+        sumChildrenLineCost += res.simLineCost;
+        for (const k of Object.keys(comps)) comps[k] += res.comps[k];
+        if (res.isModified || res.anyChildModified) anyChildModified = true;
+      }
+      if (simQty > 0) {
+        simUnitCost = sumChildrenLineCost / simQty;
+      }
+      if (anyChildModified) costModified = Math.abs(simUnitCost - baseUnitCost) >= 0.0001;
+    } else {
+      const lineCost = simQty * simUnitCost;
+      if (node.property === 'work_in_progress' && model?.rollup?.get(node.id)) {
+        // Scale WIP component breakdown proportionally when WIP unit cost is overridden directly
+        const wComps = model.rollup.get(node.id).whatIfComponents || model.rollup.get(node.id).components;
+        const wSum = Object.values(wComps).reduce((s, v) => s + v, 0);
+        if (wSum > 0) {
+          for (const k of Object.keys(comps)) comps[k] = lineCost * (wComps[k] / wSum);
+        } else {
+          comps.ingredients = lineCost;
+        }
+      } else {
+        comps[bucketKeyForLeaf(node)] = lineCost;
+      }
+      if (node.children && node.children.length > 0) {
+        // Still attach children for display when WIP cost itself was overridden
+        simChildren = node.children.map((ch) => evalNode(ch, nodePath, 1));
+      }
+    }
+
+    const isModified = Boolean(qtyModified || costModified);
+    if (isModified) hasLineOverrides = true;
+    const baseLineCost = node.lineCostWhatIfPerRoot;
+    const simLineCost = simQty * simUnitCost;
+
+    return {
+      ...node,
+      nodePath,
+      baseQty,
+      simQty,
+      baseUnitCost,
+      simUnitCost,
+      baseLineCost,
+      simLineCost,
+      lineCostDelta: simLineCost - baseLineCost,
+      qtyModified,
+      costModified,
+      isModified,
+      anyChildModified,
+      comps,
+      children: simChildren,
+    };
+  };
+
+  let simTreeChildren = [];
+  const simComps = { ingredients: 0, packaging: 0, laborBakery: 0, laborPackaging: 0, overhead: 0, unresolved: 0 };
+
+  if (tree && tree.children.length) {
+    for (const ch of tree.children) {
+      const evaluated = evalNode(ch, '', 1);
+      simTreeChildren.push(evaluated);
+      for (const k of Object.keys(simComps)) simComps[k] += evaluated.comps[k];
+    }
+  } else {
+    for (const k of Object.keys(simComps)) simComps[k] = fg.components?.[k] || 0;
+  }
+
+  // Bakery & Packaging labor batch-hour overrides
+  const bakeryRate = model?.rollup?.get(LABOR_BAKERY_ID)?.whatIfUnit ?? catalog?.items?.[LABOR_BAKERY_ID]?.stdCost ?? 23.4;
+  const pkgRate = model?.rollup?.get(LABOR_PACKAGING_ID)?.whatIfUnit ?? catalog?.items?.[LABOR_PACKAGING_ID]?.stdCost ?? 21.0;
+
+  // Derive current per-case labor hours after any line-level edits
+  const lineBakeryHrsPerCase = bakeryRate > 0 ? simComps.laborBakery / bakeryRate : fg.laborBakeryHrs;
+  const linePkgHrsPerCase = pkgRate > 0 ? simComps.laborPackaging / pkgRate : fg.laborPackagingHrs;
+  const baseBakeryHrsBatch = roundTo(fg.laborBakeryHrs * baseYield, 3);
+  const basePkgHrsBatch = roundTo(fg.laborPackagingHrs * baseYield, 3);
+
+  const bakeryHrsBatchOverridden =
+    sim.bakeryHrsBatch != null && Number.isFinite(Number(sim.bakeryHrsBatch)) && Math.abs(Number(sim.bakeryHrsBatch) - baseBakeryHrsBatch) >= 0.005;
+  const pkgHrsBatchOverridden =
+    sim.pkgHrsBatch != null && Number.isFinite(Number(sim.pkgHrsBatch)) && Math.abs(Number(sim.pkgHrsBatch) - basePkgHrsBatch) >= 0.005;
+
+  let simBakeryHrsPerCase = lineBakeryHrsPerCase;
+  let simPkgHrsPerCase = linePkgHrsPerCase;
+  if (bakeryHrsBatchOverridden) {
+    simBakeryHrsPerCase = Math.max(0, Number(sim.bakeryHrsBatch)) / baseYield;
+    simComps.laborBakery = simBakeryHrsPerCase * bakeryRate;
+  }
+  if (pkgHrsBatchOverridden) {
+    simPkgHrsPerCase = Math.max(0, Number(sim.pkgHrsBatch)) / baseYield;
+    simComps.laborPackaging = simPkgHrsPerCase * pkgRate;
+  }
+
+  // Batch Yield override: spreads ingredients, labor & overhead across new yield while keeping packaging per-case constant
+  const simYield =
+    sim.batchYield != null && Number.isFinite(Number(sim.batchYield)) && Number(sim.batchYield) > 0
+      ? Number(sim.batchYield)
+      : baseYield;
+  const yieldOverridden = Math.abs(simYield - baseYield) >= 0.01;
+  if (yieldOverridden) {
+    const scale = baseYield / simYield;
+    simComps.ingredients *= scale;
+    simComps.laborBakery *= scale;
+    simComps.laborPackaging *= scale;
+    simComps.overhead *= scale;
+    simComps.unresolved *= scale;
+    simBakeryHrsPerCase *= scale;
+    simPkgHrsPerCase *= scale;
+  }
+
+  const simCost =
+    simComps.ingredients +
+    simComps.packaging +
+    simComps.laborBakery +
+    simComps.laborPackaging +
+    simComps.overhead +
+    simComps.unresolved;
+  const costDelta = simCost - baseCost;
+
+  // Selling Price simulation across all customer accounts
+  const priceDelta = Number.isFinite(Number(sim.priceDelta)) ? Number(sim.priceDelta) : 0;
+  const priceOverridden = Math.abs(priceDelta) >= 0.005;
+
+  const basePrimaryPrice = fg.effectivePrice || 0;
+  const simPrimaryPrice = Math.max(0, basePrimaryPrice + priceDelta);
+  const basePrimaryProfit = basePrimaryPrice > 0 ? basePrimaryPrice - baseCost : null;
+  const simPrimaryProfit = simPrimaryPrice > 0 ? simPrimaryPrice - simCost : null;
+  const basePrimaryMargin = marginPct(basePrimaryPrice, baseCost);
+  const simPrimaryMargin = marginPct(simPrimaryPrice, simCost);
+
+  const accountEntries = fg.accountEntries.map((ae) => {
+    const sp = ae.price > 0 ? Math.max(0, ae.price + priceDelta) : (priceOverridden && ae.isDefault ? simPrimaryPrice : 0);
+    const sProfit = sp > 0 ? sp - simCost : null;
+    const sMargin = marginPct(sp, simCost);
+    return {
+      ...ae,
+      simPrice: sp,
+      simProfit: sProfit,
+      simMargin: sMargin,
+      simBand: classifyMarginBand(sMargin, sp, settings),
+    };
+  });
+
+  // Volume Break-Even analysis (how much volume could drop on a price rise, or must grow on a discount/cost hike)
+  let breakevenVolPct = null;
+  let breakevenCasesDelta = null;
+  const baseCases = salesRow?.casesSold || 0;
+  if (
+    (priceOverridden || Math.abs(costDelta) >= 0.005) &&
+    basePrimaryProfit != null &&
+    basePrimaryProfit > 0.01 &&
+    simPrimaryProfit != null &&
+    simPrimaryProfit > 0.01
+  ) {
+    breakevenVolPct = (basePrimaryProfit / simPrimaryProfit - 1) * 100;
+    if (baseCases > 0) {
+      breakevenCasesDelta = baseCases * (breakevenVolPct / 100);
+    }
+  }
+
+  // Period / Forecast Sales & Profit projection (anchored to un-simulated baseAvgBilledPrice to avoid double-counting global price levers)
+  const casesOverridden =
+    sim.simCases != null && Number.isFinite(Number(sim.simCases)) && Math.abs(Number(sim.simCases) - baseCases) >= 0.5;
+  const simCases = casesOverridden ? Math.max(0, Number(sim.simCases)) : baseCases;
+  const baseAvgPrice =
+    salesRow?.baseAvgBilledPrice > 0
+      ? salesRow.baseAvgBilledPrice
+      : salesRow?.avgBilledPrice > 0
+        ? salesRow.avgBilledPrice
+        : basePrimaryPrice;
+  const simAvgPrice = Math.max(0, baseAvgPrice + priceDelta);
+  const basePeriodRevenue =
+    salesRow?.baseRevenue != null
+      ? salesRow.baseRevenue
+      : salesRow?.revenue != null
+        ? salesRow.revenue
+        : baseCases * baseAvgPrice;
+  const simPeriodRevenue = simCases * simAvgPrice;
+  const basePeriodProfit = basePeriodRevenue - baseCases * baseCost;
+  const simPeriodProfit = simCases * (simAvgPrice - simCost);
+  const periodProfitDelta = simPeriodProfit - basePeriodProfit;
+  const simPeriodMargin = simPeriodRevenue > 0 ? (simPeriodProfit / simPeriodRevenue) * 100 : simPrimaryMargin;
+  const simTotalLaborHrs = simCases * (simBakeryHrsPerCase + simPkgHrsPerCase);
+  const simProfitPerLaborHr = simTotalLaborHrs > 0 ? simPeriodProfit / simTotalLaborHrs : null;
+
+  const isDirty = Boolean(
+    priceOverridden ||
+    yieldOverridden ||
+    bakeryHrsBatchOverridden ||
+    pkgHrsBatchOverridden ||
+    hasLineOverrides ||
+    casesOverridden
+  );
+
+  return {
+    fg,
+    isDirty,
+    baseCost,
+    simCost,
+    costDelta,
+    baseComponents: fg.components,
+    simComponents: simComps,
+    baseYield,
+    simYield,
+    yieldOverridden,
+    baseBakeryHrsBatch,
+    simBakeryHrsBatch: bakeryHrsBatchOverridden ? Math.max(0, Number(sim.bakeryHrsBatch)) : roundTo(lineBakeryHrsPerCase * baseYield, 3),
+    bakeryHrsBatchOverridden,
+    basePkgHrsBatch,
+    simPkgHrsBatch: pkgHrsBatchOverridden ? Math.max(0, Number(sim.pkgHrsBatch)) : roundTo(linePkgHrsPerCase * baseYield, 3),
+    pkgHrsBatchOverridden,
+    simBakeryHrsPerCase,
+    simPkgHrsPerCase,
+    priceDelta,
+    priceOverridden,
+    basePrimaryPrice,
+    simPrimaryPrice,
+    basePrimaryProfit,
+    simPrimaryProfit,
+    basePrimaryMargin,
+    simPrimaryMargin,
+    simPrimaryBand: classifyMarginBand(simPrimaryMargin, simPrimaryPrice, settings),
+    accountEntries,
+    breakevenVolPct,
+    breakevenCasesDelta,
+    baseCases,
+    simCases,
+    casesOverridden,
+    basePeriodRevenue,
+    simPeriodRevenue,
+    basePeriodProfit,
+    simPeriodProfit,
+    periodProfitDelta,
+    simPeriodMargin,
+    simProfitPerLaborHr,
+    hasLineOverrides,
+    treeChildren: simTreeChildren,
   };
 }

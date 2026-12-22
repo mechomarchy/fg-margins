@@ -3,20 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FG Margins — Authentic Gourmet BakeShop</title>
-  <meta name="description" content="Finished Goods margins workbench, multi-account pricing tracker, multi-level BOM cost audit, and What-If simulator synced with Wherefour ERP." />
-  <meta name="theme-color" content="#f5f5f5" />
+  <title>The Calculator</title>
+  <meta name="description" content="Margins, profit analytics, multi-account pricing, multi-level BOM cost audit, and What-If simulator synced with Wherefour ERP." />
+  <meta name="theme-color" content="#ebeff5" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <meta name="apple-mobile-web-app-title" content="FG Margins" />
-  <link rel="manifest" href="./manifest.json?v=5" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=5" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=5" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=5" />
+  <meta name="apple-mobile-web-app-title" content="The Calculator" />
+  <link rel="manifest" href="./manifest.json?v=6" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=6" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=6" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=6" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=5" />
+  <link rel="stylesheet" href="./styles.css?v=6" />
 </head>
 <body>
   <div class="app-shell">
@@ -26,7 +26,7 @@
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">%</span>
           <div class="brand-text">
-            <h1 class="brand-title">FG Margins</h1>
+            <h1 class="brand-title">The Calculator</h1>
             <span class="brand-sub" id="snapshotMeta">Loading snapshot…</span>
           </div>
         </div>
@@ -102,40 +102,6 @@
       </div>
     </div>
 
-    <!-- KPI Summary & Filter Cards Strip -->
-    <section class="kpi-strip" id="kpiStrip" aria-label="Key margin metrics and filters">
-      <button type="button" class="kpi-card active" data-kpi-action="all">
-        <span class="kpi-label" id="kpiAvgLabel">Avg Margin (All)</span>
-        <span class="kpi-value" id="kpiAvgMargin">—</span>
-        <span class="kpi-sub" id="kpiAvgSub">—</span>
-      </button>
-      <button type="button" class="kpi-card kpi-danger" data-kpi-action="low">
-        <span class="kpi-label">Under 30% Alert</span>
-        <span class="kpi-value" id="kpiLowCount">—</span>
-        <span class="kpi-sub" id="kpiLowSub">—</span>
-      </button>
-      <button type="button" class="kpi-card kpi-amber" data-kpi-action="watch">
-        <span class="kpi-label">Watch (30–45%)</span>
-        <span class="kpi-value" id="kpiWatchCount">—</span>
-        <span class="kpi-sub">Target band review</span>
-      </button>
-      <button type="button" class="kpi-card kpi-green" data-kpi-action="healthy">
-        <span class="kpi-label">Healthy (&ge; 45%)</span>
-        <span class="kpi-value" id="kpiHealthyCount">—</span>
-        <span class="kpi-sub" id="kpiHealthySub">—</span>
-      </button>
-      <button type="button" class="kpi-card kpi-cyan" data-kpi-action="multi">
-        <span class="kpi-label">Multi-Account Prices</span>
-        <span class="kpi-value" id="kpiAccountCount">—</span>
-        <span class="kpi-sub">Same std cost · own margin</span>
-      </button>
-      <button type="button" class="kpi-card kpi-indigo" data-kpi-action="audit" data-admin-only="1" hidden>
-        <span class="kpi-label">Stale Std Costs</span>
-        <span class="kpi-value" id="kpiStaleCount">—</span>
-        <span class="kpi-sub" id="kpiStaleSub">—</span>
-      </button>
-    </section>
-
     <!-- Main Workbench Body -->
     <main class="main-content">
 
@@ -143,35 +109,76 @@
            TAB 1: MARGINS WORKBENCH
            ================================================================ -->
       <section class="tab-panel active" id="panel-margins" role="tabpanel">
-        <!-- Account / Customer Pricing Bar (auto-synced from Wherefour Price Tiers & Customer Orders) -->
-        <div class="account-bar">
-          <div class="account-pills" id="accountPills" role="group" aria-label="Customer pricing account">
-            <!-- Populated dynamically from Wherefour -->
+        <!-- Top Controls Row (aligned identically to Profits tab) -->
+        <div class="page-controls-row">
+          <div class="account-bar page-acct-bar">
+            <div class="account-pills" id="accountPills" role="group" aria-label="Customer pricing account">
+              <!-- Populated dynamically from Wherefour -->
+            </div>
+            <button type="button" class="btn-xs acct-edit-btn" id="btnEditAccountCatalog" hidden title="Edit &amp; lock which Finished Goods appear in this customer&rsquo;s catalog">
+              Edit Catalog
+            </button>
+          </div>
+
+          <div class="page-controls-right">
+            <div class="search-wrap search-wrap-top">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="search" id="marginsSearch" class="search-input" placeholder="Search product, SKU, or ingredient…" autocomplete="off" />
+            </div>
+
+            <div class="toolbar-actions" data-admin-only="1" hidden>
+              <button type="button" class="btn-sm btn-outline" id="btnExportCsv" title="Download Excel-ready CSV">
+                CSV
+              </button>
+              <button type="button" class="btn-sm btn-outline" id="btnPrint" title="Print margin worksheet">
+                Print
+              </button>
+            </div>
           </div>
         </div>
 
-        <!-- Search & Admin Audit Tools -->
-        <div class="toolbar">
-          <div class="search-wrap">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input type="search" id="marginsSearch" class="search-input" placeholder="Search product, SKU, or ingredient…" autocomplete="off" />
-          </div>
+        <!-- Full-Width KPI Summary & Filter Cards Strip (unified with Profits KPI cards) -->
+        <section class="kpi-strip" id="kpiStrip" aria-label="Key margin metrics and filters">
+          <button type="button" class="kpi-card active" data-kpi-action="all">
+            <span class="kpi-label" id="kpiAvgLabel">Avg Margin (All)</span>
+            <span class="kpi-value" id="kpiAvgMargin">—</span>
+            <span class="kpi-sub" id="kpiAvgSub">—</span>
+          </button>
+          <button type="button" class="kpi-card kpi-danger" data-kpi-action="low">
+            <span class="kpi-label">Under 30% Alert</span>
+            <span class="kpi-value" id="kpiLowCount">—</span>
+            <span class="kpi-sub" id="kpiLowSub">—</span>
+          </button>
+          <button type="button" class="kpi-card kpi-amber" data-kpi-action="watch">
+            <span class="kpi-label">Watch (30–45%)</span>
+            <span class="kpi-value" id="kpiWatchCount">—</span>
+            <span class="kpi-sub">Target band review</span>
+          </button>
+          <button type="button" class="kpi-card kpi-green" data-kpi-action="healthy">
+            <span class="kpi-label">Healthy (&ge; 45%)</span>
+            <span class="kpi-value" id="kpiHealthyCount">—</span>
+            <span class="kpi-sub" id="kpiHealthySub">—</span>
+          </button>
+          <button type="button" class="kpi-card kpi-cyan" data-kpi-action="multi">
+            <span class="kpi-label">Multi-Account Prices</span>
+            <span class="kpi-value" id="kpiAccountCount">—</span>
+            <span class="kpi-sub">Same std cost · own margin</span>
+          </button>
+          <button type="button" class="kpi-card kpi-indigo" data-kpi-action="audit" data-admin-only="1" hidden>
+            <span class="kpi-label">Stale Std Costs</span>
+            <span class="kpi-value" id="kpiStaleCount">—</span>
+            <span class="kpi-sub" id="kpiStaleSub">—</span>
+          </button>
+        </section>
 
-          <div class="filter-pills" id="marginFilters" data-admin-only="1" hidden>
+        <!-- Admin Audit Filter Pills (Admin Mode only) -->
+        <div class="toolbar" data-admin-only="1" hidden>
+          <div class="filter-pills" id="marginFilters">
             <button type="button" class="fpill" data-filter="stale">Stale Cost</button>
             <button type="button" class="fpill" data-filter="wodrift">WO Drift</button>
             <button type="button" class="fpill" data-filter="redflag">Red Flags</button>
             <button type="button" class="fpill" data-filter="unpriced">No Price</button>
             <button type="button" class="fpill" data-filter="ignored" id="pillIgnoredFilter" hidden>Hidden (0)</button>
-          </div>
-
-          <div class="toolbar-actions" data-admin-only="1" hidden>
-            <button type="button" class="btn-sm btn-outline" id="btnExportCsv" title="Download Excel-ready CSV">
-              CSV
-            </button>
-            <button type="button" class="btn-sm btn-outline" id="btnPrint" title="Print margin worksheet">
-              Print
-            </button>
           </div>
         </div>
 
@@ -365,7 +372,7 @@
           <div>
             <h2>What-If Ingredient &amp; Labor Rate Simulator</h2>
             <p class="muted">
-              Read-only sandbox: tweak hourly labor rates or any raw material cost to preview live multi-level BOM &amp; margin impact on your screen — never saves or changes anything in Wherefour.
+              Read-only sandbox: tweak hourly labor rates or any raw material cost to preview live multi-level BOM &amp; margin impact — never modifies Wherefour.
             </p>
           </div>
           <div class="audit-hero-actions">
@@ -375,25 +382,35 @@
 
         <div class="whatif-layout">
           <div class="whatif-controls">
-            <div class="card-box">
-              <h3>Hourly Labor Rates</h3>
-              <div class="shock-grid" id="laborControls"></div>
+            <div class="lever-pane">
+              <div class="lever-pane-head">
+                <span class="lever-col-title">
+                  Hourly Labor Rates
+                  <span class="count-chip">2 Rates</span>
+                </span>
+              </div>
+              <div class="lever-pane-pad">
+                <div class="shock-grid" id="laborControls"></div>
+              </div>
             </div>
 
-            <div class="card-box">
-              <div class="section-head">
-                <h3>Raw Materials (Ranked by Impact)</h3>
-                <input type="search" id="whatIfSearch" class="search-input compact" placeholder="Filter 274 RMs…" />
+            <div class="lever-pane">
+              <div class="lever-pane-head">
+                <span class="lever-col-title">
+                  Raw Materials
+                  <span class="count-chip" id="whatIfRmCount">0 RMs</span>
+                </span>
+                <input type="search" id="whatIfSearch" class="lever-search" placeholder="Filter raw materials…" autocomplete="off" />
               </div>
               <div class="rm-sim-list" id="rmSimList"></div>
             </div>
           </div>
 
           <div class="whatif-results">
-            <div class="card-box">
-              <div class="section-head">
-                <h3>Simulated Margin Impact</h3>
-                <span class="muted" id="simSummaryLine">Adjust any rate or ingredient above.</span>
+            <div class="lever-pane">
+              <div class="lever-pane-head">
+                <span class="lever-col-title">Simulated Margin Impact</span>
+                <span class="muted" id="simSummaryLine" style="font-size:12px;font-weight:600">Adjust any rate or ingredient above.</span>
               </div>
               <div class="table-scroll">
                 <table class="data-table">
@@ -421,16 +438,16 @@
            TAB 3: WHERE-USED EXPLORER (RMs, OHs, WIPs)
            ================================================================ -->
       <section class="tab-panel" id="panel-whereused" role="tabpanel" hidden>
-        <div class="toolbar">
-          <div class="search-wrap">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input type="search" id="whereUsedSearch" class="search-input" placeholder="Search raw materials, labor, packaging, or WIPs…" />
-          </div>
+        <div class="profits-table-toolbar">
           <div class="filter-pills" id="whereUsedFilter">
             <button type="button" class="fpill active" data-wu="all">All Inputs</button>
             <button type="button" class="fpill" data-wu="raw_material">Raw Materials</button>
             <button type="button" class="fpill" data-wu="packaging">Packaging</button>
             <button type="button" class="fpill" data-wu="work_in_progress">WIPs</button>
+          </div>
+          <div class="search-wrap" style="max-width:300px;min-width:200px">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="search" id="whereUsedSearch" class="search-input" placeholder="Search raw materials, labor, packaging, or WIPs…" autocomplete="off" />
           </div>
         </div>
 
@@ -525,6 +542,7 @@
       </div>
       <button type="button" class="icon-close" id="btnCloseDrawer" aria-label="Close inspector">&times;</button>
     </div>
+    <div class="drawer-sandbox-dock" id="drawerSandboxDock"></div>
     <div class="drawer-body" id="drawerBody"></div>
   </aside>
 
@@ -561,6 +579,49 @@
   </div>
 
   <!-- ====================================================================
+       MODAL: PROFITS INSIGHTS POP-UP (REVENUE MIX OR MONEY MAKERS / DRAINS)
+       ==================================================================== -->
+  <div class="modal-backdrop" id="insightsModal" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="insightsModalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="insightsModalTitle">Profit Insights</h2>
+          <p class="muted" id="insightsModalSub"></p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="insightsModal">&times;</button>
+      </div>
+      <div class="modal-body" id="insightsModalBody"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn-outline" id="btnInsightsModalSwitch">Switch View</button>
+        <button type="button" class="btn-primary" data-close-modal="insightsModal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================
+       MODAL: EDIT CUSTOMER CATALOG (ADMIN CURATION & SYNC LOCK)
+       ==================================================================== -->
+  <div class="modal-backdrop" id="catalogModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="catalogModalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="catalogModalTitle">Edit Customer Catalog</h2>
+          <p class="muted" id="catalogModalSub">Select the exact Finished Goods sold to this customer.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="catalogModal">&times;</button>
+      </div>
+      <div class="modal-body" id="catalogModalBody"></div>
+      <div class="modal-footer">
+        <span class="muted" id="catalogModalCount" style="font-size:12px;font-weight:700">0 items selected</span>
+        <div class="modal-footer-right">
+          <button type="button" class="btn-outline" data-close-modal="catalogModal">Cancel</button>
+          <button type="button" class="btn-primary" id="btnSaveAccountCatalog">Save Catalog</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================
        MODAL: PIN UNLOCK (EDIT MODE)
        ==================================================================== -->
   <div class="modal-backdrop" id="pinModal" hidden>
@@ -589,6 +650,6 @@
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=5"></script>
+  <script type="module" src="./app.js?v=6"></script>
 </body>
 </html>
