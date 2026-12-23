@@ -30,7 +30,7 @@ export const DEFAULT_ACCOUNTS = [
 ];
 
 export const DEFAULT_SETTINGS = {
-  redThreshold: 30,
+  redThreshold: 40,
   yellowThreshold: 45,
   defaultTargetMargin: 45,
   editPinHash: '',
@@ -39,6 +39,120 @@ export const DEFAULT_SETTINGS = {
   wipDecimals: 4,
   fgDecimals: 2,
 };
+
+export const DEFAULT_FORECAST_ASSUMPTIONS = {
+  elasticity: 0.5,      // Volume drop ratio per +100% price rise (0.5 => -5% vol per +10% price)
+  applyToCuts: false,   // Conservative default: price cuts do NOT assume automatic volume gains
+  maxHikePct: 20,       // Bulk playbook guardrail max price increase % (0 = uncapped)
+  itemOverrides: {},    // { [fgId]: { mode: 'auto' | 'keep' | 'drop', elasticity?: number } }
+};
+
+/**
+ * Project volume change for a single SKU given a baseline & simulated price
+ * under linear proportional price sensitivity ("Assume That" function).
+ */
+export function projectElasticityVolume(baseCases, basePrice, simPrice, elasticity = 0.5, options = {}) {
+  const bCases = Math.max(0, Number(baseCases) || 0);
+  const bPrice = Math.max(0, Number(basePrice) || 0);
+  const sPrice = Math.max(0, Number(simPrice) || 0);
+  const ov = options.override || null;
+  const applyToCuts = Boolean(options.applyToCuts);
+  const globalE = Math.max(0, Number(elasticity) || 0);
+  const effE = ov && ov.elasticity != null && Number.isFinite(Number(ov.elasticity))
+    ? Math.max(0, Number(ov.elasticity))
+    : globalE;
+
+  const priceChangePct = bPrice > 0 ? ((sPrice - bPrice) / bPrice) * 100 : 0;
+
+  if (ov && ov.mode === 'drop') {
+    return {
+      projectedCases: 0,
+      volumeChangePct: bCases > 0 ? -100 : 0,
+      priceChangePct,
+      mode: 'drop',
+      effectiveElasticity: effE,
+    };
+  }
+  if (ov && ov.mode === 'keep') {
+    return {
+      projectedCases: bCases,
+      volumeChangePct: 0,
+      priceChangePct,
+      mode: 'keep',
+      effectiveElasticity: 0,
+    };
+  }
+  if (bCases <= 0 || bPrice <= 0 || Math.abs(sPrice - bPrice) < 0.005 || effE <= 0) {
+    return {
+      projectedCases: bCases,
+      volumeChangePct: 0,
+      priceChangePct,
+      mode: 'auto',
+      effectiveElasticity: effE,
+    };
+  }
+
+  let volChangePct = 0;
+  if (priceChangePct > 0) {
+    volChangePct = -Math.min(100, effE * priceChangePct);
+  } else if (priceChangePct < 0 && applyToCuts) {
+    volChangePct = Math.min(150, effE * Math.abs(priceChangePct));
+  }
+
+  const projectedCases = Math.max(0, roundTo(bCases * (1 + volChangePct / 100), 2));
+  return {
+    projectedCases,
+    volumeChangePct: roundTo(volChangePct, 2),
+    priceChangePct: roundTo(priceChangePct, 2),
+    mode: 'auto',
+    effectiveElasticity: effE,
+  };
+}
+
+/**
+ * Compute theoretical profit-maximizing price P* under linear volume sensitivity:
+ *   Q(P) = Q0 * (1 - e * (P - P0) / P0)
+ *   Pi(P) = (P - C) * Q(P)  =>  P* = 0.5 * (C + P0 * (1 + 1 / e))
+ * Clamped to optional maxHikePct / maxCutPct guardrails and never below cost.
+ */
+export function computeOptimalPriceForItem(basePrice, unitCost, elasticity = 0.5, options = {}) {
+  const p0 = Number(basePrice) || 0;
+  const c = Math.max(0, Number(unitCost) || 0);
+  const e = Math.max(0, Number(elasticity) || 0);
+  const maxHikePct = options.maxHikePct != null && Number(options.maxHikePct) > 0 ? Number(options.maxHikePct) : null;
+  const allowCut = Boolean(options.allowCut);
+  const maxCutPct = options.maxCutPct != null && Number(options.maxCutPct) > 0 ? Number(options.maxCutPct) : 15;
+
+  if (p0 <= 0) return null;
+
+  let pStar;
+  if (e <= 0.0001) {
+    // Zero volume loss => highest price allowed by cap (or +20% if uncapped)
+    const fallbackPct = maxHikePct ?? 20;
+    pStar = p0 * (1 + fallbackPct / 100);
+  } else {
+    pStar = 0.5 * (c + p0 * (1 + 1 / e));
+  }
+
+  // Never suggest a price below cost (would lose money per case)
+  if (c > 0 && pStar < c * 1.02) {
+    pStar = c * 1.05;
+  }
+
+  if (!allowCut && pStar < p0) {
+    pStar = p0;
+  }
+  if (allowCut && pStar < p0) {
+    const minP = Math.max(c * 1.05, p0 * (1 - maxCutPct / 100));
+    if (pStar < minP) pStar = minP;
+  }
+  if (maxHikePct != null && pStar > p0) {
+    const maxP = p0 * (1 + maxHikePct / 100);
+    if (pStar > maxP) pStar = maxP;
+  }
+
+  return roundTo(pStar, 2);
+}
 
 export function roundTo(val, decimals = 2) {
   if (val == null || !Number.isFinite(val)) return null;
@@ -1808,7 +1922,12 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
   const hiddenAccountSet = new Set(options.hiddenAccountIds || []);
   const whatIfPriceDeltas = options.whatIfPriceDeltas || {};
   const whatIfProductSims = options.whatIfProductSims || {};
+  const forecastAssumptions = options.forecastAssumptions || null;
   const hasPriceWhatIf = Object.values(whatIfPriceDeltas).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005);
+  const hasDropOverride = Boolean(
+    forecastAssumptions?.itemOverrides &&
+    Object.values(forecastAssumptions.itemOverrides).some((ov) => ov && ov.mode === 'drop')
+  );
   const settings = { ...DEFAULT_SETTINGS, ...(options.settings || {}) };
   const nowDate = options.nowDate ? new Date(options.nowDate) : new Date();
 
@@ -1823,11 +1942,13 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
   let openOrderCountInWindow = 0;
   let completeOrderCountInWindow = 0;
   let totalCases = 0;
+  let baseTotalCases = 0;
   let totalRevenue = 0;
   let baseTotalRevenue = 0;
   let totalCogs = 0;
   let baseTotalCogs = 0;
   let totalLaborHours = 0;
+  let baseTotalLaborHours = 0;
   let totalLaborCost = 0;
   let fallbackPriceLines = 0;
   let skippedNonFgLines = 0;
@@ -1886,15 +2007,18 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
       const lineProfit = lineRev - lineCogs;
       const lineBaseProfit = lineBaseRev - lineBaseCogs;
       const lineLaborHrs = qty * (fg.totalLaborHrs || 0);
+      const lineBaseLaborHrs = qty * ((fg.baseLaborBakeryHrs ?? fg.laborBakeryHrs ?? 0) + (fg.baseLaborPackagingHrs ?? fg.laborPackagingHrs ?? 0));
       const lineLaborCost = qty * (fg.totalLabor || 0);
 
       orderHasValidLine = true;
       totalCases += qty;
+      baseTotalCases += qty;
       baseTotalRevenue += lineBaseRev;
       totalRevenue += lineRev;
       totalCogs += lineCogs;
       baseTotalCogs += lineBaseCogs;
       totalLaborHours += lineLaborHrs;
+      baseTotalLaborHours += lineBaseLaborHrs;
       totalLaborCost += lineLaborCost;
 
       // Product aggregation
@@ -1906,6 +2030,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
           name: fg.name,
           sku: fg.sku,
           uom: fg.uom,
+          baseCasesSold: 0,
           casesSold: 0,
           orderCount: 0,
           baseRevenue: 0,
@@ -1914,12 +2039,16 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
           baseCogs: 0,
           profit: 0,
           baseProfit: 0,
+          baseLaborHours: 0,
           laborHours: 0,
           laborCost: 0,
+          volumeSource: 'baseline',
+          effectiveElasticity: 0,
           byAccount: new Map(),
         };
         prodAgg.set(fg.id, pa);
       }
+      pa.baseCasesSold += qty;
       pa.casesSold += qty;
       if (!orderFgSeen.has(fg.id)) {
         pa.orderCount += 1;
@@ -1931,6 +2060,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
       pa.baseCogs += lineBaseCogs;
       pa.profit += lineProfit;
       pa.baseProfit += lineBaseProfit;
+      pa.baseLaborHours += lineBaseLaborHrs;
       pa.laborHours += lineLaborHrs;
       pa.laborCost += lineLaborCost;
 
@@ -1941,16 +2071,24 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
           accountName: acc.name,
           accountShort: acc.shortName || acc.name,
           accountColor: acc.color || '#334155',
+          baseCases: 0,
           cases: 0,
+          baseRevenue: 0,
           revenue: 0,
+          baseCogs: 0,
           cogs: 0,
+          baseProfit: 0,
           profit: 0,
         };
         pa.byAccount.set(acc.id, pac);
       }
+      pac.baseCases += qty;
       pac.cases += qty;
+      pac.baseRevenue += lineBaseRev;
       pac.revenue += lineRev;
+      pac.baseCogs += lineBaseCogs;
       pac.cogs += lineCogs;
+      pac.baseProfit += lineBaseProfit;
       pac.profit += lineProfit;
 
       // Customer aggregation
@@ -1964,6 +2102,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
           isDefault: Boolean(acc.isDefault),
           orderIds: new Set(),
           skuProfitMap: new Map(),
+          baseCasesSold: 0,
           casesSold: 0,
           baseRevenue: 0,
           revenue: 0,
@@ -1975,6 +2114,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
         custAgg.set(acc.id, ca);
       }
       ca.orderIds.add(ord.id);
+      ca.baseCasesSold += qty;
       ca.casesSold += qty;
       ca.baseRevenue += lineBaseRev;
       ca.revenue += lineRev;
@@ -2009,45 +2149,94 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     }
   }
 
-  // Apply simulated case volume overrides (from Product Drawer Test Volume) globally into Total Revenue, COGS, Profit & Labor
+  // Helper: scale an existing sold product (and its customer shares proportionally) to a new case count
   let hasVolumeWhatIf = false;
+  const applyProductCasesChange = (pa, targetCases, source, effElasticity = 0) => {
+    const prevCases = pa.casesSold;
+    const deltaCases = targetCases - prevCases;
+    pa.volumeSource = source;
+    pa.effectiveElasticity = effElasticity;
+    if (Math.abs(deltaCases) < 0.001) return;
+
+    hasVolumeWhatIf = true;
+    const fg = pa.fg;
+    const unitCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
+    const priceDelta = Number(whatIfPriceDeltas[pa.fgId]) || 0;
+    const baseCases = pa.baseCasesSold ?? prevCases;
+    const baseAvgPrice = baseCases > 0 ? pa.baseRevenue / baseCases : (fg.baseEffectivePrice ?? fg.effectivePrice ?? 0);
+    const simAvgPrice = Math.max(0, baseAvgPrice + priceDelta);
+    const ratio = prevCases > 0 ? targetCases / prevCases : 0;
+
+    let addRev = 0;
+    let addCogs = 0;
+    if (prevCases > 0 && pa.byAccount.size > 0) {
+      for (const pac of pa.byAccount.values()) {
+        const nextPacCases = pac.cases * ratio;
+        const nextPacRev = pac.revenue * ratio;
+        const nextPacCogs = pac.cogs * ratio;
+        const nextPacProfit = nextPacRev - nextPacCogs;
+
+        const dCases = nextPacCases - pac.cases;
+        const dRev = nextPacRev - pac.revenue;
+        const dCogs = nextPacCogs - pac.cogs;
+        const dProfit = nextPacProfit - pac.profit;
+
+        pac.cases = nextPacCases;
+        pac.revenue = nextPacRev;
+        pac.cogs = nextPacCogs;
+        pac.profit = nextPacProfit;
+
+        addRev += dRev;
+        addCogs += dCogs;
+
+        const ca = custAgg.get(pac.accountId);
+        if (ca) {
+          ca.casesSold = Math.max(0, ca.casesSold + dCases);
+          ca.revenue = Math.max(0, ca.revenue + dRev);
+          ca.cogs = Math.max(0, ca.cogs + dCogs);
+          ca.profit = ca.revenue - ca.cogs;
+          ca.skuProfitMap.set(pa.fgId, (ca.skuProfitMap.get(pa.fgId) || 0) + dProfit);
+        }
+      }
+    } else {
+      addRev = deltaCases * simAvgPrice;
+      addCogs = deltaCases * unitCost;
+    }
+
+    const addLaborHrs = deltaCases * (fg.totalLaborHrs || 0);
+    const addLaborCost = deltaCases * (fg.totalLabor || 0);
+
+    pa.casesSold = targetCases;
+    pa.revenue = Math.max(0, pa.revenue + addRev);
+    pa.cogs = Math.max(0, pa.cogs + addCogs);
+    pa.profit = pa.revenue - pa.cogs;
+    pa.laborHours = Math.max(0, pa.laborHours + addLaborHrs);
+    pa.laborCost = Math.max(0, pa.laborCost + addLaborCost);
+
+    totalCases = Math.max(0, totalCases + deltaCases);
+    totalRevenue = Math.max(0, totalRevenue + addRev);
+    totalCogs = Math.max(0, totalCogs + addCogs);
+    totalLaborHours = Math.max(0, totalLaborHours + addLaborHrs);
+    totalLaborCost = Math.max(0, totalLaborCost + addLaborCost);
+  };
+
+  // 1. Apply explicit manual case volume overrides (from Product Drawer Test Volume)
+  const manuallyOverriddenVolumeIds = new Set();
   for (const [fgIdStr, ps] of Object.entries(whatIfProductSims)) {
     if (!ps || ps.simCases == null || !Number.isFinite(Number(ps.simCases))) continue;
     const fgId = Number(fgIdStr);
     const fg = fgById.get(fgId);
     if (!fg || fg.isIgnored) continue;
     const targetCases = Math.max(0, Number(ps.simCases));
-    const unitCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
-    const priceDelta = Number(whatIfPriceDeltas[fgId]) || 0;
+    manuallyOverriddenVolumeIds.add(fgId);
 
     let pa = prodAgg.get(fgId);
     if (pa) {
-      const baseCases = pa.casesSold;
-      const deltaCases = targetCases - baseCases;
-      if (Math.abs(deltaCases) < 0.001) continue;
-      hasVolumeWhatIf = true;
-      const baseAvgPrice = baseCases > 0 ? pa.baseRevenue / baseCases : (fg.baseEffectivePrice ?? fg.effectivePrice ?? 0);
-      const simAvgPrice = Math.max(0, baseAvgPrice + priceDelta);
-      const addRev = deltaCases * simAvgPrice;
-      const addCogs = deltaCases * unitCost;
-      const addLaborHrs = deltaCases * (fg.totalLaborHrs || 0);
-      const addLaborCost = deltaCases * (fg.totalLabor || 0);
-
-      pa.baseCasesSold = baseCases;
-      pa.casesSold = targetCases;
-      pa.revenue += addRev;
-      pa.cogs += addCogs;
-      pa.profit = pa.revenue - pa.cogs;
-      pa.laborHours = Math.max(0, pa.laborHours + addLaborHrs);
-      pa.laborCost = Math.max(0, pa.laborCost + addLaborCost);
-
-      totalCases += deltaCases;
-      totalRevenue += addRev;
-      totalCogs += addCogs;
-      totalLaborHours = Math.max(0, totalLaborHours + addLaborHrs);
-      totalLaborCost = Math.max(0, totalLaborCost + addLaborCost);
+      applyProductCasesChange(pa, targetCases, 'manual', 0);
     } else if (targetCases > 0) {
       hasVolumeWhatIf = true;
+      const unitCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
+      const priceDelta = Number(whatIfPriceDeltas[fgId]) || 0;
       const resolved = resolveFgForAccount(fg, accountView === 'all' ? defaultAccount.id : accountView, settings);
       const baseUnitPrice = resolved.basePrice ?? resolved.price ?? fg.baseEffectivePrice ?? 0;
       const simUnitPrice = Math.max(0, baseUnitPrice + priceDelta);
@@ -2070,8 +2259,11 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
         baseCogs: 0,
         profit: addRev - addCogs,
         baseProfit: 0,
+        baseLaborHours: 0,
         laborHours: addLaborHrs,
         laborCost: addLaborCost,
+        volumeSource: 'manual',
+        effectiveElasticity: 0,
         byAccount: new Map(),
       };
       prodAgg.set(fgId, pa);
@@ -2083,12 +2275,45 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     }
   }
 
+  // 2. Apply Forecasting & Planning volume sensitivity ("Assume That" elasticity & Drop SKU overrides)
+  if (forecastAssumptions) {
+    const globalE = Math.max(0, Number(forecastAssumptions.elasticity) || 0);
+    const applyToCuts = Boolean(forecastAssumptions.applyToCuts);
+    const itemOverrides = forecastAssumptions.itemOverrides || {};
+    for (const pa of prodAgg.values()) {
+      if (manuallyOverriddenVolumeIds.has(pa.fgId)) continue;
+      const ov = itemOverrides[pa.fgId] || null;
+      const priceDelta = Number(whatIfPriceDeltas[pa.fgId]) || 0;
+      const hasPriceChange = Math.abs(priceDelta) >= 0.005;
+      if (!hasPriceChange && (!ov || ov.mode !== 'drop')) continue;
+
+      const baseCases = pa.baseCasesSold ?? pa.casesSold;
+      const baseAvgPrice = baseCases > 0 ? pa.baseRevenue / baseCases : (pa.fg.baseEffectivePrice ?? pa.fg.effectivePrice ?? 0);
+      const simAvgPrice = Math.max(0, baseAvgPrice + priceDelta);
+      const proj = projectElasticityVolume(baseCases, baseAvgPrice, simAvgPrice, globalE, {
+        applyToCuts,
+        override: ov,
+      });
+      if (proj.mode === 'drop') {
+        applyProductCasesChange(pa, 0, 'drop', proj.effectiveElasticity);
+      } else if (Math.abs(proj.projectedCases - pa.casesSold) >= 0.001) {
+        applyProductCasesChange(pa, proj.projectedCases, 'elasticity', proj.effectiveElasticity);
+      } else if (ov && ov.mode === 'keep') {
+        pa.volumeSource = 'keep';
+        pa.effectiveElasticity = 0;
+      }
+    }
+  }
+
   const totalProfit = totalRevenue - totalCogs;
   const baseTotalProfit = baseTotalRevenue - baseTotalCogs;
   const whatIfProfitDelta = totalProfit - baseTotalProfit;
   const whatIfRevenueDelta = totalRevenue - baseTotalRevenue;
   const whatIfCogsDelta = totalCogs - baseTotalCogs;
-  const hasAnyWhatIf = Boolean(model?.hasWhatIf || hasPriceWhatIf || hasVolumeWhatIf);
+  const casesDelta = totalCases - baseTotalCases;
+  const casesDeltaPct = baseTotalCases > 0 ? (casesDelta / baseTotalCases) * 100 : 0;
+  const laborHoursDelta = totalLaborHours - baseTotalLaborHours;
+  const hasAnyWhatIf = Boolean(model?.hasWhatIf || hasPriceWhatIf || hasVolumeWhatIf || hasDropOverride);
   const blendedMargin = totalRevenue > 0 ? (totalProfit / totalRevenue) * 100 : null;
   const baseBlendedMargin = baseTotalRevenue > 0 ? (baseTotalProfit / baseTotalRevenue) * 100 : null;
   const whatIfMarginDeltaPts =
@@ -2101,24 +2326,30 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     if (pa.profit > 0) totalPositiveProfit += pa.profit;
   }
 
-  // Margin band breakdown (revenue & profit mix by product margin band)
-  const bands = {
+  // Margin band breakdown (both baseline and simulated revenue/profit mix)
+  const makeEmptyBands = () => ({
     negative: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
     low: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
     watch: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
     healthy: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
-  };
+  });
+  const bands = makeEmptyBands();
+  const baseBands = makeEmptyBands();
 
   const productRows = [];
   for (const pa of prodAgg.values()) {
     const baseCases = pa.baseCasesSold ?? pa.casesSold;
     const baseAvgBilledPrice =
       baseCases > 0 ? pa.baseRevenue / baseCases : (pa.fg.baseEffectivePrice ?? pa.fg.effectivePrice ?? 0);
-    const avgBilledPrice = pa.casesSold > 0 ? pa.revenue / pa.casesSold : 0;
     const priceDelta = Number(whatIfPriceDeltas[pa.fgId]) || 0;
-    const margin = pa.revenue > 0 ? (pa.profit / pa.revenue) * 100 : null;
+    const avgBilledPrice = pa.casesSold > 0 ? pa.revenue / pa.casesSold : Math.max(0, baseAvgBilledPrice + priceDelta);
+    const unitCost = pa.fg.whatIfUnit;
+    const margin = pa.casesSold > 0
+      ? (pa.revenue > 0 ? (pa.profit / pa.revenue) * 100 : null)
+      : marginPct(avgBilledPrice, unitCost);
     const baseMargin = pa.baseRevenue > 0 ? (pa.baseProfit / pa.baseRevenue) * 100 : null;
     const band = classifyMarginBand(margin, avgBilledPrice, settings);
+    const baseBand = classifyMarginBand(baseMargin, baseAvgBilledPrice, settings);
     const revWithout = totalRevenue - pa.revenue;
     const profWithout = totalProfit - pa.profit;
     const marginWithout = revWithout > 0 ? (profWithout / revWithout) * 100 : null;
@@ -2127,16 +2358,40 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     const revSharePct = totalRevenue > 0 ? (pa.revenue / totalRevenue) * 100 : null;
     const profitPerLaborHr = pa.laborHours > 0 ? pa.profit / pa.laborHours : null;
     const whatIfDelta = pa.profit - pa.baseProfit;
-    const priceToFloor = priceForMargin(pa.fg.whatIfUnit, settings.redThreshold);
+    const priceToFloor = priceForMargin(unitCost, settings.redThreshold);
     const liftToFloorDelta =
       priceToFloor != null && priceToFloor > baseAvgBilledPrice ? roundTo(priceToFloor - baseAvgBilledPrice, 2) : 0;
     const liftToFloorProfit = liftToFloorDelta * pa.casesSold;
+    const priceChangePct = baseAvgBilledPrice > 0 ? ((avgBilledPrice - baseAvgBilledPrice) / baseAvgBilledPrice) * 100 : 0;
+    const volumeChangePct = baseCases > 0 ? ((pa.casesSold - baseCases) / baseCases) * 100 : 0;
 
-    if (bands[band]) {
+    // Break-even volume cushion & max safe elasticity for price increases
+    const baseUnitProfit = baseAvgBilledPrice - pa.fg.cascadedUnit;
+    const simUnitProfit = avgBilledPrice - unitCost;
+    let breakevenVolDropPct = null;
+    let maxSafeElasticity = null;
+    if (priceDelta > 0.004) {
+      if (baseUnitProfit <= 0.005) {
+        // Was losing money or breaking even => ANY volume drop (up to 100%) still improves profit if simUnitProfit >= 0
+        breakevenVolDropPct = simUnitProfit >= 0 ? 100 : 0;
+        maxSafeElasticity = simUnitProfit >= 0 ? Infinity : 0;
+      } else if (simUnitProfit > 0.005) {
+        breakevenVolDropPct = Math.max(0, (1 - baseUnitProfit / simUnitProfit) * 100);
+        maxSafeElasticity = baseAvgBilledPrice / simUnitProfit;
+      }
+    }
+
+    if (bands[band] && pa.casesSold > 0) {
       bands[band].revenue += pa.revenue;
       bands[band].profit += pa.profit;
       bands[band].cases += pa.casesSold;
       bands[band].skuCount += 1;
+    }
+    if (baseBands[baseBand] && baseCases > 0) {
+      baseBands[baseBand].revenue += pa.baseRevenue;
+      baseBands[baseBand].profit += pa.baseProfit;
+      baseBands[baseBand].cases += baseCases;
+      baseBands[baseBand].skuCount += 1;
     }
 
     const accountBreakdown = [...pa.byAccount.values()]
@@ -2155,32 +2410,42 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
       uom: pa.uom,
       casesSold: roundTo(pa.casesSold, 2),
       baseCasesSold: roundTo(baseCases, 2),
+      volumeChangePct: roundTo(volumeChangePct, 1),
+      volumeSource: pa.volumeSource || 'baseline',
+      effectiveElasticity: pa.effectiveElasticity || 0,
       orderCount: pa.orderCount,
       baseAvgBilledPrice,
       avgBilledPrice,
       priceDelta,
+      priceChangePct: roundTo(priceChangePct, 1),
       isPriceOverridden: Math.abs(priceDelta) >= 0.005,
-      unitCost: pa.fg.whatIfUnit,
+      unitCost,
       baseUnitCost: pa.fg.cascadedUnit,
       baseRevenue: pa.baseRevenue,
       revenue: pa.revenue,
       cogs: pa.cogs,
+      baseCogs: pa.baseCogs,
       profit: pa.profit,
       baseProfit: pa.baseProfit,
       whatIfProfitDelta: whatIfDelta,
       margin,
       baseMargin,
       band,
+      baseBand,
       profitSharePct,
       revSharePct,
       marginDragPts,
+      baseLaborHours: pa.baseLaborHours,
       laborHours: pa.laborHours,
+      laborHoursDelta: pa.laborHours - pa.baseLaborHours,
       laborCost: pa.laborCost,
       profitPerLaborHr,
       plusOneDollarImpact: pa.casesSold,
       priceToFloor,
       liftToFloorDelta,
       liftToFloorProfit,
+      breakevenVolDropPct,
+      maxSafeElasticity,
       priceVsCatalog: pa.fg.effectivePrice > 0 ? avgBilledPrice - pa.fg.effectivePrice : null,
       accountBreakdown,
     });
@@ -2188,6 +2453,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
 
   for (const bk of Object.keys(bands)) {
     bands[bk].revSharePct = totalRevenue > 0 ? (bands[bk].revenue / totalRevenue) * 100 : 0;
+    baseBands[bk].revSharePct = baseTotalRevenue > 0 ? (baseBands[bk].revenue / baseTotalRevenue) * 100 : 0;
   }
 
   productRows.sort((a, b) => b.profit - a.profit);
@@ -2387,6 +2653,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
       }
       const topFg = topFgId != null ? fgById.get(topFgId) : null;
       const margin = ca.revenue > 0 ? (ca.profit / ca.revenue) * 100 : null;
+      const baseMargin = ca.baseRevenue > 0 ? (ca.baseProfit / ca.baseRevenue) * 100 : null;
       return {
         accountId: ca.accountId,
         accountName: ca.accountName,
@@ -2395,11 +2662,16 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
         isDefault: ca.isDefault,
         orderCount: ca.orderIds.size,
         skuCount: ca.skuProfitMap.size,
+        baseCasesSold: roundTo(ca.baseCasesSold, 2),
         casesSold: roundTo(ca.casesSold, 2),
+        baseRevenue: ca.baseRevenue,
         revenue: ca.revenue,
+        baseCogs: ca.baseCogs,
         cogs: ca.cogs,
+        baseProfit: ca.baseProfit,
         profit: ca.profit,
         whatIfProfitDelta: ca.profit - ca.baseProfit,
+        baseBlendedMargin: baseMargin,
         blendedMargin: margin,
         band: classifyMarginBand(margin, ca.revenue > 0 ? 1 : 0, settings),
         profitSharePct: totalPositiveProfit > 0 ? (ca.profit / totalPositiveProfit) * 100 : null,
@@ -2427,7 +2699,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
 
   return {
     hasSalesData: ordersList.length > 0,
-    hasFilteredSales: orderCount > 0 && totalRevenue > 0,
+    hasFilteredSales: orderCount > 0 && (totalRevenue > 0 || baseTotalRevenue > 0),
     hasPriceWhatIf,
     hasAnyWhatIf,
     period,
@@ -2436,7 +2708,10 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     orderCount,
     completeOrderCountInWindow,
     openOrderCountInWindow,
+    baseTotalCases: roundTo(baseTotalCases, 2),
     totalCases: roundTo(totalCases, 2),
+    casesDelta: roundTo(casesDelta, 2),
+    casesDeltaPct: roundTo(casesDeltaPct, 1),
     baseTotalRevenue,
     totalRevenue,
     whatIfRevenueDelta,
@@ -2449,10 +2724,15 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     blendedMargin,
     baseBlendedMargin,
     whatIfMarginDeltaPts,
+    baseTotalLaborHours,
     totalLaborHours,
+    laborHoursDelta,
     totalLaborCost,
     profitPerLaborHour,
+    baseBands,
     bands,
+    baseRedRevPct: baseBands.negative.revSharePct + baseBands.low.revSharePct,
+    redRevPct: bands.negative.revSharePct + bands.low.revSharePct,
     productRows,
     productById: new Map(productRows.map((r) => [r.fgId, r])),
     priceLeverById,
@@ -2781,4 +3061,1085 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
     hasLineOverrides,
     treeChildren: simTreeChildren,
   };
+}
+
+/* ==========================================================================
+   FORECASTING & PLANNING ENGINE
+   Price-structure experimentation, proportional volume sensitivity ("Assume That"),
+   Phase 1 (Fix the Red) & Phase 2 (Level the Playing Field) playbooks,
+   Custom Rule Builder, Margin Spread Histogram, Customer Impact & Stress Tests.
+   ========================================================================== */
+
+const HISTOGRAM_BUCKETS = [
+  { key: 'neg', label: '<0%', min: -Infinity, max: 0, tone: 'neg' },
+  { key: 'm0_15', label: '0–15%', min: 0, max: 15, tone: 'low' },
+  { key: 'm15_30', label: '15–30%', min: 15, max: 30, tone: 'low' },
+  { key: 'm30_40', label: '30–40%', min: 30, max: 40, tone: 'watch' },
+  { key: 'm40_50', label: '40–50%', min: 40, max: 50, tone: 'healthy' },
+  { key: 'm50_60', label: '50–60%', min: 50, max: 60, tone: 'healthy' },
+  { key: 'm60_75', label: '60–75%', min: 60, max: 75, tone: 'high' },
+  { key: 'm75p', label: '75%+', min: 75, max: Infinity, tone: 'extreme' },
+];
+
+function computeMarginSpreadStats(marginsList) {
+  const vals = marginsList.filter((v) => v != null && Number.isFinite(v)).sort((a, b) => a - b);
+  if (!vals.length) return { min: null, max: null, p10: null, p50: null, p90: null, iqrWidth: null, stdDev: null };
+  const pct = (q) => {
+    const idx = (vals.length - 1) * q;
+    const lo = Math.floor(idx);
+    const hi = Math.ceil(idx);
+    return lo === hi ? vals[lo] : vals[lo] + (vals[hi] - vals[lo]) * (idx - lo);
+  };
+  const mean = vals.reduce((s, v) => s + v, 0) / vals.length;
+  const variance = vals.reduce((s, v) => s + (v - mean) ** 2, 0) / vals.length;
+  const p10 = pct(0.1);
+  const p90 = pct(0.9);
+  return {
+    min: roundTo(vals[0], 1),
+    max: roundTo(vals[vals.length - 1], 1),
+    p10: roundTo(p10, 1),
+    p50: roundTo(pct(0.5), 1),
+    p90: roundTo(p90, 1),
+    p10_90Width: roundTo(p90 - p10, 1),
+    stdDev: roundTo(Math.sqrt(variance), 1),
+  };
+}
+
+/**
+ * Compute full Forecasting & Planning model from the current catalog, BOM model,
+ * profits model, global simulation state, and "Assume That" elasticity settings.
+ */
+export function computeForecastPlan(catalog, model, profitsModel, options = {}) {
+  const baseSettings = { ...DEFAULT_SETTINGS, ...(options.settings || {}) };
+  const floorMargin =
+    options.floorMargin != null && Number.isFinite(Number(options.floorMargin)) && Number(options.floorMargin) > 0
+      ? Number(options.floorMargin)
+      : baseSettings.redThreshold;
+  const settings = {
+    ...baseSettings,
+    redThreshold: floorMargin,
+    yellowThreshold: Math.max(baseSettings.yellowThreshold, floorMargin + 5),
+  };
+  const assumptions = {
+    ...DEFAULT_FORECAST_ASSUMPTIONS,
+    ...(options.assumptions || {}),
+    itemOverrides: { ...(options.assumptions?.itemOverrides || {}) },
+  };
+  const whatIfPriceDeltas = options.whatIfPriceDeltas || {};
+  const whatIfProductSims = options.whatIfProductSims || {};
+  const pausedSet = new Set(
+    options.pausedFgIds instanceof Set
+      ? [...options.pausedFgIds].map(Number)
+      : Array.isArray(options.pausedFgIds)
+        ? options.pausedFgIds.map(Number)
+        : []
+  );
+  const simEnabled = options.simEnabled !== false;
+  const ceilingMargin = Number(options.ceilingMargin) > 0 ? Number(options.ceilingMargin) : 65;
+
+  const activePriceDeltas = {};
+  const activeItemOverrides = {};
+  if (simEnabled) {
+    for (const [k, v] of Object.entries(whatIfPriceDeltas)) {
+      if (!pausedSet.has(Number(k))) activePriceDeltas[k] = v;
+    }
+    for (const [k, v] of Object.entries(assumptions.itemOverrides)) {
+      if (!pausedSet.has(Number(k))) activeItemOverrides[k] = v;
+    }
+  }
+  const globalE = Math.max(0, Number(assumptions.elasticity) || 0);
+  const applyToCuts = Boolean(assumptions.applyToCuts);
+  const maxHikePct = assumptions.maxHikePct != null && Number(assumptions.maxHikePct) > 0 ? Number(assumptions.maxHikePct) : 0;
+
+  const hasRealSales = Boolean(profitsModel?.hasFilteredSales && profitsModel.productRows?.length > 0);
+  const redTh = floorMargin;
+
+  // Build canonical base SKU items (either real sold items from profitsModel, or active priced catalog preview)
+  const rawEntries = [];
+  if (hasRealSales) {
+    for (const pr of profitsModel.productRows) {
+      const baseCases = pr.baseCasesSold ?? pr.casesSold ?? 0;
+      if (baseCases <= 0 && !(pr.casesSold > 0)) continue;
+      const basePrice = pr.baseAvgBilledPrice > 0 ? pr.baseAvgBilledPrice : (pr.fg?.baseEffectivePrice ?? 0);
+      const baseCost = pr.baseUnitCost ?? pr.fg?.cascadedUnit ?? 0;
+      const simCost = simEnabled ? (pr.unitCost ?? pr.fg?.whatIfUnit ?? baseCost) : baseCost;
+      rawEntries.push({
+        fgId: pr.fgId,
+        fg: pr.fg,
+        name: pr.name,
+        sku: pr.sku,
+        uom: pr.uom,
+        hasRealSales: true,
+        orderCount: pr.orderCount,
+        baseCases,
+        basePrice,
+        baseCost,
+        simCost,
+        baseLaborHrsPerCase: baseCases > 0 ? (pr.baseLaborHours ?? pr.laborHours) / baseCases : (pr.fg?.baseLaborBakeryHrs ?? 0) + (pr.fg?.baseLaborPackagingHrs ?? 0),
+        simLaborHrsPerCase: pr.fg?.totalLaborHrs ?? 0,
+        marginDragPts: pr.marginDragPts || 0,
+        accountBreakdown: pr.accountBreakdown || [],
+      });
+    }
+  } else {
+    // Graceful catalog preview fallback (100 preview cases per active priced FG so all tools work without synced sales orders)
+    for (const fg of model?.fgRows || []) {
+      if (fg.isIgnored || !fg.bomId || !(fg.baseEffectivePrice > 0)) continue;
+      const baseCost = fg.cascadedUnit ?? 0;
+      const simCost = simEnabled ? (fg.whatIfUnit ?? baseCost) : baseCost;
+      rawEntries.push({
+        fgId: fg.id,
+        fg,
+        name: fg.name,
+        sku: fg.sku,
+        uom: fg.uom,
+        hasRealSales: false,
+        orderCount: 0,
+        baseCases: 100,
+        basePrice: fg.baseEffectivePrice,
+        baseCost,
+        simCost,
+        baseLaborHrsPerCase: (fg.baseLaborBakeryHrs ?? 0) + (fg.baseLaborPackagingHrs ?? 0),
+        simLaborHrsPerCase: fg.totalLaborHrs ?? 0,
+        marginDragPts: 0,
+        accountBreakdown: [],
+      });
+    }
+  }
+
+  // Helper to evaluate the full portfolio at any chosen elasticity `evalE` (used for main plan + stress-test matrix)
+  const evaluatePortfolio = (evalE, { useCurrentSim = true, ignoreOverrides = false } = {}) => {
+    let baseRev = 0;
+    let simRev = 0;
+    let baseCogs = 0;
+    let simCogs = 0;
+    let baseCasesTot = 0;
+    let simCasesTot = 0;
+    let baseLabHrs = 0;
+    let simLabHrs = 0;
+    let baseRedRev = 0;
+    let simRedRev = 0;
+    let baseRedSkus = 0;
+    let simRedSkus = 0;
+    let baseLosingSkus = 0;
+    let simLosingSkus = 0;
+    let baseLosingDollars = 0;
+    let simLosingDollars = 0;
+    let droppedSkus = 0;
+
+    const makeBands = () => ({
+      negative: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
+      low: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
+      watch: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
+      healthy: { revenue: 0, profit: 0, cases: 0, skuCount: 0, revSharePct: 0 },
+    });
+    const baseBands = makeBands();
+    const simBands = makeBands();
+
+    const evalRows = [];
+
+    for (const item of rawEntries) {
+      const bCases = item.baseCases;
+      const bPrice = item.basePrice;
+      const bCost = item.baseCost;
+      const sCost = useCurrentSim ? item.simCost : bCost;
+      const pDelta = useCurrentSim ? (Number(activePriceDeltas[item.fgId]) || 0) : 0;
+      const sPrice = Math.abs(pDelta) >= 0.0001 ? Math.max(0, bPrice + pDelta) : bPrice;
+      const ov = useCurrentSim && !ignoreOverrides ? (activeItemOverrides[item.fgId] || null) : null;
+      const manualCases = useCurrentSim && !pausedSet.has(item.fgId) && whatIfProductSims[item.fgId]?.simCases != null
+        ? Math.max(0, Number(whatIfProductSims[item.fgId].simCases))
+        : null;
+
+      let sCases = bCases;
+      let volChangePct = 0;
+      let volSource = 'baseline';
+      let effE = evalE;
+
+      if (manualCases != null) {
+        sCases = manualCases;
+        volChangePct = bCases > 0 ? roundTo(((sCases - bCases) / bCases) * 100, 1) : 0;
+        volSource = 'manual';
+        effE = 0;
+      } else {
+        const proj = projectElasticityVolume(bCases, bPrice, sPrice, evalE, { applyToCuts, override: ov });
+        sCases = proj.projectedCases;
+        volChangePct = proj.volumeChangePct;
+        effE = proj.effectiveElasticity;
+        if (proj.mode === 'drop') volSource = 'drop';
+        else if (proj.mode === 'keep') volSource = 'keep';
+        else if (Math.abs(sCases - bCases) >= 0.001) volSource = 'elasticity';
+      }
+
+      const bRowRev = bCases * bPrice;
+      const sRowRev = sCases * sPrice;
+      const bRowCogs = bCases * bCost;
+      const sRowCogs = sCases * sCost;
+      const bRowProf = bRowRev - bRowCogs;
+      const sRowProf = sRowRev - sRowCogs;
+      const bMargin = marginPct(bPrice, bCost);
+      const sMargin = marginPct(sPrice, sCost);
+      const bBand = classifyMarginBand(bMargin, bPrice, settings);
+      const sBand = classifyMarginBand(sMargin, sPrice, settings);
+      const bRowLab = bCases * item.baseLaborHrsPerCase;
+      const sRowLab = sCases * (useCurrentSim ? item.simLaborHrsPerCase : item.baseLaborHrsPerCase);
+
+      baseRev += bRowRev;
+      simRev += sRowRev;
+      baseCogs += bRowCogs;
+      simCogs += sRowCogs;
+      baseCasesTot += bCases;
+      simCasesTot += sCases;
+      baseLabHrs += bRowLab;
+      simLabHrs += sRowLab;
+
+      if (baseBands[bBand] && bCases > 0) {
+        baseBands[bBand].revenue += bRowRev;
+        baseBands[bBand].profit += bRowProf;
+        baseBands[bBand].cases += bCases;
+        baseBands[bBand].skuCount += 1;
+      }
+      if (simBands[sBand] && sCases > 0) {
+        simBands[sBand].revenue += sRowRev;
+        simBands[sBand].profit += sRowProf;
+        simBands[sBand].cases += sCases;
+        simBands[sBand].skuCount += 1;
+      }
+
+      if (bBand === 'negative' || bBand === 'low') {
+        baseRedRev += bRowRev;
+        baseRedSkus += 1;
+      }
+      if (bRowProf < -0.005) {
+        baseLosingSkus += 1;
+        baseLosingDollars += bRowProf;
+      }
+      if (sCases > 0) {
+        if (sBand === 'negative' || sBand === 'low') {
+          simRedRev += sRowRev;
+          simRedSkus += 1;
+        }
+        if (sRowProf < -0.005) {
+          simLosingSkus += 1;
+          simLosingDollars += sRowProf;
+        }
+      } else if (volSource === 'drop' || (bCases > 0 && sCases === 0)) {
+        droppedSkus += 1;
+      }
+
+      evalRows.push({
+        item,
+        bCases,
+        sCases,
+        bPrice,
+        sPrice,
+        pDelta,
+        bCost,
+        sCost,
+        bRowRev,
+        sRowRev,
+        bRowCogs,
+        sRowCogs,
+        bRowProf,
+        sRowProf,
+        bMargin,
+        sMargin,
+        bBand,
+        sBand,
+        bRowLab,
+        sRowLab,
+        volChangePct,
+        volSource,
+        effE,
+        ov,
+      });
+    }
+
+    for (const bk of Object.keys(baseBands)) {
+      baseBands[bk].revSharePct = baseRev > 0 ? (baseBands[bk].revenue / baseRev) * 100 : 0;
+      simBands[bk].revSharePct = simRev > 0 ? (simBands[bk].revenue / simRev) * 100 : 0;
+    }
+
+    const baseProfit = baseRev - baseCogs;
+    const simProfit = simRev - simCogs;
+    const baseMargin = baseRev > 0 ? (baseProfit / baseRev) * 100 : null;
+    const simMargin = simRev > 0 ? (simProfit / simRev) * 100 : null;
+    const baseRedRevPct = baseRev > 0 ? (baseRedRev / baseRev) * 100 : 0;
+    const simRedRevPct = simRev > 0 ? (simRedRev / simRev) * 100 : 0;
+
+    return {
+      elasticity: evalE,
+      baseRevenue: baseRev,
+      revenue: simRev,
+      revenueDelta: simRev - baseRev,
+      revenueDeltaPct: baseRev > 0 ? ((simRev - baseRev) / baseRev) * 100 : 0,
+      baseCogs,
+      cogs: simCogs,
+      cogsDelta: simCogs - baseCogs,
+      baseProfit,
+      profit: simProfit,
+      profitDelta: simProfit - baseProfit,
+      profitDeltaPct: Math.abs(baseProfit) > 1 ? ((simProfit - baseProfit) / Math.abs(baseProfit)) * 100 : 0,
+      baseMargin,
+      blendedMargin: simMargin,
+      marginDeltaPts: baseMargin != null && simMargin != null ? simMargin - baseMargin : 0,
+      baseCases: roundTo(baseCasesTot, 2),
+      cases: roundTo(simCasesTot, 2),
+      casesDelta: roundTo(simCasesTot - baseCasesTot, 2),
+      casesDeltaPct: baseCasesTot > 0 ? ((simCasesTot - baseCasesTot) / baseCasesTot) * 100 : 0,
+      baseLaborHours: baseLabHrs,
+      laborHours: simLabHrs,
+      laborHoursDelta: simLabHrs - baseLabHrs,
+      baseBands,
+      bands: simBands,
+      baseRedRevPct,
+      redRevPct: simRedRevPct,
+      redRevDeltaPts: simRedRevPct - baseRedRevPct,
+      baseRedSkus,
+      redSkus: simRedSkus,
+      baseLosingSkus,
+      losingSkus: simLosingSkus,
+      baseLosingDollars,
+      losingDollars: simLosingDollars,
+      droppedSkus,
+      evalRows,
+    };
+  };
+
+  const mainEval = evaluatePortfolio(globalE, { useCurrentSim: true });
+  const holdVolEval = evaluatePortfolio(0, { useCurrentSim: true });
+
+  // Build rich per-SKU planning rows
+  const rows = [];
+  let changedSkuCount = 0;
+  let raisedSkuCount = 0;
+  let loweredSkuCount = 0;
+  let weightedPriceDeltaSum = 0;
+  let maxPriceHikePct = 0;
+
+  // Customer impact aggregation
+  const custMap = new Map();
+
+  // Margin histogram (tone dynamically reflects active floor/watch thresholds)
+  const histogram = HISTOGRAM_BUCKETS.map((b) => {
+    let tone = b.tone;
+    if (b.max <= 0) tone = 'neg';
+    else if (b.max <= redTh) tone = 'low';
+    else if (b.min < settings.yellowThreshold) tone = 'watch';
+    else if (b.min < 60) tone = 'healthy';
+    else if (b.min < 75) tone = 'high';
+    else tone = 'extreme';
+    return {
+      ...b,
+      tone,
+      baseSkus: 0,
+      simSkus: 0,
+      baseRev: 0,
+      simRev: 0,
+      baseRevPct: 0,
+      simRevPct: 0,
+    };
+  });
+
+  const findHistBucket = (m) => {
+    if (m == null || !Number.isFinite(m)) return null;
+    return histogram.find((b) => m >= b.min && m < b.max) || histogram[histogram.length - 1];
+  };
+
+  for (const er of mainEval.evalRows) {
+    const it = er.item;
+    const priceChangePct = er.bPrice > 0 ? roundTo(((er.sPrice - er.bPrice) / er.bPrice) * 100, 1) : 0;
+    const profitDelta = er.sRowProf - er.bRowProf;
+    const volHoldProfit = er.bCases * (er.sPrice - er.sCost);
+    const volHoldProfitDelta = volHoldProfit - er.bRowProf;
+    const priceToFloor = priceForMargin(er.sCost, redTh);
+    const priceToCeiling = priceForMargin(er.sCost, ceilingMargin);
+    const optimalPrice = computeOptimalPriceForItem(er.bPrice, er.sCost, er.effE, {
+      maxHikePct: maxHikePct || null,
+      allowCut: false,
+    });
+
+    // Break-even volume cushion & max safe elasticity
+    const bUnitProf = er.bPrice - er.bCost;
+    const sUnitProf = er.sPrice - er.sCost;
+    let breakevenVolDropPct = null;
+    let maxSafeElasticity = null;
+    if (er.pDelta > 0.004) {
+      if (bUnitProf <= 0.005) {
+        breakevenVolDropPct = sUnitProf >= 0 ? 100 : 0;
+        maxSafeElasticity = sUnitProf >= 0 ? Infinity : 0;
+      } else if (sUnitProf > 0.005) {
+        breakevenVolDropPct = roundTo(Math.max(0, (1 - bUnitProf / sUnitProf) * 100), 1);
+        maxSafeElasticity = roundTo(er.bPrice / sUnitProf, 2);
+      }
+    } else if (er.pDelta < -0.004 && bUnitProf > 0.005 && sUnitProf > 0.005) {
+      // Price cut: positive % volume GAIN needed to break even
+      breakevenVolDropPct = roundTo((bUnitProf / sUnitProf - 1) * 100, 1);
+    }
+
+    const savedPriceDelta = Number(whatIfPriceDeltas[it.fgId]) || 0;
+    const savedOv = assumptions.itemOverrides[it.fgId] || null;
+    const isSavedChanged = Boolean(
+      Math.abs(savedPriceDelta) >= 0.005 ||
+      savedOv?.mode === 'drop' ||
+      savedOv?.mode === 'keep' ||
+      savedOv?.elasticity != null ||
+      whatIfProductSims[it.fgId]?.simCases != null
+    );
+    const isChanged = Boolean(
+      Math.abs(er.pDelta) >= 0.005 ||
+      er.volSource === 'drop' ||
+      er.volSource === 'keep' ||
+      er.volSource === 'manual' ||
+      er.ov?.elasticity != null
+    );
+    if (isChanged) changedSkuCount++;
+    if (er.pDelta > 0.004) {
+      raisedSkuCount++;
+      if (priceChangePct > maxPriceHikePct) maxPriceHikePct = priceChangePct;
+    } else if (er.pDelta < -0.004) {
+      loweredSkuCount++;
+    }
+    weightedPriceDeltaSum += er.bRowRev * (priceChangePct / 100);
+
+    // Priority score: money losers first, then severe red high-volume drags, then watch, then extreme high-margin outliers
+    const gapToFloor = er.bMargin != null && er.bMargin < redTh ? (redTh - er.bMargin) : 0;
+    const lossBoost = er.bRowProf < 0 ? 1000000 + Math.abs(er.bRowProf) * 10 : 0;
+    const redBoost = er.bMargin != null && er.bMargin < redTh ? 100000 + gapToFloor * Math.max(1, er.bRowRev / 500) : 0;
+    const priorityScore = lossBoost + redBoost + Math.max(0, -it.marginDragPts) * 10000 + (er.bRowRev / 1000);
+
+    // Histogram accumulation
+    const bHist = findHistBucket(er.bMargin);
+    if (bHist && er.bCases > 0) {
+      bHist.baseSkus += 1;
+      bHist.baseRev += er.bRowRev;
+    }
+    const sHist = findHistBucket(er.sMargin);
+    if (sHist && er.sCases > 0) {
+      sHist.simSkus += 1;
+      sHist.simRev += er.sRowRev;
+    }
+
+    // Customer impact aggregation (proportional scaling per account)
+    const caseScale = er.bCases > 0 ? er.sCases / er.bCases : 0;
+    for (const ab of it.accountBreakdown || []) {
+      const accBaseCases = ab.baseCases ?? ab.cases ?? 0;
+      const accBaseRev = ab.baseRevenue ?? ab.revenue ?? 0;
+      const accBaseCogs = ab.baseCogs ?? ab.cogs ?? 0;
+      const accBaseProf = accBaseRev - accBaseCogs;
+      const accBasePrice = accBaseCases > 0 ? accBaseRev / accBaseCases : er.bPrice;
+      const accSimCases = accBaseCases * caseScale;
+      const accSimPrice = Math.max(0, accBasePrice + er.pDelta);
+      const accSimRev = accSimCases * accSimPrice;
+      const accSimCogs = accSimCases * er.sCost;
+      const accSimProf = accSimRev - accSimCogs;
+
+      let cm = custMap.get(ab.accountId);
+      if (!cm) {
+        cm = {
+          accountId: ab.accountId,
+          accountName: ab.accountName,
+          accountShort: ab.accountShort || ab.accountName,
+          accountColor: ab.accountColor || '#334155',
+          totalSkus: 0,
+          changedSkus: 0,
+          baseCases: 0,
+          simCases: 0,
+          baseRevenue: 0,
+          simRevenue: 0,
+          baseCogs: 0,
+          simCogs: 0,
+          baseProfit: 0,
+          simProfit: 0,
+          weightedPriceChangeNum: 0,
+        };
+        custMap.set(ab.accountId, cm);
+      }
+      cm.totalSkus += 1;
+      if (isChanged) cm.changedSkus += 1;
+      cm.baseCases += accBaseCases;
+      cm.simCases += accSimCases;
+      cm.baseRevenue += accBaseRev;
+      cm.simRevenue += accSimRev;
+      cm.baseCogs += accBaseCogs;
+      cm.simCogs += accSimCogs;
+      cm.baseProfit += accBaseProf;
+      cm.simProfit += accSimProf;
+      const accPct = accBasePrice > 0 ? ((accSimPrice - accBasePrice) / accBasePrice) * 100 : 0;
+      cm.weightedPriceChangeNum += accBaseRev * accPct;
+    }
+
+    rows.push({
+      fgId: it.fgId,
+      fg: it.fg,
+      name: it.name,
+      sku: it.sku,
+      uom: it.uom,
+      hasRealSales: it.hasRealSales,
+      orderCount: it.orderCount,
+      basePrice: er.bPrice,
+      simPrice: er.sPrice,
+      priceDelta: er.pDelta,
+      savedPriceDelta,
+      priceChangePct,
+      baseCost: er.bCost,
+      simCost: er.sCost,
+      baseMargin: er.bMargin,
+      simMargin: er.sMargin,
+      marginDeltaPts: er.bMargin != null && er.sMargin != null ? roundTo(er.sMargin - er.bMargin, 1) : 0,
+      baseBand: er.bBand,
+      simBand: er.sBand,
+      baseCases: roundTo(er.bCases, 2),
+      simCases: roundTo(er.sCases, 2),
+      casesDelta: roundTo(er.sCases - er.bCases, 2),
+      volumeChangePct: er.volChangePct,
+      volumeSource: er.volSource,
+      effectiveElasticity: er.effE,
+      itemOverride: er.ov,
+      savedOverride: savedOv,
+      baseRevenue: er.bRowRev,
+      simRevenue: er.sRowRev,
+      revenueDelta: er.sRowRev - er.bRowRev,
+      baseProfit: er.bRowProf,
+      simProfit: er.sRowProf,
+      profitDelta,
+      volHoldProfitDelta,
+      baseLaborHours: er.bRowLab,
+      simLaborHours: er.sRowLab,
+      laborHoursDelta: er.sRowLab - er.bRowLab,
+      baseProfitPerLaborHr: er.bRowLab > 0 ? er.bRowProf / er.bRowLab : null,
+      simProfitPerLaborHr: er.sRowLab > 0 ? er.sRowProf / er.sRowLab : null,
+      marginDragPts: it.marginDragPts,
+      priceToFloor,
+      priceToCeiling,
+      optimalPrice,
+      breakevenVolDropPct,
+      maxSafeElasticity,
+      exceedsCap: maxHikePct > 0 && priceChangePct > maxHikePct + 0.05,
+      isChanged,
+      isSavedChanged,
+      isPaused: pausedSet.has(it.fgId),
+      priorityScore,
+      accountBreakdown: it.accountBreakdown,
+    });
+  }
+
+  for (const hb of histogram) {
+    hb.baseRevPct = mainEval.baseRevenue > 0 ? roundTo((hb.baseRev / mainEval.baseRevenue) * 100, 1) : 0;
+    hb.simRevPct = mainEval.revenue > 0 ? roundTo((hb.simRev / mainEval.revenue) * 100, 1) : 0;
+  }
+
+  const baseSpread = computeMarginSpreadStats(rows.filter((r) => r.baseCases > 0).map((r) => r.baseMargin));
+  const simSpread = computeMarginSpreadStats(rows.filter((r) => r.simCases > 0).map((r) => r.simMargin));
+
+  const customerImpacts = [...custMap.values()]
+    .map((c) => {
+      const bM = c.baseRevenue > 0 ? (c.baseProfit / c.baseRevenue) * 100 : null;
+      const sM = c.simRevenue > 0 ? (c.simProfit / c.simRevenue) * 100 : null;
+      return {
+        ...c,
+        avgPriceChangePct: c.baseRevenue > 0 ? roundTo(c.weightedPriceChangeNum / c.baseRevenue, 1) : 0,
+        revenueDelta: c.simRevenue - c.baseRevenue,
+        profitDelta: c.simProfit - c.baseProfit,
+        baseMargin: bM,
+        simMargin: sM,
+        marginDeltaPts: bM != null && sM != null ? roundTo(sM - bM, 1) : 0,
+      };
+    })
+    .sort((a, b) => b.baseRevenue - a.baseRevenue);
+
+  // Elasticity Stress-Test Matrix across standard assumptions
+  const stressLevels = [
+    { e: 0.0, label: '0% (Hold Vol)', desc: 'Best case — no volume loss' },
+    { e: 0.3, label: '−3% / +10%', desc: 'Very sticky specialty items' },
+    { e: 0.5, label: '−5% / +10%', desc: 'Sticky wholesale baseline' },
+    { e: 1.0, label: '−10% / +10%', desc: '1-for-1 proportional drop' },
+    { e: 1.5, label: '−15% / +10%', desc: 'Price-sensitive buyers' },
+    { e: 2.0, label: '−20% / +10%', desc: 'Severe churn stress test' },
+  ];
+  const stressTests = stressLevels.map((lvl) => {
+    const ev = evaluatePortfolio(lvl.e, { useCurrentSim: true, ignoreOverrides: false });
+    return {
+      elasticity: lvl.e,
+      label: lvl.label,
+      desc: lvl.desc,
+      isCurrent: Math.abs(lvl.e - globalE) < 0.025,
+      revenue: ev.revenue,
+      revenueDelta: ev.revenueDelta,
+      profit: ev.profit,
+      profitDelta: ev.profitDelta,
+      blendedMargin: ev.blendedMargin,
+      marginDeltaPts: ev.marginDeltaPts,
+      cases: ev.cases,
+      casesDeltaPct: ev.casesDeltaPct,
+      laborHoursDelta: ev.laborHoursDelta,
+      redRevPct: ev.redRevPct,
+    };
+  });
+
+  // Portfolio Break-Even Elasticity: highest e where net profit delta stays >= 0
+  let breakevenElasticity = null;
+  if (changedSkuCount > 0 && holdVolEval.profitDelta > 0.5) {
+    const atHigh = evaluatePortfolio(10, { useCurrentSim: true });
+    if (atHigh.profitDelta >= 0) {
+      breakevenElasticity = Infinity;
+    } else {
+      let lo = 0;
+      let hi = 10;
+      for (let i = 0; i < 28; i++) {
+        const mid = (lo + hi) / 2;
+        if (evaluatePortfolio(mid, { useCurrentSim: true }).profitDelta >= 0) lo = mid;
+        else hi = mid;
+      }
+      breakevenElasticity = roundTo(lo, 2);
+    }
+  }
+
+  return {
+    hasRealSales,
+    isCatalogPreview: !hasRealSales,
+    assumptions,
+    floorMargin: redTh,
+    ceilingMargin,
+    summary: {
+      ...mainEval,
+      evalRows: undefined,
+      baseActiveSkuCount: rows.filter((r) => r.baseCases > 0).length,
+      activeSkuCount: rows.filter((r) => r.simCases > 0).length,
+      baseProfitPerLaborHr: mainEval.baseLaborHours > 0 ? mainEval.baseProfit / mainEval.baseLaborHours : null,
+      simProfitPerLaborHr: mainEval.laborHours > 0 ? mainEval.profit / mainEval.laborHours : null,
+      laborHoursDeltaPct: mainEval.baseLaborHours > 0 ? roundTo((mainEval.laborHoursDelta / mainEval.baseLaborHours) * 100, 1) : 0,
+      volumeHoldProfit: holdVolEval.profit,
+      volumeHoldProfitDelta: holdVolEval.profitDelta,
+      volumeHoldRevenue: holdVolEval.revenue,
+      elasticityDragDollars: mainEval.profit - holdVolEval.profit,
+      changedSkuCount,
+      raisedSkuCount,
+      loweredSkuCount,
+      avgPriceChangePct: mainEval.baseRevenue > 0 ? roundTo((weightedPriceDeltaSum / mainEval.baseRevenue) * 100, 1) : 0,
+      maxPriceHikePct: roundTo(maxPriceHikePct, 1),
+      breakevenElasticity,
+    },
+    rows,
+    histogram,
+    baseSpread,
+    simSpread,
+    customerImpacts,
+    stressTests,
+  };
+}
+
+/**
+ * Generate a 1-click Phase 1 (Fix the Red) or Phase 2 (Level the Playing Field)
+ * pricing strategy playbook. Returns `{ priceDeltas, itemOverrides, label, phase, changedCount }`.
+ */
+export function generatePricePlaybook(playbookId, planRows, params = {}) {
+  const settings = { ...DEFAULT_SETTINGS, ...(params.settings || {}) };
+  const redTh = params.floorMargin != null ? Number(params.floorMargin) : settings.redThreshold;
+  const ceilingMargin = params.ceilingMargin != null ? Number(params.ceilingMargin) : 65;
+  const elasticity = Math.max(0, Number(params.elasticity ?? DEFAULT_FORECAST_ASSUMPTIONS.elasticity) || 0);
+  const applyToCuts = Boolean(params.applyToCuts);
+  const maxHikePct = params.maxHikePct != null && Number(params.maxHikePct) > 0 ? Number(params.maxHikePct) : 0;
+  const maxCutPct = params.maxCutPct != null && Number(params.maxCutPct) > 0 ? Number(params.maxCutPct) : 15;
+  const baseDeltas = params.layerOnCurrent ? { ...(params.currentPriceDeltas || {}) } : {};
+  const baseOverrides = params.layerOnCurrent ? structuredClone(params.currentItemOverrides || {}) : {};
+
+  const priceDeltas = { ...baseDeltas };
+  const itemOverrides = { ...baseOverrides };
+
+  const clampHike = (basePrice, targetPrice) => {
+    if (basePrice <= 0) return targetPrice;
+    if (maxHikePct > 0 && targetPrice > basePrice) {
+      const cap = basePrice * (1 + maxHikePct / 100);
+      return Math.min(targetPrice, cap);
+    }
+    return targetPrice;
+  };
+
+  const clampCut = (basePrice, targetPrice, cost) => {
+    if (basePrice <= 0) return targetPrice;
+    let out = targetPrice;
+    if (maxCutPct > 0 && out < basePrice) {
+      out = Math.max(out, basePrice * (1 - maxCutPct / 100));
+    }
+    if (cost > 0) out = Math.max(out, cost * 1.1);
+    return out;
+  };
+
+  const setTargetPrice = (row, targetPrice) => {
+    const delta = roundTo(targetPrice - row.basePrice, 2);
+    if (Math.abs(delta) >= 0.01) priceDeltas[row.fgId] = delta;
+    else delete priceDeltas[row.fgId];
+  };
+
+  const floorPrice = (cost, pct) => {
+    const p = priceForMargin(cost, pct);
+    if (p == null) return null;
+    const m = marginPct(p, cost);
+    return m != null && m < pct ? roundTo(p + 0.01, 2) : p;
+  };
+
+  const rows = Array.isArray(planRows) ? planRows : [];
+  let label = 'Custom Playbook';
+  let phase = 1;
+
+  if (playbookId === 'stop_bleeding') {
+    label = 'Stop the Bleeding (10% Safety Floor)';
+    for (const r of rows) {
+      if (r.baseMargin != null && r.baseMargin < 10 && r.basePrice > 0) {
+        const target = floorPrice(r.simCost, 10);
+        if (target && target > r.basePrice) {
+          setTargetPrice(r, clampHike(r.basePrice, target));
+        }
+      }
+    }
+  } else if (playbookId === 'gentle_red') {
+    label = `Gentle Red Rescue (+5% on Under-${redTh}%)`;
+    for (const r of rows) {
+      if (r.baseMargin != null && r.baseMargin < redTh && r.basePrice > 0) {
+        setTargetPrice(r, clampHike(r.basePrice, r.basePrice * 1.05));
+      }
+    }
+  } else if (playbookId === 'medium_red') {
+    label = `Medium Red Rescue (+10% on Under-${redTh}%)`;
+    for (const r of rows) {
+      if (r.baseMargin != null && r.baseMargin < redTh && r.basePrice > 0) {
+        setTargetPrice(r, clampHike(r.basePrice, r.basePrice * 1.1));
+      }
+    }
+  } else if (playbookId === 'halfway_floor') {
+    label = `Halfway to ${redTh}% Floor`;
+    for (const r of rows) {
+      if (r.baseMargin != null && r.baseMargin < redTh && r.basePrice > 0) {
+        const floorP = floorPrice(r.simCost, redTh);
+        if (floorP && floorP > r.basePrice) {
+          const midP = r.basePrice + (floorP - r.basePrice) * 0.5;
+          setTargetPrice(r, clampHike(r.basePrice, midP));
+        }
+      }
+    }
+  } else if (playbookId === 'floor_30') {
+    label = `Lift All Red to ${redTh}% Floor`;
+    for (const r of rows) {
+      if (r.baseMargin != null && r.baseMargin < redTh && r.basePrice > 0) {
+        const floorP = floorPrice(r.simCost, redTh);
+        if (floorP && floorP > r.basePrice) {
+          setTargetPrice(r, clampHike(r.basePrice, floorP));
+        }
+      }
+    }
+  } else if (playbookId === 'top5_drags') {
+    label = `Fix Top 5 Margin Drags Only`;
+    const candidates = rows
+      .filter((r) => (r.baseMargin != null && r.baseMargin < redTh) || r.baseProfit < 0)
+      .sort((a, b) => b.priorityScore - a.priorityScore)
+      .slice(0, 5);
+    for (const r of candidates) {
+      const floorP = floorPrice(r.simCost, redTh);
+      if (floorP && floorP > r.basePrice) {
+        setTargetPrice(r, clampHike(r.basePrice, floorP));
+      }
+    }
+  } else if (playbookId === 'optimize_red') {
+    label = 'Max-Profit Solver (Red Items Only)';
+    for (const r of rows) {
+      if (r.baseMargin != null && r.baseMargin < redTh && r.basePrice > 0) {
+        const opt = computeOptimalPriceForItem(r.basePrice, r.simCost, elasticity, {
+          maxHikePct: maxHikePct || 25,
+          allowCut: false,
+        });
+        if (opt && opt > r.basePrice) setTargetPrice(r, opt);
+      }
+    }
+  } else if (playbookId === 'drop_losers') {
+    label = 'Stop Below-Cost SKUs (<0%)';
+    for (const r of rows) {
+      if (r.baseProfit < -0.005 || (r.baseMargin != null && r.baseMargin < 0)) {
+        itemOverrides[r.fgId] = { ...(itemOverrides[r.fgId] || {}), mode: 'drop' };
+      }
+    }
+  } else if (playbookId === 'prune_under_20') {
+    label = 'Stop Severe Red SKUs (<20% Margin)';
+    for (const r of rows) {
+      if (r.baseMargin != null && r.baseMargin < 20) {
+        itemOverrides[r.fgId] = { ...(itemOverrides[r.fgId] || {}), mode: 'drop' };
+      }
+    }
+  } else if (playbookId === 'prune_low_profit_hr') {
+    const minPph = params.minProfitPerHr != null ? Number(params.minProfitPerHr) : 25;
+    label = `Stop Low $/Hr Work Hogs (<$${minPph}/hr)`;
+    for (const r of rows) {
+      if (r.baseProfit < 0 || (r.baseProfitPerLaborHr != null && r.baseProfitPerLaborHr < minPph)) {
+        itemOverrides[r.fgId] = { ...(itemOverrides[r.fgId] || {}), mode: 'drop' };
+      }
+    }
+  } else if (playbookId === 'pareto_focus') {
+    const keepShare = params.keepProfitShare != null ? Number(params.keepProfitShare) : 0.85;
+    label = `80/20 Focus (Keep Top ${Math.round(keepShare * 100)}% Profit, Stop Tail)`;
+    const sorted = rows.slice().sort((a, b) => b.baseProfit - a.baseProfit);
+    const totalPos = sorted.reduce((s, r) => s + (r.baseProfit > 0 ? r.baseProfit : 0), 0);
+    let cum = 0;
+    let keepDone = false;
+    for (const r of sorted) {
+      if (r.baseProfit <= 0) {
+        itemOverrides[r.fgId] = { ...(itemOverrides[r.fgId] || {}), mode: 'drop' };
+      } else if (keepDone) {
+        itemOverrides[r.fgId] = { ...(itemOverrides[r.fgId] || {}), mode: 'drop' };
+      } else {
+        cum += r.baseProfit;
+        if (totalPos > 0 && cum / totalPos >= keepShare) keepDone = true;
+      }
+    }
+  } else if (playbookId === 'level_corridor') {
+    phase = 2;
+    label = `Corridor Leveling (${redTh}%–${ceilingMargin}%)`;
+    for (const r of rows) {
+      if (r.basePrice <= 0 || r.baseMargin == null) continue;
+      if (r.baseMargin < redTh) {
+        const floorP = floorPrice(r.simCost, redTh);
+        if (floorP && floorP > r.basePrice) setTargetPrice(r, clampHike(r.basePrice, floorP));
+      } else if (r.baseMargin > ceilingMargin) {
+        const ceilP = priceForMargin(r.simCost, ceilingMargin);
+        if (ceilP && ceilP < r.basePrice) setTargetPrice(r, clampCut(r.basePrice, ceilP, r.simCost));
+      }
+    }
+  } else if (playbookId === 'self_funded_level') {
+    phase = 2;
+    label = `Self-Funded Rebalance (${redTh}% Floor + Funded Trim >${ceilingMargin}%)`;
+    const reinvestShare = params.reinvestShare != null ? Number(params.reinvestShare) : 0.35;
+    let phase1ProfitGain = 0;
+
+    // Step 1: Raise Red items to floor (capped) & measure realistic profit gain under current elasticity
+    for (const r of rows) {
+      if (r.basePrice <= 0 || r.baseMargin == null || r.baseMargin >= redTh) continue;
+      const floorP = floorPrice(r.simCost, redTh);
+      if (!floorP || floorP <= r.basePrice) continue;
+      const targetP = clampHike(r.basePrice, floorP);
+      setTargetPrice(r, targetP);
+      const proj = projectElasticityVolume(r.baseCases, r.basePrice, targetP, elasticity, { applyToCuts });
+      const newProf = proj.projectedCases * (targetP - r.simCost);
+      phase1ProfitGain += newProf - r.baseProfit;
+    }
+
+    // Step 2: Reinvest a bounded share (default 35%) of Phase 1 profit gain to lower extreme >ceiling outliers
+    let budgetLeft = Math.max(0, phase1ProfitGain * reinvestShare);
+    const extremeRows = rows
+      .filter((r) => r.basePrice > 0 && r.baseMargin != null && r.baseMargin > ceilingMargin && r.baseCases > 0)
+      .sort((a, b) => (b.baseMargin || 0) - (a.baseMargin || 0));
+
+    for (const r of extremeRows) {
+      if (budgetLeft <= 1) break;
+      const ceilP = priceForMargin(r.simCost, ceilingMargin);
+      if (!ceilP || ceilP >= r.basePrice) continue;
+      const maxTargetP = clampCut(r.basePrice, ceilP, r.simCost);
+      const fullProj = projectElasticityVolume(r.baseCases, r.basePrice, maxTargetP, elasticity, { applyToCuts });
+      const fullCost = r.baseProfit - fullProj.projectedCases * (maxTargetP - r.simCost);
+      if (fullCost <= 0) {
+        // If volume gain makes the cut profit-neutral/positive, apply full trim for free!
+        setTargetPrice(r, maxTargetP);
+      } else if (fullCost <= budgetLeft) {
+        setTargetPrice(r, maxTargetP);
+        budgetLeft -= fullCost;
+      } else {
+        // Apply partial trim proportional to remaining budget
+        const frac = Math.max(0, Math.min(1, budgetLeft / fullCost));
+        const partialP = roundTo(r.basePrice - (r.basePrice - maxTargetP) * frac, 2);
+        if (partialP < r.basePrice - 0.01) {
+          setTargetPrice(r, partialP);
+        }
+        budgetLeft = 0;
+      }
+    }
+  } else if (playbookId === 'soften_extremes') {
+    phase = 2;
+    label = `Soften Extreme Outliers (> ${ceilingMargin}% by −5%)`;
+    for (const r of rows) {
+      if (r.basePrice > 0 && r.baseMargin != null && r.baseMargin > ceilingMargin) {
+        setTargetPrice(r, clampCut(r.basePrice, r.basePrice * 0.95, r.simCost));
+      }
+    }
+  } else if (playbookId === 'optimize_all') {
+    phase = 2;
+    label = 'Max-Profit Solver (Full Catalog)';
+    for (const r of rows) {
+      if (r.basePrice <= 0) continue;
+      const opt = computeOptimalPriceForItem(r.basePrice, r.simCost, elasticity, {
+        maxHikePct: maxHikePct || 20,
+        allowCut: false,
+      });
+      if (opt && Math.abs(opt - r.basePrice) >= 0.01) setTargetPrice(r, opt);
+    }
+  }
+
+  const changedIds = new Set([...Object.keys(priceDeltas), ...Object.keys(itemOverrides)]);
+  return {
+    playbookId,
+    label,
+    phase,
+    priceDeltas,
+    itemOverrides,
+    changedCount: changedIds.size,
+  };
+}
+
+/**
+ * Apply a user-built Custom Rule ("Target -> Action -> Value") layered cleanly
+ * onto current price deltas and item overrides.
+ */
+export function applyCustomPlanningRule(rule, planRows, currentPriceDeltas = {}, currentItemOverrides = {}, params = {}) {
+  const settings = { ...DEFAULT_SETTINGS, ...(params.settings || {}) };
+  const redTh = params.floorMargin != null && Number(params.floorMargin) > 0 ? Number(params.floorMargin) : settings.redThreshold;
+  const yelTh = Math.max(settings.yellowThreshold, redTh + 5);
+  const elasticity = Math.max(0, Number(params.elasticity ?? DEFAULT_FORECAST_ASSUMPTIONS.elasticity) || 0);
+  const maxHikePct = params.maxHikePct != null && Number(params.maxHikePct) > 0 ? Number(params.maxHikePct) : 0;
+  const selectedIds = new Set((rule.selectedIds || params.selectedIds || []).map(Number));
+
+  const priceDeltas = { ...currentPriceDeltas };
+  const itemOverrides = structuredClone(currentItemOverrides || {});
+
+  const rows = Array.isArray(planRows) ? planRows : [];
+  const tVal = Number(rule.targetValue);
+  let targets = [];
+  switch (rule.target) {
+    case 'selected':
+      targets = rows.filter((r) => selectedIds.has(r.fgId));
+      break;
+    case 'negative':
+      targets = rows.filter((r) => r.baseProfit < -0.005 || (r.baseMargin != null && r.baseMargin < 0));
+      break;
+    case 'margin_below': {
+      const thresh = Number.isFinite(tVal) ? tVal : redTh;
+      targets = rows.filter((r) => r.baseMargin != null && r.baseMargin < thresh);
+      break;
+    }
+    case 'margin_above': {
+      const thresh = Number.isFinite(tVal) ? tVal : 65;
+      targets = rows.filter((r) => r.baseMargin != null && r.baseMargin > thresh);
+      break;
+    }
+    case 'profit_hr_below': {
+      const thresh = Number.isFinite(tVal) ? tVal : (params.minProfitPerHr != null ? Number(params.minProfitPerHr) : 25);
+      targets = rows.filter((r) => r.baseProfit < 0 || (r.baseProfitPerLaborHr != null && r.baseProfitPerLaborHr < thresh));
+      break;
+    }
+    // Legacy targets kept for backward compatibility with saved plans & tests
+    case 'red':
+      targets = rows.filter((r) => r.baseMargin != null && r.baseMargin < redTh);
+      break;
+    case 'watch':
+      targets = rows.filter((r) => r.baseMargin != null && r.baseMargin >= redTh && r.baseMargin < yelTh);
+      break;
+    case 'high':
+      targets = rows.filter((r) => r.baseMargin != null && r.baseMargin >= 60);
+      break;
+    case 'extreme':
+      targets = rows.filter((r) => r.baseMargin != null && r.baseMargin >= 70);
+      break;
+    case 'top10_drags':
+      targets = rows
+        .filter((r) => r.baseMargin != null && r.baseMargin < redTh)
+        .sort((a, b) => b.priorityScore - a.priorityScore)
+        .slice(0, 10);
+      break;
+    case 'low_profit_hr': {
+      const thresh = params.minProfitPerHr != null ? Number(params.minProfitPerHr) : 25;
+      targets = rows.filter((r) => r.baseProfit < 0 || (r.baseProfitPerLaborHr != null && r.baseProfitPerLaborHr < thresh));
+      break;
+    }
+    case 'all':
+    default:
+      targets = rows.slice();
+      break;
+  }
+
+  const val = Number(rule.value);
+  let touched = 0;
+
+  for (const r of targets) {
+    if (rule.action === 'reset') {
+      delete priceDeltas[r.fgId];
+      delete itemOverrides[r.fgId];
+      touched++;
+      continue;
+    }
+    if (rule.action === 'drop') {
+      itemOverrides[r.fgId] = { ...(itemOverrides[r.fgId] || {}), mode: 'drop' };
+      touched++;
+      continue;
+    }
+    if (r.basePrice <= 0) continue;
+
+    // Clear drop mode when setting a new price
+    if (itemOverrides[r.fgId]?.mode === 'drop') {
+      delete itemOverrides[r.fgId].mode;
+      if (!Object.keys(itemOverrides[r.fgId]).length) delete itemOverrides[r.fgId];
+    }
+
+    let nextPrice = r.simPrice;
+    if (rule.action === 'pct_up' && Number.isFinite(val)) {
+      nextPrice = r.basePrice * (1 + Math.abs(val) / 100);
+    } else if (rule.action === 'pct_down' && Number.isFinite(val)) {
+      nextPrice = Math.max(0, r.basePrice * (1 - Math.abs(val) / 100));
+    } else if (rule.action === 'dollar_up' && Number.isFinite(val)) {
+      nextPrice = r.basePrice + Math.abs(val);
+    } else if (rule.action === 'dollar_down' && Number.isFinite(val)) {
+      nextPrice = Math.max(0, r.basePrice - Math.abs(val));
+    } else if (rule.action === 'pct' && Number.isFinite(val)) {
+      nextPrice = r.basePrice * (1 + val / 100);
+    } else if (rule.action === 'dollar' && Number.isFinite(val)) {
+      nextPrice = Math.max(0, r.basePrice + val);
+    } else if (rule.action === 'floor_margin' && Number.isFinite(val) && val > 0 && val < 95) {
+      let floorP = priceForMargin(r.simCost, val);
+      if (floorP != null && marginPct(floorP, r.simCost) < val) floorP = roundTo(floorP + 0.01, 2);
+      if (!floorP || floorP <= r.basePrice) continue;
+      nextPrice = maxHikePct > 0 ? Math.min(floorP, r.basePrice * (1 + maxHikePct / 100)) : floorP;
+    } else if (rule.action === 'cap_margin' && Number.isFinite(val) && val > 0 && val < 95) {
+      const ceilP = priceForMargin(r.simCost, val);
+      if (!ceilP || ceilP >= r.basePrice) continue;
+      nextPrice = ceilP;
+    } else if (rule.action === 'target_margin' && Number.isFinite(val) && val > 0 && val < 95) {
+      const tP = priceForMargin(r.simCost, val);
+      if (!tP) continue;
+      nextPrice = tP;
+    } else if (rule.action === 'optimize') {
+      const opt = computeOptimalPriceForItem(r.basePrice, r.simCost, elasticity, {
+        maxHikePct: maxHikePct || 25,
+        allowCut: false,
+      });
+      if (!opt) continue;
+      nextPrice = opt;
+    } else {
+      continue;
+    }
+
+    const delta = roundTo(nextPrice - r.basePrice, 2);
+    if (Math.abs(delta) >= 0.01) priceDeltas[r.fgId] = delta;
+    else delete priceDeltas[r.fgId];
+    touched++;
+  }
+
+  return { priceDeltas, itemOverrides, touched };
+}
+
+/**
+ * Evaluate an ordered stack of custom rules top-to-bottom on top of optional base
+ * deltas/overrides. Each enabled & applied rule layers onto the previous rules and
+ * reports its individual matched SKU count.
+ */
+export function applyCustomRulesStack(rules = [], planRows = [], baseDeltas = {}, baseOverrides = {}, params = {}) {
+  let priceDeltas = { ...(baseDeltas || {}) };
+  let itemOverrides = structuredClone(baseOverrides || {});
+  const matchedCounts = {};
+
+  for (const rule of rules || []) {
+    if (!rule || rule.applied === false || rule.enabled === false) {
+      if (rule?.id != null) matchedCounts[rule.id] = 0;
+      continue;
+    }
+    const res = applyCustomPlanningRule(rule, planRows, priceDeltas, itemOverrides, params);
+    priceDeltas = res.priceDeltas;
+    itemOverrides = res.itemOverrides;
+    if (rule.id != null) matchedCounts[rule.id] = res.touched;
+  }
+
+  return { priceDeltas, itemOverrides, matchedCounts };
 }

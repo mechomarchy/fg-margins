@@ -13,6 +13,12 @@ import {
   computeProfitsModel,
   buildAccountCatalogFromSales,
   computeProductSandbox,
+  projectElasticityVolume,
+  computeOptimalPriceForItem,
+  computeForecastPlan,
+  generatePricePlaybook,
+  applyCustomPlanningRule,
+  applyCustomRulesStack,
   LABOR_BAKERY_ID,
   LABOR_PACKAGING_ID,
   KNOWN_502_ITEM_ID,
@@ -467,5 +473,243 @@ assert.equal(lockedModel.fgRows.find((f) => f.id === 301).customAccounts.length,
 
 const rebuiltSysco = buildAccountCatalogFromSales(profitCatalog, profitModel.accounts, mergedOrders, 'sysco');
 assert.deepEqual(rebuiltSysco, [300], 'Rebuild from sales must derive exact ordered FGs for customer');
+
+// v10 Tests: Forecasting & Planning Engine (Elasticity, Optimal Price, Stop Making/Pruning, Playbooks, Stress Tests)
+// 1. projectElasticityVolume: +10% price rise ($20 -> $22) with e=0.5 loses 5% volume (1000 -> 950)
+const ev05 = projectElasticityVolume(1000, 20, 22, 0.5);
+assert.equal(ev05.projectedCases, 950);
+assert.equal(ev05.volumeChangePct, -5);
+// Price cut (-10%): conservative default (applyToCuts=false) keeps volume flat; applyToCuts=true lifts +5%
+const evCutOff = projectElasticityVolume(1000, 20, 18, 0.5, { applyToCuts: false });
+assert.equal(evCutOff.projectedCases, 1000);
+const evCutOn = projectElasticityVolume(1000, 20, 18, 0.5, { applyToCuts: true });
+assert.equal(evCutOn.projectedCases, 1050);
+// Drop mode -> 0 cases (-100%), Keep mode -> unchanged cases (0%)
+assert.equal(projectElasticityVolume(1000, 20, 22, 1.0, { override: { mode: 'drop' } }).projectedCases, 0);
+assert.equal(projectElasticityVolume(1000, 20, 25, 1.0, { override: { mode: 'keep' } }).projectedCases, 1000);
+
+// 2. computeOptimalPriceForItem: P0=20, C=16, e=1.0 => P* = 0.5*(16 + 20*(1+1)) = $28.00 (uncapped), or $24.00 with +20% cap
+assert.equal(computeOptimalPriceForItem(20, 16, 1.0, { maxHikePct: null }), 28.0);
+assert.equal(computeOptimalPriceForItem(20, 16, 1.0, { maxHikePct: 20 }), 24.0);
+
+// 3. Multi-SKU portfolio with: a Below-Cost Loser (#302), a Red low-margin drag (#301), and an Extreme 75%+ Star (#303)
+const planRaw = structuredClone(twoItemRaw);
+planRaw.inventory_items.push(
+  {
+    id: 302,
+    name: 'Money-Losing Tart Case',
+    sku: 'FG-102',
+    category_name: 'Finished Goods',
+    property: 'finished_good',
+    retired: false,
+    unit_of_use: 'case',
+    standard_cost: 10.0,
+    standard_cost_raw: '10.00',
+    base_price: 8.5, // Below cost ($8.50 < $8.90)!
+    base_price_raw: '8.50',
+  },
+  {
+    id: 303,
+    name: 'Extreme Margin Cookie Case',
+    sku: 'FG-103',
+    category_name: 'Finished Goods',
+    property: 'finished_good',
+    retired: false,
+    unit_of_use: 'case',
+    standard_cost: 4.2,
+    standard_cost_raw: '4.20',
+    base_price: 20.0, // 79% margin!
+    base_price_raw: '20.00',
+  }
+);
+planRaw.boms_detail.push(
+  {
+    bom_id: 904,
+    bom_version_id: 4,
+    bom_name: 'Money-Losing Tart Case',
+    result_inventory_id: 302,
+    result_yield_expected: 10,
+    result_uom: 'cases',
+    override_standard_cost: null,
+    ui_unit_standard_cost: 8.9,
+    ui_batch_standard_cost: 89.0,
+    pulls: [
+      { inventory_id: 200, count: 20, uom: 'pounds', property_badge: 'WIP' },
+      { inventory_id: 102, count: 10, uom: 'each', property_badge: 'RM' },
+      { inventory_id: LABOR_PACKAGING_ID, count: 1, uom: 'hours', property_badge: 'OH' },
+    ],
+  },
+  {
+    bom_id: 905,
+    bom_version_id: 5,
+    bom_name: 'Extreme Margin Cookie Case',
+    result_inventory_id: 303,
+    result_yield_expected: 10,
+    result_uom: 'cases',
+    override_standard_cost: null,
+    ui_unit_standard_cost: 4.2,
+    ui_batch_standard_cost: 42.0,
+    pulls: [
+      { inventory_id: 200, count: 10, uom: 'pounds', property_badge: 'WIP' },
+      { inventory_id: 102, count: 10, uom: 'each', property_badge: 'RM' },
+    ],
+  }
+);
+const planCat = normalizeCatalog(planRaw);
+const planMod = computeModel(planCat);
+const planOrders = [
+  {
+    id: 2001,
+    no: 'SO2001',
+    dt: '2026-12-01',
+    st: 'complete',
+    cid: 1747880,
+    cn: 'US Foods',
+    lines: [
+      { i: 300, q: 40, p: 20.0 },  // 55.5% healthy
+      { i: 301, q: 200, p: 5.0 },  // 16.0% red drag
+      { i: 302, q: 100, p: 8.5 },  // -4.7% money loser (cost $8.90 -> -$40 profit, 20 labor hrs!)
+      { i: 303, q: 50, p: 20.0 },  // 79.0% extreme high margin
+    ],
+  },
+];
+const baseProfits = computeProfitsModel(planCat, planMod, planOrders, { period: '12m', nowDate: '2026-12-21T12:00:00Z' });
+const basePlan = computeForecastPlan(planCat, planMod, baseProfits, {
+  assumptions: { elasticity: 0.5, applyToCuts: false, maxHikePct: 20, itemOverrides: {} },
+});
+assert.equal(basePlan.hasRealSales, true);
+assert.equal(basePlan.rows.length, 4);
+assert.equal(basePlan.summary.baseLosingSkus, 1);
+assert.ok(basePlan.summary.baseRedRevPct > 50, 'Red revenue share must exceed 50% in fixture');
+
+// Test Playbook: Stop Below-Cost SKUs (<0%) => profit rises by +$40, labor hours drop by 20h, blended margin jumps!
+const pbDrop = generatePricePlaybook('drop_losers', basePlan.rows);
+assert.equal(pbDrop.itemOverrides[302]?.mode, 'drop');
+assert.equal(pbDrop.itemOverrides[300], undefined);
+const droppedProfits = computeProfitsModel(planCat, planMod, planOrders, {
+  period: '12m',
+  nowDate: '2026-12-21T12:00:00Z',
+  forecastAssumptions: { elasticity: 0.5, itemOverrides: pbDrop.itemOverrides },
+});
+assert.ok(Math.abs(droppedProfits.whatIfProfitDelta - 40.0) < 0.01, 'Dropping losing SKU #302 must improve profit by +$40');
+assert.ok(droppedProfits.laborHoursDelta < -19, 'Dropping SKU #302 must free ~20 labor hours');
+assert.ok(droppedProfits.blendedMargin > droppedProfits.baseBlendedMargin, 'Dropping loser must raise Real Blended Margin');
+assert.equal(droppedProfits.customerRows[0].profit, droppedProfits.totalProfit, 'Customer aggregate profit must stay synced after drop');
+
+// Test Playbook: Phase 1 Lift All Red to 30% Floor (uncapped) -> shrinks red area to 0%, profit rises even at e=0.5!
+const pbFloor = generatePricePlaybook('floor_30', basePlan.rows, { maxHikePct: 0, elasticity: 0.5 });
+assert.ok(pbFloor.priceDeltas[301] > 0.9, 'Red SKU #301 should be raised to 30% floor ($6.00)');
+assert.ok(pbFloor.priceDeltas[302] > 4.0, 'Losing SKU #302 should be raised to 30% floor ($12.71)');
+assert.equal(pbFloor.priceDeltas[303], undefined, 'Phase 1 must NEVER touch healthy/high-margin SKU #303');
+const floorPlan = computeForecastPlan(planCat, planMod, baseProfits, {
+  whatIfPriceDeltas: pbFloor.priceDeltas,
+  assumptions: { elasticity: 0.5, applyToCuts: false, maxHikePct: 0, itemOverrides: {} },
+});
+assert.equal(floorPlan.summary.redSkus, 0, 'All red SKUs lifted out of red');
+assert.ok(floorPlan.summary.profitDelta > 100, 'Floor plan must meaningfully increase profit under e=0.5');
+assert.equal(floorPlan.stressTests.length, 6, 'Stress-test matrix must evaluate all 6 elasticity levels');
+assert.ok(floorPlan.summary.breakevenElasticity > 1.0, 'Break-even elasticity must show healthy safety margin');
+assert.equal(floorPlan.customerImpacts.length, 1);
+
+// Test Playbook: Phase 2 Self-Funded Rebalance -> raises red AND uses a bounded share of gain to trim extreme #303 (>65%) while keeping net profit positive!
+const pbSelf = generatePricePlaybook('self_funded_level', basePlan.rows, { maxHikePct: 25, elasticity: 0.5, ceilingMargin: 65 });
+assert.ok(pbSelf.priceDeltas[301] > 0 && pbSelf.priceDeltas[302] > 0, 'Self-funded rebalance must raise red items');
+assert.ok(pbSelf.priceDeltas[303] < 0, 'Self-funded rebalance must trim extreme >65% SKU #303');
+const selfPlan = computeForecastPlan(planCat, planMod, baseProfits, {
+  whatIfPriceDeltas: pbSelf.priceDeltas,
+  assumptions: { elasticity: 0.5, applyToCuts: false, maxHikePct: 25, itemOverrides: {} },
+});
+assert.ok(selfPlan.summary.profitDelta > 0, 'Self-funded rebalance must remain net profit-positive');
+assert.ok(selfPlan.simSpread.p10_90Width < selfPlan.baseSpread.p10_90Width, 'Rebalancing must tighten margin spread');
+
+// Test Playbook: Pareto 80/20 Focus & Custom Rule Builder
+const pbPareto = generatePricePlaybook('pareto_focus', basePlan.rows, { keepProfitShare: 0.8 });
+assert.equal(pbPareto.itemOverrides[302]?.mode, 'drop', 'Pareto focus must drop below-cost SKU');
+const customRes = applyCustomPlanningRule(
+  { target: 'selected', action: 'pct', value: 8 },
+  basePlan.rows,
+  {},
+  {},
+  { selectedIds: [301] }
+);
+assert.equal(customRes.touched, 1);
+assert.equal(customRes.priceDeltas[301], 0.4, '+8% on $5.00 = +$0.40');
+
+// Baseline with fractional multi-order average price must have EXACTLY $0.00 revenue/profit delta (no rounding drift!)
+const fracOrders = [
+  { id: 3001, no: 'SO3001', dt: '2026-12-01', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 300, q: 3, p: 20.0 }] },
+  { id: 3002, no: 'SO3002', dt: '2026-12-02', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 300, q: 7, p: 19.99 }] },
+];
+const fracProfits = computeProfitsModel(planCat, planMod, fracOrders, { period: '12m', nowDate: '2026-12-21T12:00:00Z' });
+const fracPlan = computeForecastPlan(planCat, planMod, fracProfits, {
+  assumptions: { elasticity: 0.5, applyToCuts: false, maxHikePct: 20, itemOverrides: {} },
+});
+assert.ok(Math.abs(fracPlan.summary.revenueDelta) < 1e-9, 'Baseline revenueDelta must be exactly 0');
+assert.ok(Math.abs(fracPlan.summary.profitDelta) < 1e-9, 'Baseline profitDelta must be exactly 0');
+
+// Custom floorMargin (e.g. 35%), per-SKU pausedFgIds toggle, and multi-rule applyCustomRulesStack
+const floor35Plan = computeForecastPlan(planCat, planMod, baseProfits, {
+  floorMargin: 35,
+  whatIfPriceDeltas: pbFloor.priceDeltas,
+  pausedFgIds: [302],
+  assumptions: { elasticity: 0.5, applyToCuts: false, maxHikePct: 0, itemOverrides: {} },
+});
+assert.equal(floor35Plan.floorMargin, 35, 'Custom floorMargin must propagate into planModel');
+const row302Paused = floor35Plan.rows.find((r) => r.fgId === 302);
+assert.equal(row302Paused.isSavedChanged, true, 'Paused SKU must stay marked as saved-changed so it remains pinned');
+assert.equal(row302Paused.isPaused, true);
+assert.equal(row302Paused.priceDelta, 0, 'Paused SKU must evaluate at baseline price');
+assert.equal(row302Paused.profitDelta, 0, 'Paused SKU must contribute $0 active profit delta');
+const row301Active = floor35Plan.rows.find((r) => r.fgId === 301);
+assert.equal(row301Active.isPaused, false);
+assert.ok(row301Active.priceDelta > 0.9, 'Non-paused SKU must remain active');
+
+// Stacked custom rules: Rule 1 stops below-cost (#302), Rule 2 lifts red (#301) to 35%, Rule 3 trims extreme (#303) -5%
+const stackRes = applyCustomRulesStack(
+  [
+    { id: 'r1', applied: true, enabled: true, target: 'negative', action: 'drop', value: 0 },
+    { id: 'r2', applied: true, enabled: true, target: 'red', action: 'floor_margin', value: 35 },
+    { id: 'r3', applied: true, enabled: false, target: 'extreme', action: 'pct', value: -5 }, // disabled rule!
+  ],
+  basePlan.rows,
+  {},
+  {},
+  { floorMargin: 35, maxHikePct: 0 }
+);
+assert.equal(stackRes.matchedCounts.r1, 1);
+assert.equal(stackRes.matchedCounts.r2, 2);
+assert.equal(stackRes.matchedCounts.r3, 0, 'Disabled rule must not apply');
+assert.equal(stackRes.priceDeltas[303], undefined, 'Disabled rule #3 must leave #303 untouched');
+assert.ok(stackRes.priceDeltas[301] > 1.4, 'Rule #2 must lift #301 to 35% margin');
+
+// Simplified general rule targets (margin_below, margin_above, profit_hr_below) & clear directional actions (pct_up, pct_down, dollar_up, dollar_down)
+const generalStack = applyCustomRulesStack(
+  [
+    { id: 'g1', applied: true, enabled: true, target: 'margin_below', targetValue: 20, action: 'pct_up', value: 10 },
+    { id: 'g2', applied: true, enabled: true, target: 'margin_above', targetValue: 70, action: 'pct_down', value: 5 },
+    { id: 'g3', applied: true, enabled: true, target: 'profit_hr_below', targetValue: 0, action: 'dollar_up', value: 2 },
+  ],
+  basePlan.rows,
+  {},
+  {},
+  { floorMargin: 40, maxHikePct: 0 }
+);
+assert.equal(generalStack.matchedCounts.g1, 2, 'margin_below 20% must match #301 (16%) and #302 (-4.7%)');
+assert.equal(generalStack.priceDeltas[301], 0.5, 'pct_up +10% on $5.00 = +$0.50');
+assert.equal(generalStack.matchedCounts.g2, 1, 'margin_above 70% must match #303 (79%)');
+assert.equal(generalStack.priceDeltas[303], -1.0, 'pct_down -5% on $20.00 = -$1.00');
+assert.equal(generalStack.matchedCounts.g3, 1, 'profit_hr_below $0 must match losing #302');
+assert.equal(generalStack.priceDeltas[302], 2.0, 'dollar_up +$2 on #302 overrides g1 cleanly');
+const dollarDownRes = applyCustomPlanningRule(
+  { target: 'margin_above', targetValue: 70, action: 'dollar_down', value: 1.5 },
+  basePlan.rows
+);
+assert.equal(dollarDownRes.priceDeltas[303], -1.5, 'dollar_down -$1.50 on #303');
+
+// Catalog preview fallback when no sales orders exist yet
+const emptyProfits = computeProfitsModel(planCat, planMod, [], { period: '12m' });
+const previewPlan = computeForecastPlan(planCat, planMod, emptyProfits, {});
+assert.equal(previewPlan.isCatalogPreview, true);
+assert.equal(previewPlan.rows.length, 4, 'Catalog preview mode must include all active priced FGs');
 
 console.log('ALL SYNTHETIC ENGINE UNIT TESTS PASSED 100%!');

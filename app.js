@@ -6,6 +6,7 @@
 import {
   DEFAULT_ACCOUNTS,
   DEFAULT_SETTINGS,
+  DEFAULT_FORECAST_ASSUMPTIONS,
   LABOR_BAKERY_ID,
   LABOR_PACKAGING_ID,
   normalizeCatalog,
@@ -22,6 +23,10 @@ import {
   parseWherefourOrdersCsv,
   computeProfitsModel,
   buildAccountCatalogFromSales,
+  computeForecastPlan,
+  generatePricePlaybook,
+  applyCustomPlanningRule,
+  applyCustomRulesStack,
 } from './engine.js';
 
 import {
@@ -35,7 +40,7 @@ import {
 } from './data.js';
 
 import { MarginsSyncManager, DEFAULT_FIREBASE_URL } from './sync.js';
-import { WherefourBridgeClient, exportMarginsCsv, exportProfitsCsv, downloadTextFile } from './bridge.js';
+import { WherefourBridgeClient, exportMarginsCsv, exportProfitsCsv, exportPlanningCsv, downloadTextFile } from './bridge.js';
 
 /* ---------- State & Runtime ---------- */
 
@@ -43,9 +48,11 @@ let state = null;      // Shared persisted state (catalog, accounts, accountPric
 let prefs = loadLocalPrefs();
 let model = null;      // Derived computeModel(state.catalog, ...)
 let profitsModel = null; // Derived computeProfitsModel(state.catalog, model, state.salesOrders, ...)
+let planModel = null;  // Derived computeForecastPlan(state.catalog, model, profitsModel, ...)
 let whatIfCosts = {};  // Ephemeral global simulation overrides: { [invId]: number }
 let whatIfPriceDeltas = {}; // Ephemeral global price overrides: { [fgId]: deltaPerCase }
 let whatIfProductSims = {}; // Ephemeral global per-FG recipe/yield/labor/volume overrides: { [fgId]: { batchYield, bakeryHrsBatch, pkgHrsBatch, lineOverrides, simCases } }
+let forecastAssumptions = structuredClone(DEFAULT_FORECAST_ASSUMPTIONS); // Global "Assume That" volume sensitivity & per-SKU stop/elasticity overrides
 let simEnabled = true; // Global ON/OFF toggle so user can A/B compare Baseline vs Simulation without resetting
 let openDrawerFgId = null;
 let selectedWhereUsedId = null;
@@ -58,6 +65,83 @@ let drawerExpandedNodes = new Set();
 let showInactiveRows = false;
 let profitsSearchQuery = '';
 let showProfitsGuide = false;
+let planningSearchQuery = '';
+let showPlanningGuide = false;
+let planningSelectedIds = new Set();
+let planningModalTab = 'stress'; // 'stress' | 'spread' | 'customers' | 'compare'
+let planningHistMetric = 'rev';  // 'rev' | 'skus'
+let activePlaybookId = '';
+let activePlaybookLabel = '';
+let pausedSimFgIds = new Set(); // Per-SKU ON/OFF pause toggles inside Modified/Stopped section
+let pausedSimCostIds = new Set(); // Per-input ON/OFF pause toggles inside Inventory Use
+let pinnedTopFgIds = new Set(); // Individual rows pushed to top when Auto-Pin Top is OFF (Planning)
+let unpinnedTopFgIds = new Set(); // Individual rows restored back to natural row when Auto-Pin Top is ON (Planning)
+let planningFrozenOrder = null; // Map<fgId, index> — keeps row positions static during edits until user explicitly sorts
+let planningOrderContextKey = '';
+let wuPinnedTopIds = new Set();
+let wuUnpinnedTopIds = new Set();
+let wuFrozenOrder = null;
+let wuOrderContextKey = '';
+let profitsPinnedIds = new Set();
+let profitsUnpinnedIds = new Set();
+let profitsFrozenOrder = null;
+let profitsOrderContextKey = '';
+let marginsPinnedKeys = new Set();
+let marginsUnpinnedKeys = new Set();
+let marginsFrozenOrder = null;
+let marginsOrderContextKey = '';
+let playbookBaseDeltas = {};
+let playbookBaseOverrides = {};
+let manualPriceDeltas = {};
+let manualItemOverrides = {};
+let excludedRuleFgIds = new Set();
+let customRuleSeq = 0;
+function makeDraftCustomRule(floorVal = 40) {
+  return {
+    id: 'cr_' + (++customRuleSeq),
+    applied: false,
+    enabled: true,
+    target: 'margin_below',
+    targetValue: floorVal,
+    action: 'floor_margin',
+    value: floorVal,
+    selectedIds: [],
+    matchedCount: 0,
+  };
+}
+function normalizeCustomRule(rule, floorVal = 40, ceilVal = 65) {
+  const r = { ...rule };
+  if (r.target === 'red' || r.target === 'top10_drags') {
+    r.target = 'margin_below';
+    if (r.targetValue == null) r.targetValue = floorVal;
+  } else if (r.target === 'high') {
+    r.target = 'margin_above';
+    if (r.targetValue == null) r.targetValue = 60;
+  } else if (r.target === 'extreme') {
+    r.target = 'margin_above';
+    if (r.targetValue == null) r.targetValue = 70;
+  } else if (r.target === 'low_profit_hr') {
+    r.target = 'profit_hr_below';
+    if (r.targetValue == null) r.targetValue = 25;
+  } else if (r.target === 'watch') {
+    r.target = 'margin_below';
+    if (r.targetValue == null) r.targetValue = Math.max(floorVal + 5, 45);
+  }
+  if (r.target === 'margin_below' && r.targetValue == null) r.targetValue = floorVal;
+  if (r.target === 'margin_above' && r.targetValue == null) r.targetValue = ceilVal;
+  if (r.target === 'profit_hr_below' && r.targetValue == null) r.targetValue = 25;
+  if (r.action === 'pct') {
+    const v = Number(r.value) || 0;
+    r.action = v < 0 ? 'pct_down' : 'pct_up';
+    r.value = Math.abs(v);
+  } else if (r.action === 'dollar') {
+    const v = Number(r.value) || 0;
+    r.action = v < 0 ? 'dollar_down' : 'dollar_up';
+    r.value = Math.abs(v);
+  }
+  return r;
+}
+let customRules = [makeDraftCustomRule(40)];
 let openInsightsModalMode = null; // null | 'mix' | 'leaders'
 let cachedAffectedProfitFgIds = new Set(); // Preserves affected Profits rows at top when toggling Sim: ON <-> OFF
 let cachedAffectedProfitCustIds = new Set();
@@ -254,22 +338,33 @@ function toast(msg, kind = '') {
 
 /* ---------- Core Recompute & Persistence ---------- */
 
+function getPlanningFloorMargin() {
+  const custom = Number(prefs?.planningFloorMargin);
+  if (Number.isFinite(custom) && custom >= 5 && custom <= 80) return custom;
+  return state?.settings?.redThreshold || 40;
+}
+
 function hasSavedSimulations() {
   return (
     Object.keys(whatIfCosts).length > 0 ||
     Object.keys(whatIfPriceDeltas).length > 0 ||
-    Object.keys(whatIfProductSims).length > 0
+    Object.keys(whatIfProductSims).length > 0 ||
+    Object.keys(forecastAssumptions.itemOverrides || {}).length > 0 ||
+    customRules.some((r) => r.applied)
   );
 }
 
 function isProfitProductAffectedNow(r) {
   return Boolean(
     r.isPriceOverridden ||
+    r.volumeSource === 'drop' ||
+    r.volumeSource === 'elasticity' ||
     Math.abs(r.whatIfProfitDelta || 0) >= 0.01 ||
     Math.abs((r.unitCost ?? 0) - (r.baseUnitCost ?? 0)) >= 0.005 ||
     Math.abs((r.casesSold ?? 0) - (r.baseCasesSold ?? 0)) >= 0.05 ||
     Object.prototype.hasOwnProperty.call(whatIfPriceDeltas, r.fgId) ||
-    Object.prototype.hasOwnProperty.call(whatIfProductSims, r.fgId)
+    Object.prototype.hasOwnProperty.call(whatIfProductSims, r.fgId) ||
+    Object.prototype.hasOwnProperty.call(forecastAssumptions.itemOverrides || {}, r.fgId)
   );
 }
 
@@ -281,9 +376,25 @@ function recompute() {
     }
   }
   // Strictly read-only toward Wherefour: allows ephemeral global simulation overrides, never staged Wherefour writes
-  const activeCosts = simEnabled ? whatIfCosts : {};
-  const activePriceDeltas = simEnabled ? whatIfPriceDeltas : {};
-  const activeProductSims = simEnabled ? whatIfProductSims : {};
+  const activeCosts = {};
+  const activePriceDeltas = {};
+  const activeProductSims = {};
+  const activeItemOverrides = {};
+  if (simEnabled) {
+    for (const [k, v] of Object.entries(whatIfCosts)) {
+      if (!pausedSimCostIds.has(Number(k))) activeCosts[k] = v;
+    }
+    for (const [k, v] of Object.entries(whatIfPriceDeltas)) {
+      if (!pausedSimFgIds.has(Number(k))) activePriceDeltas[k] = v;
+    }
+    for (const [k, v] of Object.entries(whatIfProductSims)) {
+      if (!pausedSimFgIds.has(Number(k))) activeProductSims[k] = v;
+    }
+    for (const [k, v] of Object.entries(forecastAssumptions.itemOverrides || {})) {
+      if (!pausedSimFgIds.has(Number(k))) activeItemOverrides[k] = v;
+    }
+  }
+  const activeForecast = simEnabled ? { ...forecastAssumptions, itemOverrides: activeItemOverrides } : null;
   model = computeModel(state.catalog, {
     whatIfCosts: activeCosts,
     whatIfPriceDeltas: activePriceDeltas,
@@ -303,7 +414,18 @@ function recompute() {
     hiddenAccountIds: hiddenAcctIds,
     whatIfPriceDeltas: activePriceDeltas,
     whatIfProductSims: activeProductSims,
+    forecastAssumptions: activeForecast,
     settings: state.settings,
+  });
+  planModel = computeForecastPlan(state.catalog, model, profitsModel, {
+    settings: state.settings,
+    floorMargin: getPlanningFloorMargin(),
+    assumptions: forecastAssumptions,
+    whatIfPriceDeltas,
+    whatIfProductSims,
+    pausedFgIds: pausedSimFgIds,
+    simEnabled,
+    ceilingMargin: Number(prefs.planningCeilingMargin) || 65,
   });
 
   if (!hasSavedSimulations()) {
@@ -332,6 +454,29 @@ function resetAllSimulations() {
   whatIfCosts = {};
   whatIfPriceDeltas = {};
   whatIfProductSims = {};
+  forecastAssumptions.itemOverrides = {};
+  pausedSimFgIds = new Set();
+  pausedSimCostIds = new Set();
+  pinnedTopFgIds = new Set();
+  unpinnedTopFgIds = new Set();
+  planningFrozenOrder = null;
+  wuPinnedTopIds = new Set();
+  wuUnpinnedTopIds = new Set();
+  wuFrozenOrder = null;
+  profitsPinnedIds = new Set();
+  profitsUnpinnedIds = new Set();
+  profitsFrozenOrder = null;
+  marginsPinnedKeys = new Set();
+  marginsUnpinnedKeys = new Set();
+  marginsFrozenOrder = null;
+  playbookBaseDeltas = {};
+  playbookBaseOverrides = {};
+  manualPriceDeltas = {};
+  manualItemOverrides = {};
+  excludedRuleFgIds = new Set();
+  customRules = [makeDraftCustomRule(getPlanningFloorMargin())];
+  activePlaybookId = '';
+  activePlaybookLabel = '';
   simEnabled = true;
   cachedAffectedProfitFgIds = new Set();
   cachedAffectedProfitCustIds = new Set();
@@ -417,6 +562,10 @@ function sanitizeLoadedState(s) {
       }
     }
   }
+  // Migrate legacy un-customized 30% default redThreshold to the new 40% minimum margin default
+  if (s.settings && s.settings.redThreshold === 30 && !s.settings.redThresholdCustomized) {
+    s.settings.redThreshold = 40;
+  }
   return s;
 }
 
@@ -454,7 +603,7 @@ async function init() {
     state.stagedChanges = {};
     if (localSeed) saveLocalState(state);
   }
-  if (!['margins', 'profits', 'audit', 'whatif', 'whereused', 'history'].includes(prefs.activeTab)) {
+  if (!['margins', 'profits', 'audit', 'whatif', 'whereused', 'planning', 'history'].includes(prefs.activeTab)) {
     prefs.activeTab = 'margins';
     saveLocalPrefs(prefs);
   }
@@ -480,7 +629,7 @@ async function init() {
 
   // Register offline PWA service worker (skip on localhost dev)
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('./sw.js?v=9').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=10').catch(() => {});
   }
 }
 
@@ -490,7 +639,7 @@ function syncViewportHeights() {
   const mainEl = document.querySelector('.main-content');
   const tab = prefs?.activeTab;
   const isDesktop = window.innerWidth > 720;
-  const isLockedTab = isDesktop && (tab === 'margins' || tab === 'profits' || tab === 'whereused');
+  const isLockedTab = isDesktop && (tab === 'margins' || tab === 'profits' || tab === 'whereused' || tab === 'planning');
   mainEl?.classList.toggle('viewport-locked', isLockedTab);
 
   // 1. Margins scroll viewport
@@ -546,6 +695,18 @@ function syncViewportHeights() {
       wuCard.style.height = '';
     }
   }
+
+  // 4. Forecasting & Planning fixed-window table card
+  const planCard = document.getElementById('planningTableCard');
+  if (planCard) {
+    if (isDesktop && tab === 'planning') {
+      const top = planCard.getBoundingClientRect().top;
+      const avail = Math.max(240, Math.floor(window.innerHeight - top - 12));
+      planCard.style.height = `${avail}px`;
+    } else {
+      planCard.style.height = '';
+    }
+  }
 }
 
 function renderAll() {
@@ -557,6 +718,9 @@ function renderAll() {
   if (openDrawerFgId != null) renderDrawer(openDrawerFgId);
   if (openInsightsModalMode && !document.getElementById('insightsModal')?.hidden) {
     renderInsightsModal();
+  }
+  if (!document.getElementById('planningModal')?.hidden) {
+    renderPlanningModal();
   }
 }
 
@@ -686,7 +850,8 @@ function renderSimBanner() {
   const totalSaved =
     Object.keys(whatIfCosts).length +
     Object.keys(whatIfPriceDeltas).length +
-    Object.keys(whatIfProductSims).length;
+    Object.keys(whatIfProductSims).length +
+    Object.keys(forecastAssumptions.itemOverrides || {}).length;
 
   if (topbarSimWrap) topbarSimWrap.hidden = totalSaved === 0;
   if (topbarSimToggle) {
@@ -771,6 +936,13 @@ function renderKpis() {
     }
   }
 
+  const lowLblEl = document.getElementById('kpiLowLabel');
+  if (lowLblEl) lowLblEl.textContent = `Under ${redTh}% Alert`;
+  const watchLblEl = document.getElementById('kpiWatchLabel');
+  if (watchLblEl) watchLblEl.textContent = `Watch (${redTh}–${yelTh}%)`;
+  const healthyLblEl = document.getElementById('kpiHealthyLabel');
+  if (healthyLblEl) healthyLblEl.textContent = `Healthy (≥ ${yelTh}%)`;
+
   document.getElementById('kpiLowCount').textContent = String(lowCnt);
   document.getElementById('kpiLowSub').textContent = negCnt > 0
     ? `${negCnt} selling BELOW cost!`
@@ -809,6 +981,7 @@ function renderActiveTab() {
   else if (prefs.activeTab === 'profits') renderProfitsTab();
   else if (prefs.activeTab === 'audit') renderAuditTab();
   else if (prefs.activeTab === 'whereused') renderWhereUsedTab();
+  else if (prefs.activeTab === 'planning') renderPlanningTab();
   else if (prefs.activeTab === 'history') renderHistoryTab();
 }
 
@@ -1134,13 +1307,13 @@ function renderMarginsTab() {
   else if (mf === 'unpriced') rows = rows.filter((r) => !(r.price > 0));
   else if (mf === 'staged') rows = rows.filter((r) => r.fg.isStaged);
 
-  // Sort (in All Accounts mode, group by customer order first, then sort within each customer)
+  // Sort (frozen static order across simulation edits; re-sorts only on explicit column click or Re-sort)
   const dir = prefs.sortDir === 'desc' ? -1 : 1;
   const acctOrderMap = new Map();
   state.accounts.forEach((acc, idx) => {
     acctOrderMap.set(acc.id, acc.isDefault ? -1 : idx);
   });
-  rows.sort((a, b) => {
+  const sortMarginRowsList = (list) => list.slice().sort((a, b) => {
     if (isAllMode) {
       const oa = acctOrderMap.get(a.accountId) ?? 999;
       const ob = acctOrderMap.get(b.accountId) ?? 999;
@@ -1166,6 +1339,49 @@ function renderMarginsTab() {
     }
     return (va - vb) * dir;
   });
+
+  const marginsOrderCtx = `${prefs.accountView}|${mf}|${prefs.sortBy}|${prefs.sortDir}`;
+  if (!marginsFrozenOrder || marginsOrderContextKey !== marginsOrderCtx || rows.some((r) => !marginsFrozenOrder.has(r.rowKey))) {
+    const initialSorted = sortMarginRowsList(rows);
+    marginsFrozenOrder = new Map(initialSorted.map((r, idx) => [r.rowKey, idx]));
+    marginsOrderContextKey = marginsOrderCtx;
+  }
+  rows.sort((a, b) => (marginsFrozenOrder.get(a.rowKey) ?? 999999) - (marginsFrozenOrder.get(b.rowKey) ?? 999999));
+
+  const isMarginRowSimAffected = (r) => {
+    if (!hasSavedSimulations()) return false;
+    const f = r.fg;
+    return Boolean(
+      Math.abs(f.whatIfDelta || 0) >= 0.005 ||
+      Math.abs(f.whatIfPriceDelta || 0) >= 0.005 ||
+      f.hasProductSim ||
+      Object.prototype.hasOwnProperty.call(whatIfPriceDeltas, f.id) ||
+      Object.prototype.hasOwnProperty.call(whatIfProductSims, f.id) ||
+      Object.prototype.hasOwnProperty.call(forecastAssumptions.itemOverrides || {}, f.id) ||
+      cachedAffectedProfitFgIds.has(f.id)
+    );
+  };
+  const marginsAutoPinTop = prefs.marginsAutoPinTop !== false;
+  const isMarginRowPinned = (r) => {
+    if (!isMarginRowSimAffected(r)) return false;
+    return marginsAutoPinTop ? !marginsUnpinnedKeys.has(r.rowKey) : marginsPinnedKeys.has(r.rowKey);
+  };
+
+  // Sync Auto-Pin Top pill & reserved Re-sort button
+  const btnMarginsPin = document.getElementById('btnMarginsAutoPin');
+  if (btnMarginsPin) {
+    btnMarginsPin.classList.toggle('active', marginsAutoPinTop);
+    btnMarginsPin.textContent = `Auto-Pin Top: ${marginsAutoPinTop ? 'ON' : 'OFF'}`;
+  }
+  const hasAnyMarginAffected = rows.some(isMarginRowSimAffected);
+  const btnMarginsResort = document.getElementById('btnMarginsResort');
+  if (btnMarginsResort) {
+    const showRes = hasAnyMarginAffected && prefs.sortBy !== 'name';
+    btnMarginsResort.style.visibility = showRes ? '' : 'hidden';
+    btnMarginsResort.style.pointerEvents = showRes ? '' : 'none';
+    btnMarginsResort.tabIndex = showRes ? 0 : -1;
+    btnMarginsResort.setAttribute('aria-hidden', String(!showRes));
+  }
 
   // Split inactive/unpriced/no-BOM/draft items out of the main list into the Admin-only collapsible bottom section
   let mainRows = rows;
@@ -1303,13 +1519,16 @@ function renderMarginsTab() {
     return;
   }
 
-  const renderRowHtml = (r, showAcctCol = isAllMode) => {
+  const renderRowHtml = (r, showAcctCol = isAllMode, isPinned = false) => {
     const f = r.fg;
     const isStagedPrice = r.isDefaultAccount && f.stagedPrice != null;
+    const affected = isMarginRowSimAffected(r);
+    const rowPaused = pausedSimFgIds.has(f.id) || !simEnabled;
     const trClass = [
       'clickable',
       f.isStaged ? 'row-staged' : '',
       r.band === 'negative' ? 'row-negative' : '',
+      affected ? (rowPaused ? 'row-sim-paused' : 'row-sim-affected') : '',
       openDrawerFgId === f.id ? 'row-selected' : '',
     ].filter(Boolean).join(' ');
 
@@ -1365,11 +1584,20 @@ function renderMarginsTab() {
     return `
       <tr class="${trClass}" data-fg-id="${f.id}">
         <td>
-          <div class="prod-name">
-            <span>${esc(f.name)}</span>
-            ${badges.join('')}
+          <div class="pl-prod-wrap">
+            <div class="pl-prod-info">
+              <div class="prod-name" title="${esc(f.name)}">
+                <span class="pl-prod-title">${esc(f.name)}</span>
+                ${badges.join('')}
+              </div>
+              ${acctChips}
+            </div>
+            <div class="pl-row-actions pl-row-actions-sm" data-stop-drawer="1">
+              ${affected ? `
+                <button type="button" class="btn-lstep pl-pin-btn ${isPinned ? 'pinned' : ''}" data-m-toggle-pin="${esc(r.rowKey)}" title="${isPinned ? 'Return this simulated item to its original row' : 'Pin this simulated item to the top'}">${isPinned ? '&darr; Row' : '&uarr; Top'}</button>
+              ` : ''}
+            </div>
           </div>
-          ${acctChips}
         </td>
         ${showAcctCol ? `
           <td>
@@ -1462,7 +1690,22 @@ function renderMarginsTab() {
                   </tr>
                 </thead>
                 <tbody>
-                  ${g.rows.map((r) => renderRowHtml(r, false)).join('')}
+                  ${(() => {
+                    const gPinned = g.rows.filter(isMarginRowPinned);
+                    const gBody = g.rows.filter((r) => !isMarginRowPinned(r));
+                    const gDiv = gPinned.length && gBody.length ? `
+                      <tr class="table-sim-divider">
+                        <td colspan="6">
+                          <div class="table-sim-divider-inner">
+                            <span>&#8593; Pinned at Top (${gPinned.length})</span>
+                            <span class="table-sim-divider-line" aria-hidden="true"></span>
+                            <span>List (${gBody.length})</span>
+                          </div>
+                        </td>
+                      </tr>
+                    ` : '';
+                    return `${gPinned.map((r) => renderRowHtml(r, false, true)).join('')}${gDiv}${gBody.map((r) => renderRowHtml(r, false, false)).join('')}`;
+                  })()}
                 </tbody>
               </table>
             </div>
@@ -1473,7 +1716,21 @@ function renderMarginsTab() {
   } else if (!mainRows.length) {
     tbody.innerHTML = `<tr><td colspan="${isAllMode ? 7 : 6}" class="muted" style="text-align:center;padding:28px;">No finished goods match your current filters.</td></tr>`;
   } else {
-    tbody.innerHTML = mainRows.map((r) => renderRowHtml(r, isAllMode)).join('');
+    const mPinned = mainRows.filter(isMarginRowPinned);
+    const mBody = mainRows.filter((r) => !isMarginRowPinned(r));
+    const mInPlace = mBody.filter(isMarginRowSimAffected).length;
+    const mDiv = mPinned.length && mBody.length ? `
+      <tr class="table-sim-divider">
+        <td colspan="${isAllMode ? 7 : 6}">
+          <div class="table-sim-divider-inner">
+            <span>&#8593; Pinned at Top (${mPinned.length})</span>
+            <span class="table-sim-divider-line" aria-hidden="true"></span>
+            <span>${mInPlace > 0 ? `List (${mBody.length} · ${mInPlace} simulated in place)` : `Unchanged (${mBody.length})`}</span>
+          </div>
+        </td>
+      </tr>
+    ` : '';
+    tbody.innerHTML = `${mPinned.map((r) => renderRowHtml(r, isAllMode, true)).join('')}${mDiv}${mBody.map((r) => renderRowHtml(r, isAllMode, false)).join('')}`;
   }
 
   // Collapsible Unpriced / Draft / No-BOM section below the main table (Admin Mode only!)
@@ -1527,7 +1784,7 @@ const METRIC_TIPS = {
   revenueMix: {
     title: 'Where Your Revenue & Margin Live',
     body: 'Breaks your actual sales dollars into margin bands so you can see whether most revenue comes from healthy items or thin-margin volume drivers.',
-    ex: 'If a big slice of revenue sits under 30%, Real Blended Margin will trail Catalog Avg.',
+    ex: 'If a big slice of revenue sits under your minimum margin threshold (40%), Real Blended Margin will trail Catalog Avg.',
   },
   levers: {
     title: 'Levers & Profit Simulator',
@@ -1543,6 +1800,46 @@ const METRIC_TIPS = {
     title: 'Volume Break-Even Cushion',
     body: 'Shows how much sales volume you could afford to lose on a price increase (or how much extra volume you would need on a discount) to make the exact same total gross profit dollars.',
     ex: 'If raising price lifts profit/case from $4 to $6 (+50%), you could lose up to 33% of cases and still earn identical profit.',
+  },
+  plElasticity: {
+    title: 'Assume That: Volume Sensitivity',
+    body: 'Projects how much volume you might lose proportionally when you raise prices. For example, −5% / +10% means a +10% price hike assumes a −5% drop in cases sold (and +20% assumes −10%).',
+    ex: 'You can also override sensitivity on any individual product (Sticky, Sensitive, Hold 0%) or click Stop to test discontinuing it altogether.',
+  },
+  plRedArea: {
+    title: 'Area in the Red (Under Min Margin)',
+    body: 'Share of your total revenue coming from products under your minimum margin threshold (default 40%, including below-cost money losers). Shrinking the red area first lifts real blended margin with the least risk.',
+    ex: 'Raising a thin-margin item or stopping a below-cost item shrinks the red share immediately without touching high-margin winners.',
+  },
+  plWorkload: {
+    title: 'Workload Freed & Profit / Labor Hour',
+    body: 'Tracks how many total cases and bakery/packaging labor hours change under your plan. Stopping low-margin labor hogs or shedding low-margin volume can raise Profit/Hr while freeing hundreds of hours.',
+    ex: '~2,080 labor hours ≈ 1 full-time worker/year (40 hrs/week). Freed hours mean less overtime or more capacity for high-margin stars.',
+  },
+  plSelfFunded: {
+    title: 'Self-Funded Leveling',
+    body: 'First lifts under-floor items toward your Min Margin, measures the realistic extra profit earned under your Assume That volume rule, then uses 35% of that new profit to gently lower items above your Ceiling %.',
+    ex: 'Levels the playing field across high- and low-margin items while keeping total projected profit strongly positive.',
+  },
+  plCutsLiftVol: {
+    title: 'Cuts Lift Volume (ON / OFF)',
+    body: 'Controls whether lowering a product’s price (for example, trimming high-margin items) assumes customers will buy more cases.',
+    ex: 'OFF (conservative): price cuts assume 0% extra volume so you never count unproven sales. ON: a −10% price cut lifts volume using your Assume That ratio (e.g. +5% cases at −5%/+10%).',
+  },
+  plMaxHike: {
+    title: 'Max Hike Cap (Bulk Playbook Guardrail)',
+    body: 'Limits the maximum % price increase any 1-click playbook (like Lift to Floor or Max-Profit Red) will propose on a single SKU, and flags manual edits that exceed it.',
+    ex: 'At +20%, an item needing +35% to reach your Min Margin is capped at +20% to avoid customer sticker shock. Pick "No Cap" to see the full uncapped price needed.',
+  },
+  plMinMargin: {
+    title: 'Minimum Margin Floor (%)',
+    body: 'Sets the target minimum margin threshold used across Forecasting & Planning — defining what counts as "Area in the Red", powering your Floor playbooks, quick →% lift buttons, and Custom Rules.',
+    ex: 'Defaults to 40%. Change to 30%, 35%, or 45% anytime to test softer or stricter margin floors without modifying Wherefour.',
+  },
+  plRowVol: {
+    title: 'Per-Item Volume Sensitivity & Stop Making',
+    body: 'Not every product reacts the same to a price hike. Leave on "Auto" to follow your top Assume That bar, or override one item: e.g. "No Drop (0%)" for a custom signature item customers can’t replace, or "−15% / +10%" for a commodity item buyers can easily swap.',
+    ex: 'Click "Stop" to test discontinuing that SKU completely (0 cases) and see how much margin and labor time you gain back.',
   },
 };
 
@@ -1588,7 +1885,7 @@ function getDrawerBreakevenTip() {
   return {
     title: 'Margin & Volume Cushion',
     body: 'Adjust Test Price, Margin, or recipe/labor levers to see your live Volume Cushion — how much volume you could afford to lose (or would need to gain) to hold your current gross profit.',
-    ex: 'Tip: tap 30% or +$1 above, then hover this ? badge to see your exact break-even cushion.',
+    ex: 'Tip: tap 40% or +$1 above, then hover this ? badge to see your exact break-even cushion.',
     tone: '',
   };
 }
@@ -1662,7 +1959,7 @@ function renderProfitsGuide() {
       <div class="pg-card">
         <div class="pg-card-title">Real Margin vs. Catalog Avg</div>
         <div class="pg-card-body"><strong>Real Blended Margin</strong> weights every product by actual sales dollars (Total Profit &divide; Total Revenue). Catalog Avg gives every SKU one equal vote regardless of volume.</div>
-        <div class="pg-card-ex">If high-volume sellers sit under 30%, Real Margin will be much lower than Catalog Avg.</div>
+        <div class="pg-card-ex">If high-volume sellers sit under 40%, Real Margin will be much lower than Catalog Avg.</div>
       </div>
       <div class="pg-card">
         <div class="pg-card-title">High Profit $ + Low Margin %</div>
@@ -1944,16 +2241,20 @@ function renderProfitsTab() {
     return sortDir === -1 ? 'sortable active-sort desc' : 'sortable active-sort';
   };
 
+  const profitsAutoPinTop = prefs.profitsAutoPinTop !== false;
+  const profitsOrderCtx = `${subView}|${prefs.accountView || 'all'}|${prefs.profitPeriod || '12m'}|${Boolean(prefs.profitIncludeOpen)}|${sortBy}|${sortDir}`;
+
   let tableHtml = '';
   let countNote = '';
+  let hasAffectedProfits = false;
 
-  const buildTableSimDividerRow = (affectedCount, otherCount, colSpan = 8) => `
+  const buildTableSimDividerRow = (pinnedCount, bodyCount, inPlaceCount = 0, colSpan = 8) => `
     <tr class="table-sim-divider">
       <td colspan="${colSpan}">
         <div class="table-sim-divider-inner">
-          <span>&#8593; ${simEnabled ? 'Affected by Simulation' : 'Paused Simulation'} (${affectedCount})</span>
+          <span>&#8593; ${simEnabled ? 'Pinned at Top' : 'Paused Simulation'} (${pinnedCount})</span>
           <span class="table-sim-divider-line" aria-hidden="true"></span>
-          <span>Unaffected (${otherCount})</span>
+          <span>${inPlaceCount > 0 ? `List (${bodyCount} · ${inPlaceCount} simulated in place)` : `Unaffected (${bodyCount})`}</span>
         </div>
       </td>
     </tr>
@@ -1967,7 +2268,7 @@ function renderProfitsTab() {
         (c.topProduct?.name || '').toLowerCase().includes(q)
       );
     }
-    custs.sort((a, b) => {
+    const sortCustsList = (list) => list.slice().sort((a, b) => {
       switch (sortBy) {
         case 'name': return a.accountName.localeCompare(b.accountName) * sortDir;
         case 'cases': return (a.casesSold - b.casesSold) * sortDir;
@@ -1977,23 +2278,47 @@ function renderProfitsTab() {
         default: return (a.profit - b.profit) * sortDir;
       }
     });
+    if (!profitsFrozenOrder || profitsOrderContextKey !== profitsOrderCtx || custs.some((c) => !profitsFrozenOrder.has(`c:${c.accountId}`))) {
+      const sortedAll = sortCustsList(pm.customerRows);
+      profitsFrozenOrder = new Map(sortedAll.map((c, idx) => [`c:${c.accountId}`, idx]));
+      profitsOrderContextKey = profitsOrderCtx;
+    }
+    custs.sort((a, b) => (profitsFrozenOrder.get(`c:${a.accountId}`) ?? 999999) - (profitsFrozenOrder.get(`c:${b.accountId}`) ?? 999999));
+
     const isCustAffected = (c) =>
       hasSavedSimulations() && (
         simEnabled ? Math.abs(c.whatIfProfitDelta || 0) >= 0.01 : cachedAffectedProfitCustIds.has(c.accountId)
       );
-    const affectedCusts = custs.filter(isCustAffected);
-    const otherCusts = custs.filter((c) => !isCustAffected(c));
+    const isCustPinned = (c) => {
+      if (!isCustAffected(c)) return false;
+      const k = `c:${c.accountId}`;
+      return profitsAutoPinTop ? !profitsUnpinnedIds.has(k) : profitsPinnedIds.has(k);
+    };
+    const pinnedCusts = custs.filter(isCustPinned);
+    const bodyCusts = custs.filter((c) => !isCustPinned(c));
+    const custInPlace = bodyCusts.filter(isCustAffected).length;
+    hasAffectedProfits = pinnedCusts.length + custInPlace > 0;
 
-    const renderCustRow = (c, affected) => {
+    const renderCustRow = (c, isPinned) => {
+      const affected = isCustAffected(c);
       const simCls = affected ? (simEnabled ? 'row-sim-affected' : 'row-sim-paused') : '';
       return `
         <tr class="clickable ${simCls}" data-profit-cust="${esc(c.accountId)}">
           <td>
-            <span class="acct-badge">
-              <span class="acct-dot" style="background:${esc(c.accountColor)}"></span>
-              ${esc(c.accountName)}
-            </span>
-            <span class="sub-val">${c.skuCount} active SKUs bought</span>
+            <div class="pl-prod-wrap">
+              <div class="pl-prod-info">
+                <span class="acct-badge">
+                  <span class="acct-dot" style="background:${esc(c.accountColor)}"></span>
+                  ${esc(c.accountName)}
+                </span>
+                <span class="sub-val">${c.skuCount} active SKUs bought</span>
+              </div>
+              <div class="pl-row-actions pl-row-actions-sm" data-stop-drawer="1">
+                ${affected ? `
+                  <button type="button" class="btn-lstep pl-pin-btn ${isPinned ? 'pinned' : ''}" data-p-toggle-pin="c:${esc(c.accountId)}" title="${isPinned ? 'Return this customer to its original row' : 'Pin this affected customer to the top'}">${isPinned ? '&darr; Row' : '&uarr; Top'}</button>
+                ` : ''}
+              </div>
+            </div>
           </td>
           <td class="ctr num">${c.orderCount}</td>
           <td class="ctr num"><strong>${fmtQty(c.casesSold)}</strong></td>
@@ -2011,7 +2336,7 @@ function renderProfitsTab() {
           <td class="ctr"><span class="margin-pill mp-${c.band}">${fmtPct(c.blendedMargin, 1)}</span></td>
           <td>
             ${c.topProduct
-              ? `<div style="font-weight:700;font-size:12.5px">${esc(c.topProduct.name)}</div><span class="sub-val">${fmtSignedUsd(c.topProduct.profit, 0)} profit</span>`
+              ? `<div class="pl-prod-title" style="font-weight:700;font-size:12.5px" title="${esc(c.topProduct.name)}">${esc(c.topProduct.name)}</div><span class="sub-val">${fmtSignedUsd(c.topProduct.profit, 0)} profit</span>`
               : '<span class="muted">—</span>'}
           </td>
         </tr>
@@ -2020,12 +2345,13 @@ function renderProfitsTab() {
 
     countNote =
       `Showing ${custs.length} customers` +
-      (affectedCusts.length ? ` (${affectedCusts.length} affected by simulation pinned at top)` : '') +
+      (pinnedCusts.length ? ` · ${pinnedCusts.length} pinned at top` : '') +
+      (custInPlace ? ` · ${custInPlace} simulated in place` : '') +
       ' · Click any customer row to drill down into their products';
     tableHtml = `
       <div class="table-card scroll-table-card" id="profitsTableCard">
         <div class="table-scroll" id="profitsTableScroll">
-          <table class="data-table">
+          <table class="data-table profits-cust-table">
             <thead>
               <tr>
                 <th class="${sortCls('name')}" data-psort="name">Customer Account</th>
@@ -2040,9 +2366,9 @@ function renderProfitsTab() {
             </thead>
             <tbody>
               ${custs.length ? `
-                ${affectedCusts.map((c) => renderCustRow(c, true)).join('')}
-                ${affectedCusts.length && otherCusts.length ? buildTableSimDividerRow(affectedCusts.length, otherCusts.length, 8) : ''}
-                ${otherCusts.map((c) => renderCustRow(c, false)).join('')}
+                ${pinnedCusts.map((c) => renderCustRow(c, true)).join('')}
+                ${pinnedCusts.length && bodyCusts.length ? buildTableSimDividerRow(pinnedCusts.length, bodyCusts.length, custInPlace, 8) : ''}
+                ${bodyCusts.map((c) => renderCustRow(c, false)).join('')}
               ` : '<tr><td colspan="8" class="muted" style="text-align:center;padding:24px">No customers match your search.</td></tr>'}
             </tbody>
           </table>
@@ -2061,9 +2387,8 @@ function renderProfitsTab() {
         r.accountBreakdown.some((a) => a.accountName.toLowerCase().includes(q))
       );
     }
-    prods.sort((a, b) => {
+    const sortProdsList = (list) => list.slice().sort((a, b) => {
       if (subView === 'drains' && sortBy === 'profit' && sortDir === -1) {
-        // Default sort in Drains tab: highest real percentage-point margin drag first
         return a.marginDragPts - b.marginDragPts || a.profit - b.profit;
       }
       switch (sortBy) {
@@ -2078,27 +2403,47 @@ function renderProfitsTab() {
         default: return (a.profit - b.profit) * sortDir;
       }
     });
+    if (!profitsFrozenOrder || profitsOrderContextKey !== profitsOrderCtx || prods.some((r) => !profitsFrozenOrder.has(`p:${r.fgId}`))) {
+      const sortedAll = sortProdsList(pm.productRows);
+      profitsFrozenOrder = new Map(sortedAll.map((r, idx) => [`p:${r.fgId}`, idx]));
+      profitsOrderContextKey = profitsOrderCtx;
+    }
+    prods.sort((a, b) => (profitsFrozenOrder.get(`p:${a.fgId}`) ?? 999999) - (profitsFrozenOrder.get(`p:${b.fgId}`) ?? 999999));
 
     const isProdAffected = (r) =>
       hasSavedSimulations() && (
         simEnabled ? isProfitProductAffectedNow(r) : cachedAffectedProfitFgIds.has(r.fgId)
       );
-    const affectedProds = prods.filter(isProdAffected);
-    const otherProds = prods.filter((r) => !isProdAffected(r));
+    const isProdPinned = (r) => {
+      if (!isProdAffected(r)) return false;
+      const k = `p:${r.fgId}`;
+      return profitsAutoPinTop ? !profitsUnpinnedIds.has(k) : profitsPinnedIds.has(k);
+    };
+    const pinnedProds = prods.filter(isProdPinned);
+    const bodyProds = prods.filter((r) => !isProdPinned(r));
+    const prodInPlace = bodyProds.filter(isProdAffected).length;
+    hasAffectedProfits = pinnedProds.length + prodInPlace > 0;
 
     const maxAbsShare = Math.max(1, ...prods.map((r) => Math.abs(r.profitSharePct || 0)));
     countNote =
       `Showing ${prods.length} ${subView === 'drains' ? 'low-margin / money-losing items' : 'sold finished goods'}` +
-      (affectedProds.length ? ` · ${affectedProds.length} affected by simulation pinned at top` : '') +
+      (pinnedProds.length ? ` · ${pinnedProds.length} pinned at top` : '') +
+      (prodInPlace ? ` · ${prodInPlace} simulated in place` : '') +
       (pm.zeroSalesFgCount > 0 && subView === 'products' ? ` (${pm.zeroSalesFgCount} catalog items had 0 orders in window)` : '') +
       ' · Click any row for full recipe & pricing';
 
-    const renderProdRow = (r, affected) => {
+    const renderProdRow = (r, isPinned) => {
+      const affected = isProdAffected(r);
+      const isRowPaused = pausedSimFgIds.has(r.fgId) || !simEnabled;
+      const hasDirectSkuSim =
+        Object.prototype.hasOwnProperty.call(whatIfPriceDeltas, r.fgId) ||
+        Object.prototype.hasOwnProperty.call(whatIfProductSims, r.fgId) ||
+        Object.prototype.hasOwnProperty.call(forecastAssumptions.itemOverrides || {}, r.fgId);
       const shareW = Math.min(100, (Math.abs(r.profitSharePct || 0) / maxAbsShare) * 100);
       const dragCls = r.marginDragPts < -0.1 ? 'up' : r.marginDragPts > 0.1 ? 'down' : '';
       const unitCostDelta = (r.unitCost ?? 0) - (r.baseUnitCost ?? 0);
       const casesDelta = (r.casesSold ?? 0) - (r.baseCasesSold ?? 0);
-      const simRowCls = affected ? (simEnabled ? 'row-sim-affected' : 'row-sim-paused') : '';
+      const simRowCls = affected ? (isRowPaused ? 'row-sim-paused' : 'row-sim-affected') : '';
       const priceDiffNote = r.isPriceOverridden
         ? `<span class="sub-val amber">sim ${fmtSignedUsd(r.priceDelta, 2)}/cs (was ${fmtUsd(r.baseAvgBilledPrice)})</span>`
         : pm.hasAnyWhatIf && Math.abs(unitCostDelta) >= 0.005
@@ -2112,12 +2457,24 @@ function renderProfitsTab() {
       return `
         <tr class="clickable ${r.profit < 0 ? 'row-negative' : ''} ${simRowCls}" data-fg-id="${r.fgId}">
           <td>
-            <div class="prod-name">
-              <span>${esc(r.name)}</span>
-              ${r.sku ? `<span class="sku-tag">${esc(r.sku)}</span>` : ''}
-            </div>
-            <div class="profit-share-bar" title="${fmtPct(r.profitSharePct, 1)} share of positive gross profit">
-              <div class="profit-share-fill ${r.profit < 0 ? 'loss' : ''}" style="width:${shareW.toFixed(1)}%"></div>
+            <div class="pl-prod-wrap">
+              <div class="pl-prod-info">
+                <div class="prod-name" title="${esc(r.name)}">
+                  <span class="pl-prod-title">${esc(r.name)}</span>
+                  ${r.sku ? `<span class="sku-tag">${esc(r.sku)}</span>` : ''}
+                </div>
+                <div class="profit-share-bar" title="${fmtPct(r.profitSharePct, 1)} share of positive gross profit">
+                  <div class="profit-share-fill ${r.profit < 0 ? 'loss' : ''}" style="width:${shareW.toFixed(1)}%"></div>
+                </div>
+              </div>
+              <div class="pl-row-actions pl-row-actions-md" data-stop-drawer="1">
+                ${hasDirectSkuSim ? `
+                  <button type="button" class="btn-row-toggle ${pausedSimFgIds.has(r.fgId) ? 'off' : 'on'}" data-p-toggle-pause="${r.fgId}" title="${pausedSimFgIds.has(r.fgId) ? 'Turn this item’s sim back ON' : 'Pause this item’s sim in place'}">${pausedSimFgIds.has(r.fgId) ? 'OFF' : 'ON'}</button>
+                ` : ''}
+                ${affected ? `
+                  <button type="button" class="btn-lstep pl-pin-btn ${isPinned ? 'pinned' : ''}" data-p-toggle-pin="p:${r.fgId}" title="${isPinned ? 'Return this item to its original row' : 'Pin this simulated item to the top'}">${isPinned ? '&darr; Row' : '&uarr; Top'}</button>
+                ` : ''}
+              </div>
             </div>
           </td>
           <td class="ctr num">
@@ -2156,7 +2513,7 @@ function renderProfitsTab() {
     tableHtml = `
       <div class="table-card scroll-table-card" id="profitsTableCard">
         <div class="table-scroll" id="profitsTableScroll">
-          <table class="data-table">
+          <table class="data-table profits-prod-table">
             <thead>
               <tr>
                 <th class="${sortCls('name')}" data-psort="name">Finished Good / SKU</th>
@@ -2171,9 +2528,9 @@ function renderProfitsTab() {
             </thead>
             <tbody>
               ${prods.length ? `
-                ${affectedProds.map((r) => renderProdRow(r, true)).join('')}
-                ${affectedProds.length && otherProds.length ? buildTableSimDividerRow(affectedProds.length, otherProds.length, 8) : ''}
-                ${otherProds.map((r) => renderProdRow(r, false)).join('')}
+                ${pinnedProds.map((r) => renderProdRow(r, true)).join('')}
+                ${pinnedProds.length && bodyProds.length ? buildTableSimDividerRow(pinnedProds.length, bodyProds.length, prodInPlace, 8) : ''}
+                ${bodyProds.map((r) => renderProdRow(r, false)).join('')}
               ` : `<tr><td colspan="8" class="muted" style="text-align:center;padding:24px">${subView === 'drains' ? 'No money-losing or margin-dragging SKUs in this view!' : 'No products match your search.'}</td></tr>`}
             </tbody>
           </table>
@@ -2258,7 +2615,10 @@ function renderProfitsTab() {
       </div>
 
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;justify-content:flex-end">
-        <div class="search-wrap" style="max-width:270px;min-width:180px">
+        <button type="button" class="fpill ${profitsAutoPinTop ? 'active' : ''}" id="btnProfitsAutoPin" title="ON: automatically pin simulated rows to the top. OFF: keep simulated rows in place unless you click ↑ Top on a row.">
+          Auto-Pin Top: ${profitsAutoPinTop ? 'ON' : 'OFF'}
+        </button>
+        <div class="search-wrap" style="max-width:250px;min-width:170px">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           <input type="search" id="profitsSearch" class="search-input" placeholder="Search product, SKU, customer…" value="${esc(profitsSearchQuery)}" autocomplete="off" />
         </div>
@@ -2270,7 +2630,10 @@ function renderProfitsTab() {
 
     <div class="table-meta-bar">
       <span>${esc(countNote)}</span>
-      <span>${pm.fallbackPriceLines > 0 ? `Note: ${pm.fallbackPriceLines} order lines used catalog price fallback` : 'Actual billed order prices vs current BOM cost'}</span>
+      <span style="display:inline-flex;align-items:center;gap:6px">
+        <span>${pm.fallbackPriceLines > 0 ? `Note: ${pm.fallbackPriceLines} order lines used catalog price fallback` : 'Actual billed order prices vs current BOM cost'}</span>
+        <button type="button" class="btn-xs" id="btnProfitsResort" title="Re-sort rows now using updated simulated values" style="${hasAffectedProfits && sortBy !== 'name' ? '' : 'visibility:hidden;pointer-events:none'}" ${hasAffectedProfits && sortBy !== 'name' ? '' : 'tabindex="-1" aria-hidden="true"'}>&#8635; Re-sort</button>
+      </span>
     </div>
 
     ${tableHtml}
@@ -2594,8 +2957,9 @@ function renderWhereUsedTab() {
     th.classList.toggle('desc', active && whereUsedSortDir === 'desc');
   });
 
+  const prevWuScroll = document.getElementById('wuTableScroll')?.scrollTop || 0;
   const wuDir = whereUsedSortDir === 'asc' ? 1 : -1;
-  list.sort((a, b) => {
+  const sortWuList = (arr) => arr.slice().sort((a, b) => {
     if (whereUsedSortBy === 'name') return a.name.localeCompare(b.name) * wuDir;
     if (whereUsedSortBy === 'category') return String(a.category || '').localeCompare(String(b.category || '')) * wuDir || a.name.localeCompare(b.name);
     if (whereUsedSortBy === 'cost') return ((a.simCost || 0) - (b.simCost || 0)) * wuDir || a.name.localeCompare(b.name);
@@ -2610,26 +2974,62 @@ function renderWhereUsedTab() {
     return (a.fgCount - b.fgCount) * wuDir || a.name.localeCompare(b.name);
   });
 
-  // Consolidate actively simulated inputs to the top of the table (staying pinned when Sim: OFF)
-  const simItems = list.filter((it) => it.isSavedSim);
-  const otherItems = list.filter((it) => !it.isSavedSim);
+  // Frozen static row order across inline edits (only re-sorts on column click or Re-sort button!)
+  const wuOrderCtx = `${whereUsedFilter}|${whereUsedSortBy}|${whereUsedSortDir}|${hasSales}`;
+  if (!wuFrozenOrder || wuOrderContextKey !== wuOrderCtx || list.some((it) => !wuFrozenOrder.has(it.id))) {
+    const initialSorted = sortWuList(list);
+    wuFrozenOrder = new Map(initialSorted.map((it, idx) => [it.id, idx]));
+    wuOrderContextKey = wuOrderCtx;
+  }
+  list.sort((a, b) => (wuFrozenOrder.get(a.id) ?? 999999) - (wuFrozenOrder.get(b.id) ?? 999999));
+
+  const wuAutoPinTop = prefs.wuAutoPinTop !== false;
+  const isWuPinned = (it) => {
+    if (!it.isSavedSim) return false;
+    return wuAutoPinTop ? !wuUnpinnedTopIds.has(it.id) : wuPinnedTopIds.has(it.id);
+  };
+  const pinnedItems = list.filter(isWuPinned);
+  const bodyItems = list.filter((it) => !isWuPinned(it));
+  const simInPlaceCount = bodyItems.filter((it) => it.isSavedSim).length;
   const colSpan = hasSales ? 6 : 5;
+
+  const btnWuAutoPin = document.getElementById('btnWuAutoPin');
+  if (btnWuAutoPin) {
+    btnWuAutoPin.classList.toggle('active', wuAutoPinTop);
+    btnWuAutoPin.textContent = `Auto-Pin Top: ${wuAutoPinTop ? 'ON' : 'OFF'}`;
+  }
+  const wuSortNote = document.getElementById('wuSortNote');
+  if (wuSortNote) {
+    const sortNames = { name: 'Name', category: 'Category', fgCount: 'Used In', spend: `${periodLbl} Spend`, cost: 'Unit Cost', impact: 'Sim Impact' };
+    wuSortNote.textContent = `Sorted by ${sortNames[whereUsedSortBy] || whereUsedSortBy} (locked while editing)`;
+  }
+  const btnWuResort = document.getElementById('btnWuResort');
+  if (btnWuResort) {
+    const showRes = (pinnedItems.length + simInPlaceCount > 0) && (whereUsedSortBy === 'cost' || whereUsedSortBy === 'impact');
+    btnWuResort.style.visibility = showRes ? '' : 'hidden';
+    btnWuResort.style.pointerEvents = showRes ? '' : 'none';
+    btnWuResort.tabIndex = showRes ? 0 : -1;
+    btnWuResort.setAttribute('aria-hidden', String(!showRes));
+  }
 
   const countNote = document.getElementById('whereUsedCountNote');
   if (countNote) {
     countNote.textContent =
       `Showing ${list.length} inputs` +
-      (simItems.length ? ` · ${simItems.length} simulated pinned at top` : '') +
-      ' · Edit any cost inline to simulate across all recipes · Click a row to expand impacted Finished Goods';
+      (pinnedItems.length ? ` · ${pinnedItems.length} pinned at top` : '') +
+      (simInPlaceCount ? ` · ${simInPlaceCount} simulated in place` : '') +
+      ' · Edit any cost inline · Click a row to expand impacted Finished Goods';
   }
 
-  const renderWuRow = (it) => {
+  const renderWuRow = (it, isPinned) => {
     const isOpen = selectedWhereUsedId === it.id;
     const dec = it.stdCost < 0.1 ? 4 : 2;
     const step = it.isLabor ? '0.25' : (it.stdCost < 0.1 ? '0.005' : '0.05');
-    const rowSimCls = it.isSavedSim ? (simEnabled ? 'row-sim-affected' : 'row-sim-paused') : '';
+    const isItemPaused = pausedSimCostIds.has(it.id) || !simEnabled;
+    const rowSimCls = it.isSavedSim ? (isItemPaused ? 'row-sim-paused' : 'row-sim-affected') : '';
     const catCls = it.isLabor ? 'fp-amber' : it.isPkg ? 'fp-indigo' : it.isWip ? 'fp-wip' : 'fp-gray';
     const savedVal = it.isSavedSim ? Number(whatIfCosts[it.id]) : it.stdCost;
+    const displayCostVal = it.isSavedSim ? savedVal : it.simCost;
     const savedPctDiff = it.stdCost > 0 ? ((savedVal - it.stdCost) / it.stdCost) * 100 : 0;
     const pctDiff = it.stdCost > 0 ? ((it.simCost - it.stdCost) / it.stdCost) * 100 : 0;
     const hasSpend = hasSales && it.baseSpend > 0;
@@ -2650,10 +3050,10 @@ function renderWhereUsedTab() {
         <div class="wu-cost-cell" data-stop-wu="1">
           <div class="lever-ctrl">
             <button type="button" class="btn-lstep" data-wu-cstep="${it.id}:-1" title="Subtract $1/hr">&minus;$1</button>
-            <input type="number" step="0.25" min="0" class="inline-input lever-in" value="${it.simCost.toFixed(2)}" data-wu-cost="${it.id}" aria-label="Simulated hourly rate for ${esc(it.name)}" title="Simulated hourly rate" />
+            <input type="number" step="0.25" min="0" class="inline-input lever-in ${it.isSavedSim ? 'modified' : ''}" name="wu-cost-${it.id}" value="${displayCostVal.toFixed(2)}" data-wu-cost="${it.id}" aria-label="Simulated hourly rate for ${esc(it.name)}" title="Simulated hourly rate" />
             <button type="button" class="btn-lstep" data-wu-cstep="${it.id}:1" title="Add $1/hr">+$1</button>
           </div>
-          <span class="wu-unit-sub ${it.isOverridden ? 'amber' : ''}">${it.isOverridden ? `base ${fmtUsd(it.stdCost, 2)}/hr` : 'per hour'}</span>
+          <span class="wu-unit-sub ${it.isSavedSim && !isItemPaused ? 'amber' : ''}">${it.isSavedSim ? (isItemPaused ? `paused (base ${fmtUsd(it.stdCost, 2)}/hr)` : `base ${fmtUsd(it.stdCost, 2)}/hr`) : 'per hour'}</span>
         </div>
       `;
     } else {
@@ -2661,10 +3061,10 @@ function renderWhereUsedTab() {
         <div class="wu-cost-cell" data-stop-wu="1">
           <div class="lever-ctrl">
             <button type="button" class="btn-lstep" data-wu-cpct="${it.id}:-10" title="Simulate 10% lower cost">&minus;10%</button>
-            <input type="number" step="${step}" min="0" class="inline-input lever-in" value="${it.simCost.toFixed(dec)}" data-wu-cost="${it.id}" aria-label="Simulated cost for ${esc(it.name)}" title="Simulated cost per ${esc(it.uom)}" />
+            <input type="number" step="${step}" min="0" class="inline-input lever-in ${it.isSavedSim ? 'modified' : ''}" name="wu-cost-${it.id}" value="${displayCostVal.toFixed(dec)}" data-wu-cost="${it.id}" aria-label="Simulated cost for ${esc(it.name)}" title="Simulated cost per ${esc(it.uom)}" />
             <button type="button" class="btn-lstep" data-wu-cpct="${it.id}:10" title="Simulate 10% higher cost">+10%</button>
           </div>
-          <span class="wu-unit-sub ${it.isOverridden ? 'amber' : ''}">${it.isOverridden ? `base ${fmtUsd(it.stdCost, dec)}/${esc(it.uom)}` : `per ${esc(it.uom)}`}</span>
+          <span class="wu-unit-sub ${it.isSavedSim && !isItemPaused ? 'amber' : ''}">${it.isSavedSim ? (isItemPaused ? `paused (base ${fmtUsd(it.stdCost, dec)})` : `base ${fmtUsd(it.stdCost, dec)}/${esc(it.uom)}`) : `per ${esc(it.uom)}`}</span>
         </div>
       `;
     }
@@ -2672,7 +3072,7 @@ function renderWhereUsedTab() {
     let impactHtml = '<strong class="muted">—</strong>';
     if (it.isWip) {
       impactHtml = '<strong class="muted">—</strong><span class="sub-val">edit ingredients</span>';
-    } else if (it.isSavedSim && !simEnabled) {
+    } else if (it.isSavedSim && isItemPaused) {
       impactHtml = it.isLabor
         ? `<strong class="muted">Paused</strong><span class="sub-val">${fmtSignedUsd(savedVal - it.stdCost, 2)}/hr</span>`
         : `<strong class="muted">Paused</strong><span class="sub-val">${savedPctDiff >= 0 ? '+' : ''}${savedPctDiff.toFixed(1)}%</span>`;
@@ -2741,14 +3141,23 @@ function renderWhereUsedTab() {
     return `
       <tr class="clickable ${isOpen ? 'row-selected' : ''} ${rowSimCls}" data-wu-select="${it.id}">
         <td>
-          <div class="wu-input-cell">
-            <span class="wu-chev">${isOpen ? '▾' : '▸'}</span>
-            <div style="min-width:0">
-              <div class="prod-name">
-                <span>${esc(it.name)}</span>
-                ${it.sku ? `<span class="sku-tag">${esc(it.sku)}</span>` : ''}
+          <div class="pl-prod-wrap">
+            <div class="wu-input-cell" style="min-width:0;flex:1">
+              <span class="wu-chev">${isOpen ? '▾' : '▸'}</span>
+              <div style="min-width:0;flex:1">
+                <div class="prod-name" title="${esc(it.name)}">
+                  <span class="pl-prod-title">${esc(it.name)}</span>
+                  ${it.sku ? `<span class="sku-tag">${esc(it.sku)}</span>` : ''}
+                </div>
+                ${hasSpend ? `<span class="sub-val">${it.isLabor ? `${it.totalQty.toLocaleString('en-US', { maximumFractionDigits: 0 })} hrs` : `${fmtQty(it.totalQty)} ${esc(it.uom)}`} used in ${esc(periodLbl)}</span>` : ''}
               </div>
-              ${hasSpend ? `<span class="sub-val">${it.isLabor ? `${it.totalQty.toLocaleString('en-US', { maximumFractionDigits: 0 })} hrs` : `${fmtQty(it.totalQty)} ${esc(it.uom)}`} used in ${esc(periodLbl)}</span>` : ''}
+            </div>
+            <div class="pl-row-actions" data-stop-wu="1">
+              ${it.isSavedSim ? `
+                <button type="button" class="btn-row-toggle ${pausedSimCostIds.has(it.id) ? 'off' : 'on'}" data-wu-toggle-pause="${it.id}" title="${pausedSimCostIds.has(it.id) ? 'Turn this input simulation back ON' : 'Pause this input simulation in place'}">${pausedSimCostIds.has(it.id) ? 'OFF' : 'ON'}</button>
+                <button type="button" class="btn-lstep pl-pin-btn ${isPinned ? 'pinned' : ''}" data-wu-toggle-pin="${it.id}" title="${isPinned ? 'Return this edited input to its original row (keeps your edit)' : 'Push this edited input to the top'}">${isPinned ? '&darr; Row' : '&uarr; Top'}</button>
+                <button type="button" class="btn-lstep pl-reset-one" data-wu-reset-one="${it.id}" title="Reset this input to baseline">&times;</button>
+              ` : ''}
             </div>
           </div>
         </td>
@@ -2771,14 +3180,14 @@ function renderWhereUsedTab() {
     `;
   };
 
-  const dividerHtml = simItems.length && otherItems.length
+  const dividerHtml = pinnedItems.length && bodyItems.length
     ? `
       <tr class="table-sim-divider">
         <td colspan="${colSpan}">
           <div class="table-sim-divider-inner">
-            <span>&#8593; ${simEnabled ? 'Simulated' : 'Paused Sim'} (${simItems.length})</span>
+            <span>&#8593; ${simEnabled ? 'Pinned at Top' : 'Paused Sim'} (${pinnedItems.length})</span>
             <span class="table-sim-divider-line" aria-hidden="true"></span>
-            <span>Other Inputs (${otherItems.length})</span>
+            <span>${simInPlaceCount > 0 ? `List (${bodyItems.length} · ${simInPlaceCount} simulated in place)` : `Other Inputs (${bodyItems.length})`}</span>
           </div>
         </td>
       </tr>
@@ -2786,9 +3195,1412 @@ function renderWhereUsedTab() {
     : '';
 
   document.getElementById('whereUsedTbody').innerHTML = list.length
-    ? `${simItems.map(renderWuRow).join('')}${dividerHtml}${otherItems.map(renderWuRow).join('')}`
+    ? `${pinnedItems.map((it) => renderWuRow(it, true)).join('')}${dividerHtml}${bodyItems.map((it) => renderWuRow(it, false)).join('')}`
     : `<tr><td colspan="${colSpan}" class="muted" style="text-align:center;padding:28px;">No inputs match your search.</td></tr>`;
   syncViewportHeights();
+  const nextWuScroll = document.getElementById('wuTableScroll');
+  if (nextWuScroll && prevWuScroll > 0) nextWuScroll.scrollTop = prevWuScroll;
+}
+
+/* ==========================================================================
+   TAB 4: FORECASTING & PLANNING (PRICE ARCHITECTURE, ELASTICITY & PRUNING)
+   ========================================================================== */
+
+function renderPlanningAccountBar() {
+  const wrap = document.getElementById('planningAccountPills');
+  if (!wrap) return;
+  const defAcc = model.defaultAccount;
+  const adminOnlySet = getAdminOnlyAccountSet();
+
+  const pills = [];
+  pills.push(`
+    <button type="button" class="acct-pill ${prefs.accountView === 'all' ? 'active' : ''}" data-placct="all">
+      <span>All Accounts</span>
+    </button>
+  `);
+  pills.push(`
+    <button type="button" class="acct-pill ${prefs.accountView === defAcc.id ? 'active' : ''}" data-placct="${esc(defAcc.id)}">
+      <span class="acct-dot" style="background:${esc(defAcc.color)}"></span>
+      <span>${esc(defAcc.name)}</span>
+    </button>
+  `);
+
+  for (const acc of state.accounts) {
+    if (acc.isDefault) continue;
+    const isAdminOnly = adminOnlySet.has(acc.id);
+    if (isAdminOnly && !prefs.editUnlocked) continue;
+    pills.push(`
+      <button type="button" class="acct-pill ${isAdminOnly ? 'acct-pill-admin' : ''} ${prefs.accountView === acc.id ? 'active' : ''}" data-placct="${esc(acc.id)}">
+        <span class="acct-dot" style="background:${esc(acc.color || '#334155')}"></span>
+        <span>${esc(accountDisplayLabel(acc))}</span>
+      </button>
+    `);
+  }
+  wrap.innerHTML = pills.join('');
+
+  document.querySelectorAll('#planningPeriodPills .fpill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.plperiod === (prefs.profitPeriod || '12m'));
+  });
+  const openBtn = document.getElementById('btnPlanningToggleOpen');
+  if (openBtn) {
+    const openCnt = profitsModel?.openOrderCountInWindow || 0;
+    openBtn.classList.toggle('active', Boolean(prefs.profitIncludeOpen));
+    openBtn.textContent = openCnt > 0 ? `+ Open/Pending (${openCnt})` : '+ Open/Pending';
+  }
+}
+
+function renderPlanningGuide() {
+  const panel = document.getElementById('planningGuidePanel');
+  const btn = document.getElementById('btnTogglePlanningGuide');
+  if (btn) {
+    btn.classList.toggle('active', showPlanningGuide);
+    btn.setAttribute('aria-expanded', String(showPlanningGuide));
+  }
+  if (!panel) return;
+  panel.hidden = !showPlanningGuide;
+  if (!showPlanningGuide) {
+    panel.innerHTML = '';
+    syncViewportHeights();
+    return;
+  }
+  panel.innerHTML = `
+    <div class="pg-head">
+      <div class="pg-head-title">
+        <span>How to Use Forecasting &amp; Planning</span>
+        <span class="muted" style="font-size:11.5px;font-weight:600">Everything here is a live read-only sandbox &mdash; test boldly!</span>
+      </div>
+      <button type="button" class="btn-xs" id="btnClosePlanningGuide">Hide Guide</button>
+    </div>
+    <div class="pg-grid">
+      <div class="pg-card">
+        <div class="pg-card-title">1. Start With a Shortcut or Rule</div>
+        <div class="pg-card-body">Use a 1-click Shortcut (like <strong>Raise Floor to 40%</strong>, <strong>Level</strong>, or <strong>Stop Below-Cost</strong>) or build a stack of straightforward rules (&ldquo;For Margin Under X% &rarr; Raise to Margin Y%&rdquo;).</div>
+        <div class="pg-card-ex">Watch <strong>Area in the Red</strong> shrink while checking revenue and profit impact.</div>
+      </div>
+      <div class="pg-card">
+        <div class="pg-card-title">2. &ldquo;Assume That&rdquo; Volume Drop</div>
+        <div class="pg-card-body">Set how much volume you assume is lost per +10% price increase (e.g. &minus;5% for sticky staples, &minus;10% for 1:1). Override individual items right in the table.</div>
+        <div class="pg-card-ex">Click <strong>Analysis &#8599;</strong> in the workbench for the full 6-scenario Stress Test and exact Break-Even Sensitivity.</div>
+      </div>
+      <div class="pg-card">
+        <div class="pg-card-title">3. Stack &amp; Toggle Changes</div>
+        <div class="pg-card-body">Apply multiple rules in sequence, toggle any individual rule or SKU <strong>ON/OFF</strong> without losing it, or click <strong>Stop</strong> on any item to see <strong>Labor Hours Freed</strong> and Profit / Labor Hour jump.</div>
+        <div class="pg-card-ex">Rows stay locked in place while you edit so nothing jumps around.</div>
+      </div>
+      <div class="pg-card">
+        <div class="pg-card-title">4. Save &amp; Compare Plans</div>
+        <div class="pg-card-body">Test different floors, ceilings, and rule combinations, save snapshots under <strong>Saved Plans</strong>, and open <strong>Analysis &#8599;</strong> to compare them side by side.</div>
+        <div class="pg-card-ex">All simulations stay read-only — Wherefour is never modified.</div>
+      </div>
+    </div>
+  `;
+  syncViewportHeights();
+}
+
+function buildRedCompareHtml(s) {
+  const redDelta = s.redRevDeltaPts;
+  const redDeltaTxt = Math.abs(redDelta) >= 0.05
+    ? `${redDelta > 0 ? '+' : ''}${redDelta.toFixed(1)} pts`
+    : 'No change';
+  const redDeltaCls = redDelta < -0.05 ? 'down' : redDelta > 0.05 ? 'up' : '';
+  const mkSegs = (b) => `
+    <span class="bm-seg bm-healthy" style="width:${b.healthy.revSharePct.toFixed(1)}%"></span>
+    <span class="bm-seg bm-watch" style="width:${b.watch.revSharePct.toFixed(1)}%"></span>
+    <span class="bm-seg bm-low" style="width:${b.low.revSharePct.toFixed(1)}%"></span>
+    <span class="bm-seg bm-neg" style="width:${b.negative.revSharePct.toFixed(1)}%"></span>
+  `;
+  return `
+    <div class="pl-red-compare">
+      <div class="pl-rc-row">
+        <span class="pl-rc-lbl">Now</span>
+        <div class="pl-rc-bar">${mkSegs(s.baseBands)}</div>
+        <span class="pl-rc-num num">${s.baseRedRevPct.toFixed(1)}% red</span>
+      </div>
+      <div class="pl-rc-row">
+        <span class="pl-rc-lbl">Plan</span>
+        <div class="pl-rc-bar">${mkSegs(s.bands)}</div>
+        <span class="pl-rc-num num ${redDeltaCls}"><strong>${s.redRevPct.toFixed(1)}%</strong> (${redDeltaTxt})</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderPlanningKpis() {
+  const mount = document.getElementById('planningKpiMount');
+  if (!mount || !planModel) return;
+  const s = planModel.summary;
+  const redTh = getPlanningFloorMargin();
+  const yelTh = Math.max(state.settings.yellowThreshold, redTh + 5);
+  const marginTone =
+    s.blendedMargin == null ? '' :
+    s.blendedMargin < redTh ? 'pkpi-red' :
+    s.blendedMargin < yelTh ? 'pkpi-amber' : 'pkpi-green';
+  const profDeltaCls = s.profitDelta > 1 ? 'pkpi-green' : s.profitDelta < -1 ? 'pkpi-red' : (s.profit < 0 ? 'pkpi-red' : 'pkpi-green');
+  const redTone = s.redRevPct >= 30 ? 'pkpi-red' : s.redRevPct >= 15 ? 'pkpi-amber' : 'pkpi-green';
+  const hrsFreed = -s.laborHoursDelta; // positive = hours saved!
+  const fteFreed = Math.abs(hrsFreed) / 2080;
+  const hasEdits = s.changedSkuCount > 0 || Math.abs(s.profitDelta) >= 1;
+
+  const pphNow = s.simProfitPerLaborHr != null ? fmtUsd(s.simProfitPerLaborHr, 0) + '/hr' : '—';
+  const pphBase = s.baseProfitPerLaborHr != null ? fmtUsd(s.baseProfitPerLaborHr, 0) + '/hr' : '—';
+
+  mount.innerHTML = `
+    <div class="profits-kpi-grid">
+      <button type="button" class="pkpi-card pkpi-clickable ${marginTone}" data-open-plmodal="stress" title="Click for Stress-Test Matrix, Margin Spread Chart &amp; Customer Impact">
+        <span class="pkpi-label pkpi-label-row">
+          <span>Projected Real Margin ${helpDotHtml('realMargin')}</span>
+          <span class="pkpi-link-cue" aria-hidden="true">&#8599;</span>
+        </span>
+        <span class="pkpi-value">${fmtPct(s.blendedMargin, 1)}</span>
+        <span class="pkpi-sub">
+          ${Math.abs(s.marginDeltaPts) >= 0.05
+            ? `${s.marginDeltaPts >= 0 ? '+' : ''}${s.marginDeltaPts.toFixed(1)} pts vs ${fmtPct(s.baseMargin, 1)}${planModel.isCatalogPreview ? ' (preview)' : ''}`
+            : planModel.isCatalogPreview
+              ? `Catalog preview (${s.activeSkuCount} SKUs · 100 cs/ea)`
+              : `Baseline ${fmtPct(s.baseMargin, 1)} · Click for Stress Test`}
+        </span>
+        <span class="pkpi-mix-bar" aria-hidden="true">
+          <span class="bm-seg bm-healthy" style="width:${s.bands.healthy.revSharePct.toFixed(1)}%"></span>
+          <span class="bm-seg bm-watch" style="width:${s.bands.watch.revSharePct.toFixed(1)}%"></span>
+          <span class="bm-seg bm-low" style="width:${s.bands.low.revSharePct.toFixed(1)}%"></span>
+          <span class="bm-seg bm-neg" style="width:${s.bands.negative.revSharePct.toFixed(1)}%"></span>
+        </span>
+      </button>
+
+      <div class="pkpi-card ${profDeltaCls}">
+        <span class="pkpi-label">Projected Gross Profit ${helpDotHtml('grossProfit')}</span>
+        <span class="pkpi-value">${fmtCompactUsd(s.profit, s.profit < 0)}</span>
+        <span class="pkpi-sub">
+          ${Math.abs(s.profitDelta) >= 1
+            ? `${fmtSignedUsd(s.profitDelta, 0)} (${s.profitDeltaPct >= 0 ? '+' : ''}${s.profitDeltaPct.toFixed(1)}%)${Math.abs(s.elasticityDragDollars) >= 10 ? ` · 0%-drop: ${fmtSignedUsd(s.volumeHoldProfitDelta, 0)}` : ''}`
+            : `Baseline ${fmtCompactUsd(s.baseProfit, s.baseProfit < 0)} · ${s.changedSkuCount} SKUs adjusted`}
+        </span>
+      </div>
+
+      <div class="pkpi-card">
+        <span class="pkpi-label">Projected Revenue</span>
+        <span class="pkpi-value">${fmtCompactUsd(s.revenue)}</span>
+        <span class="pkpi-sub">
+          ${Math.abs(s.revenueDelta) >= 1
+            ? `${fmtSignedUsd(s.revenueDelta, 0)} (${s.revenueDeltaPct >= 0 ? '+' : ''}${s.revenueDeltaPct.toFixed(1)}%) · avg price ${s.avgPriceChangePct >= 0 ? '+' : ''}${s.avgPriceChangePct.toFixed(1)}%`
+            : `Baseline ${fmtCompactUsd(s.baseRevenue)} · ${fmtQty(s.baseCases)} cases`}
+        </span>
+      </div>
+
+      <button type="button" class="pkpi-card pkpi-clickable ${redTone}" data-pl-quickfilter="red" title="Click to filter table to Under-${redTh}% Red SKUs">
+        <span class="pkpi-label pkpi-label-row">
+          <span>Area in the Red (&lt;${redTh}%) ${helpDotHtml('plRedArea')}</span>
+          <span class="pkpi-link-cue" aria-hidden="true">&#8595;</span>
+        </span>
+        <span class="pkpi-value">${s.redRevPct.toFixed(1)}% <span style="font-size:12px;font-weight:700;color:var(--fg-muted)">of rev</span></span>
+        <span class="pkpi-sub">
+          ${Math.abs(s.redRevDeltaPts) >= 0.05
+            ? `Was ${s.baseRedRevPct.toFixed(1)}% (${s.redRevDeltaPts >= 0 ? '+' : ''}${s.redRevDeltaPts.toFixed(1)} pt) · ${s.redSkus} red`
+            : `${s.baseRedSkus} red SKUs${s.baseLosingSkus > 0 ? ` · ${s.baseLosingSkus} losing ${fmtCompactUsd(Math.abs(s.baseLosingDollars))}` : ''}`}
+        </span>
+      </button>
+
+      <button type="button" class="pkpi-card pkpi-clickable pkpi-indigo" data-open-plmodal="stress" title="Click to inspect workload, freed labor hours, and profit per hour">
+        <span class="pkpi-label pkpi-label-row">
+          <span>Workload &amp; Profit / Hr ${helpDotHtml('plWorkload')}</span>
+          <span class="pkpi-link-cue" aria-hidden="true">&#8599;</span>
+        </span>
+        <span class="pkpi-value">${Math.abs(hrsFreed) >= 0.5 ? `${hrsFreed > 0 ? '−' : '+'}${Math.abs(hrsFreed).toLocaleString('en-US', { maximumFractionDigits: 0 })} hrs` : pphNow}</span>
+        <span class="pkpi-sub">
+          ${Math.abs(hrsFreed) >= 0.5
+            ? `${pphBase} → ${pphNow} · ${s.droppedSkus > 0 ? `${s.droppedSkus} stopped` : `${s.casesDeltaPct >= 0 ? '+' : ''}${s.casesDeltaPct.toFixed(1)}% cs`}${fteFreed >= 0.05 ? ` (${fteFreed.toFixed(2)} FTE)` : ''}`
+            : `${s.baseLaborHours.toLocaleString('en-US', { maximumFractionDigits: 0 })} hrs · ${hasEdits ? `${s.casesDeltaPct >= 0 ? '+' : ''}${s.casesDeltaPct.toFixed(1)}% vol` : `${s.activeSkuCount} active SKUs`}`}
+        </span>
+      </button>
+    </div>
+  `;
+}
+
+function renderPlanningStudio() {
+  const mount = document.getElementById('planningStudioMount');
+  if (!mount || !planModel) return;
+  const s = planModel.summary;
+  const eVal = Number(forecastAssumptions.elasticity) || 0;
+  const volDropPer10 = Math.round(eVal * 10);
+  const capVal = Number(forecastAssumptions.maxHikePct) || 0;
+  const collapsed = Boolean(prefs.planningStudioCollapsed);
+  const studioTab = prefs.planningStudioTab === 'saved' ? 'saved' : 'rules';
+  const savedList = Array.isArray(prefs.savedScenarios) ? prefs.savedScenarios : [];
+  const redTh = getPlanningFloorMargin();
+  const ceilM = Number(prefs.planningCeilingMargin) || 65;
+  const selCount = planningSelectedIds.size;
+  const activeCostSims = Object.keys(whatIfCosts).length;
+  const appliedRulesCount = customRules.filter((r) => r.applied).length;
+
+  const presets = [
+    { e: 0, lbl: '0% Hold' },
+    { e: 0.5, lbl: '−5% / +10%' },
+    { e: 1.0, lbl: '−10% / +10%' },
+    { e: 1.5, lbl: '−15% / +10%' },
+    { e: 2.0, lbl: '−20% / +10%' },
+  ];
+
+  const pbCls = (id, base = '') => `btn-pb${base ? ' ' + base : ''}${activePlaybookId === id ? ' active' : ''}`;
+
+  let tabContentHtml = '';
+  if (studioTab === 'rules') {
+    let appliedIdx = 0;
+    const renderRuleLine = (rawRule) => {
+      const rule = normalizeCustomRule(rawRule, redTh, ceilM);
+      const isApplied = Boolean(rule.applied);
+      if (isApplied) appliedIdx++;
+      const needsTargetVal = ['margin_below', 'margin_above', 'profit_hr_below'].includes(rule.target);
+      const targetIsDollar = rule.target === 'profit_hr_below';
+      const needsVal = !['optimize', 'drop', 'reset'].includes(rule.action);
+      const valIsDollar = rule.action === 'dollar_up' || rule.action === 'dollar_down' || rule.action === 'dollar';
+      const valHint = valIsDollar ? '$/cs' : '%';
+      const rowSelCnt = isApplied && rule.target === 'selected' ? (rule.selectedIds?.length || 0) : selCount;
+      return `
+        <div class="pl-rule-row ${isApplied ? (rule.enabled ? 'applied' : 'paused') : 'draft'}" data-rule-id="${esc(rule.id)}">
+          <span class="pl-rule-idx">${isApplied ? `#${appliedIdx}` : '+'}</span>
+          ${isApplied ? `
+            <button type="button" class="btn-row-toggle ${rule.enabled ? 'on' : 'off'}" data-rule-toggle="${esc(rule.id)}" title="${rule.enabled ? 'Pause this rule without deleting it' : 'Turn this rule back ON'}">
+              ${rule.enabled ? 'ON' : 'OFF'}
+            </button>
+          ` : ''}
+          <span class="pl-pb-label">For</span>
+          <select class="select-sm" name="pl-rt-${esc(rule.id)}" data-rule-field="target" data-rule-id="${esc(rule.id)}" aria-label="Rule target group">
+            <option value="margin_below" ${rule.target === 'margin_below' ? 'selected' : ''}>Margin Under</option>
+            <option value="margin_above" ${rule.target === 'margin_above' ? 'selected' : ''}>Margin Above</option>
+            <option value="negative" ${rule.target === 'negative' ? 'selected' : ''}>Below Cost (&lt;0%)</option>
+            <option value="profit_hr_below" ${rule.target === 'profit_hr_below' ? 'selected' : ''}>Profit / Hr Under</option>
+            <option value="selected" ${rule.target === 'selected' ? 'selected' : ''}>Checked Items (${rowSelCnt})</option>
+            <option value="all" ${rule.target === 'all' ? 'selected' : ''}>All Items</option>
+          </select>
+
+          ${needsTargetVal ? `
+            <div class="pwb-input-wrap ${targetIsDollar ? 'has-prefix' : 'has-suffix'}">
+              ${targetIsDollar ? '<span class="pwb-affix pwb-affix-left">$</span>' : ''}
+              <input type="number" class="inline-input pl-rule-num" name="pl-rtv-${esc(rule.id)}" data-rule-field="targetValue" data-rule-id="${esc(rule.id)}" step="1" value="${esc(rule.targetValue ?? redTh)}" aria-label="Rule target threshold" />
+              ${targetIsDollar ? '' : '<span class="pwb-affix pwb-affix-right">%</span>'}
+            </div>
+          ` : ''}
+
+          <span class="pl-pb-label">&rarr;</span>
+          <select class="select-sm" name="pl-ra-${esc(rule.id)}" data-rule-field="action" data-rule-id="${esc(rule.id)}" aria-label="Rule action">
+            <option value="floor_margin" ${rule.action === 'floor_margin' ? 'selected' : ''}>Raise to Margin %</option>
+            <option value="cap_margin" ${rule.action === 'cap_margin' ? 'selected' : ''}>Lower to Margin %</option>
+            <option value="target_margin" ${rule.action === 'target_margin' ? 'selected' : ''}>Set Exact Margin %</option>
+            <option value="pct_up" ${rule.action === 'pct_up' ? 'selected' : ''}>Raise Price by %</option>
+            <option value="pct_down" ${rule.action === 'pct_down' ? 'selected' : ''}>Lower Price by %</option>
+            <option value="dollar_up" ${rule.action === 'dollar_up' ? 'selected' : ''}>Raise Price by $/cs</option>
+            <option value="dollar_down" ${rule.action === 'dollar_down' ? 'selected' : ''}>Lower Price by $/cs</option>
+            <option value="optimize" ${rule.action === 'optimize' ? 'selected' : ''}>Optimize Profit (P*)</option>
+            <option value="drop" ${rule.action === 'drop' ? 'selected' : ''}>Stop Making (0 cs)</option>
+            <option value="reset" ${rule.action === 'reset' ? 'selected' : ''}>Reset to Baseline</option>
+          </select>
+
+          ${needsVal ? `
+            <div class="pwb-input-wrap has-suffix">
+              <input type="number" class="inline-input pl-rule-num" name="pl-rv-${esc(rule.id)}" data-rule-field="value" data-rule-id="${esc(rule.id)}" min="0" step="${valIsDollar ? '0.25' : '1'}" value="${esc(rule.value)}" aria-label="Rule action value" />
+              <span class="pwb-affix pwb-affix-right">${valHint}</span>
+            </div>
+          ` : ''}
+
+          ${isApplied ? `
+            <span class="flag-pill ${rule.enabled ? 'fp-indigo' : 'fp-gray'}">${rule.enabled ? `${rule.matchedCount || 0} ${rule.matchedCount === 1 ? 'SKU' : 'SKUs'}` : 'Paused'}</span>
+            <button type="button" class="btn-lstep pl-reset-one" data-rule-del="${esc(rule.id)}" title="Remove this rule">&times;</button>
+          ` : `
+            <button type="button" class="btn-sm btn-primary" data-rule-apply="${esc(rule.id)}">Apply Rule</button>
+            ${selCount > 0 ? `<button type="button" class="btn-xs" id="btnClearPlanningSelection">Clear ${selCount} Checked</button>` : ''}
+          `}
+        </div>
+      `;
+    };
+
+    tabContentHtml = `
+      <div class="pl-shortcuts-bar">
+        <span class="pl-pb-label">Shortcuts</span>
+        <div class="pl-pb-btns">
+          <button type="button" class="${pbCls('floor_30', 'btn-pb-indigo')}" data-playbook="floor_30" title="Raise every item under ${redTh}% up to the ${redTh}% margin floor (respecting Max Hike)">Raise Floor to ${redTh}%</button>
+          <button type="button" class="${pbCls('halfway_floor')}" data-playbook="halfway_floor" title="Move each under-${redTh}% item halfway to ${redTh}%">Halfway to ${redTh}%</button>
+          <button type="button" class="${pbCls('level_corridor')}" data-playbook="level_corridor" title="Lift items under ${redTh}% up to ${redTh}% and lower items above ${ceilM}% down to ${ceilM}%">Level (${redTh}%–${ceilM}%)</button>
+          <button type="button" class="${pbCls('self_funded_level')}" data-playbook="self_funded_level" title="Lift under-${redTh}% items first, then reinvest 35% of the projected profit gain to soften items above ${ceilM}%">Self-Funded Level ${helpDotHtml('plSelfFunded')}</button>
+          <button type="button" class="${pbCls('drop_losers', 'btn-pb-red')}" data-playbook="drop_losers" title="Stop making every below-cost (&lt;0% margin) item">Stop Below-Cost</button>
+          <button type="button" class="${pbCls('optimize_red')}" data-playbook="optimize_red" title="Find the profit-maximizing price for under-${redTh}% items under your Assume That sensitivity">Max-Profit (P*)</button>
+        </div>
+        <label class="pl-inline-num pl-ceiling-inline" title="Upper margin ceiling used by Level and Self-Funded shortcuts">
+          <span>Ceiling</span>
+          <span class="pwb-input-wrap has-suffix">
+            <input type="number" id="plCeilingInput" class="inline-input pl-rule-num" min="45" max="90" step="1" value="${ceilM}" aria-label="Ceiling margin percent" />
+            <span class="pwb-affix pwb-affix-right">%</span>
+          </span>
+        </label>
+      </div>
+      <div class="pl-rules-section">
+        <span class="pl-pb-label pl-rules-lbl">Rules</span>
+        <div class="pl-rules-stack">
+          ${customRules.map(renderRuleLine).join('')}
+        </div>
+      </div>
+    `;
+  } else if (studioTab === 'saved') {
+    const defaultName = activePlaybookLabel
+      ? `${activePlaybookLabel.slice(0, 26)} (e=${eVal.toFixed(1)})`
+      : `Plan ${savedList.length + 1} (${volDropPer10 === 0 ? '0% drop' : `-${volDropPer10}%/+10%`})`;
+    tabContentHtml = `
+      <div class="pl-saved-wrap">
+        <div class="pl-save-form">
+          <input type="text" id="plScenarioNameInput" class="search-input compact" style="max-width:260px" placeholder="Scenario name…" value="${esc(defaultName)}" />
+          <button type="button" class="btn-sm btn-primary" id="btnSaveScenarioNow">+ Save Current Plan</button>
+          ${savedList.length > 0 ? `<button type="button" class="btn-sm btn-outline" data-open-plmodal="compare">Compare All (${savedList.length + 1}) &#8599;</button>` : ''}
+        </div>
+        <div class="pl-saved-chips">
+          ${savedList.length ? savedList.map((sc) => `
+            <span class="pl-sc-chip">
+              <button type="button" class="pl-sc-load" data-load-scenario="${esc(sc.id)}" title="Load scenario saved ${fmtDateShort(sc.savedAt)}">
+                <strong>${esc(sc.name)}</strong>
+                <span class="muted">${Object.keys(sc.priceDeltas || {}).length} prices${Object.keys(sc.itemOverrides || {}).length ? ` · ${Object.keys(sc.itemOverrides).length} vol` : ''}</span>
+              </button>
+              <button type="button" class="pl-sc-del" data-del-scenario="${esc(sc.id)}" aria-label="Delete ${esc(sc.name)}">&times;</button>
+            </span>
+          `).join('') : '<span class="muted" style="font-size:12px">No saved plans yet — build a strategy and save snapshots to compare them side by side.</span>'}
+        </div>
+      </div>
+    `;
+  }
+
+  mount.innerHTML = `
+    <div class="pl-studio-card ${collapsed ? 'collapsed' : ''}">
+      <div class="pl-studio-head">
+        <div class="pl-studio-title-group">
+          <span class="pl-studio-title">Price Strategy &amp; &ldquo;Assume That&rdquo; Workbench</span>
+          ${activePlaybookLabel ? `<span class="flag-pill fp-indigo">${esc(activePlaybookLabel)}</span>` : ''}
+          ${activeCostSims > 0 ? `<span class="flag-pill fp-amber">+${activeCostSims} Inventory Cost ${activeCostSims === 1 ? 'Sim' : 'Sims'}</span>` : ''}
+          ${collapsed ? `<span class="flag-pill fp-gray">Assume: ${volDropPer10 === 0 ? '0% vol loss' : `−${volDropPer10}% vol / +10% price`}</span>` : ''}
+        </div>
+
+        <div class="pl-studio-head-right">
+          <div id="planningRedCompareMount">${buildRedCompareHtml(s)}</div>
+          <button type="button" class="btn-xs" id="btnTogglePlanningStudio" aria-expanded="${String(!collapsed)}">
+            ${collapsed ? 'Expand Controls ▾' : 'Compact ▴'}
+          </button>
+        </div>
+      </div>
+
+      ${collapsed ? '' : `
+        <div class="pl-studio-body">
+          <!-- Strip 1: "Assume That" Volume Sensitivity & Guardrails -->
+          <div class="pl-assume-bar">
+            <div class="pl-assume-group">
+              <span class="pl-assume-lbl">Assume That ${helpDotHtml('plElasticity')}</span>
+              <div class="filter-pills pl-e-presets">
+                ${presets.map((p) => `
+                  <button type="button" class="fpill ${Math.abs(eVal - p.e) < 0.04 ? 'active' : ''}" data-pl-elasticity="${p.e}">${p.lbl}</button>
+                `).join('')}
+              </div>
+              <div class="pl-e-slider-wrap">
+                <input type="range" id="plElasticitySlider" min="0" max="2.5" step="0.1" value="${eVal.toFixed(1)}" aria-label="Volume loss sensitivity per 10% price increase" />
+                <span class="pl-e-readout num" id="plElasticityVal">${volDropPer10 === 0 ? '0% drop' : `−${volDropPer10}% / +10%`}</span>
+              </div>
+            </div>
+
+            <div class="pl-guardrails-group">
+              <span class="pl-cap-wrap">
+                <span>Min Margin${helpDotHtml('plMinMargin')}</span>
+                <span class="pwb-input-wrap has-suffix">
+                  <input type="number" id="plFloorMarginInput" class="inline-input" style="width:58px;padding:3px 18px 3px 6px;font-size:12px" min="5" max="80" step="1" value="${redTh}" aria-label="Minimum target margin floor percent" />
+                  <span class="pwb-affix pwb-affix-right">%</span>
+                </span>
+              </span>
+              <span class="pl-cap-wrap" style="gap:3px">
+                <button type="button" class="fpill ${forecastAssumptions.applyToCuts ? 'active' : ''}" id="btnToggleApplyToCuts" title="Toggle whether price cuts assume extra sales volume">
+                  Cuts Lift Vol: ${forecastAssumptions.applyToCuts ? 'ON' : 'OFF'}
+                </button><span class="help-dot" data-tip="plCutsLiftVol" tabindex="0" role="button" aria-label="Explain Cuts Lift Volume">?</span>
+              </span>
+              <span class="pl-cap-wrap">
+                <span>Max Hike${helpDotHtml('plMaxHike')}</span>
+                <select id="plMaxHikeSelect" class="select-sm" aria-label="Max price hike guardrail for bulk playbooks">
+                  <option value="0" ${capVal === 0 ? 'selected' : ''}>No Cap</option>
+                  <option value="10" ${capVal === 10 ? 'selected' : ''}>+10%</option>
+                  <option value="15" ${capVal === 15 ? 'selected' : ''}>+15%</option>
+                  <option value="20" ${capVal === 20 ? 'selected' : ''}>+20%</option>
+                  <option value="30" ${capVal === 30 ? 'selected' : ''}>+30%</option>
+                </select>
+              </span>
+            </div>
+          </div>
+
+          <!-- Strip 2: Rules & Shortcuts / Saved Plans / Analysis Pop-up -->
+          <div class="pl-strategy-tabs-row">
+            <div class="filter-pills" id="planningStudioTabs">
+              <button type="button" class="fpill ${studioTab === 'rules' ? 'active' : ''}" data-plstudio="rules">Rules &amp; Shortcuts${appliedRulesCount > 0 ? ` (${appliedRulesCount})` : selCount > 0 ? ` (${selCount} checked)` : ''}</button>
+              <button type="button" class="fpill ${studioTab === 'saved' ? 'active' : ''}" data-plstudio="saved">Saved Plans (${savedList.length})</button>
+              <button type="button" class="fpill fpill-analysis" data-open-plmodal="stress" title="Open full Stress-Test Matrix, Margin Spread Chart, Customer Impact &amp; Plan Comparison pop-up">Analysis &#8599;</button>
+            </div>
+            <div class="pl-strategy-quick-right">
+              ${s.breakevenElasticity != null ? `
+                <span class="pl-be-pill" title="Highest volume-loss ratio where this entire plan stays net profit-positive">
+                  Plan Cushion: <strong>${s.breakevenElasticity === Infinity ? 'Profitable at ANY vol drop' : `Safe to −${Math.round(s.breakevenElasticity * 10)}% / +10%`}</strong>
+                </span>
+              ` : ''}
+            </div>
+          </div>
+
+          <div class="pl-strategy-pane">${tabContentHtml}</div>
+        </div>
+      `}
+    </div>
+  `;
+}
+
+function renderPlanningTable() {
+  const body = document.getElementById('planningBody');
+  if (!body || !planModel) return;
+  const prevScroll = document.getElementById('planningTableScroll')?.scrollTop || 0;
+
+  const redTh = getPlanningFloorMargin();
+  const yelTh = Math.max(state.settings.yellowThreshold, redTh + 5);
+  const ceilM = Number(prefs.planningCeilingMargin) || 65;
+  const filter = prefs.planningFilter || 'all';
+  const sortBy = prefs.planningSortBy || 'priority';
+  const sortDir = prefs.planningSortDir === 'asc' ? 1 : -1;
+  const q = planningSearchQuery.trim().toLowerCase();
+
+  const allRows = planModel.rows || [];
+  const counts = {
+    all: allRows.length,
+    red: allRows.filter((r) => r.baseMargin != null && r.baseMargin < redTh).length,
+    negative: allRows.filter((r) => r.baseProfit < -0.005 || (r.baseMargin != null && r.baseMargin < 0)).length,
+    watch: allRows.filter((r) => r.baseMargin != null && r.baseMargin >= redTh && r.baseMargin < yelTh).length,
+    high: allRows.filter((r) => r.baseMargin != null && r.baseMargin >= 60).length,
+    changed: allRows.filter((r) => r.isSavedChanged).length,
+    stopped: allRows.filter((r) => r.savedOverride?.mode === 'drop').length,
+  };
+
+  let filtered = allRows.filter((r) => {
+    if (filter === 'red' && !(r.baseMargin != null && r.baseMargin < redTh)) return false;
+    if (filter === 'negative' && !(r.baseProfit < -0.005 || (r.baseMargin != null && r.baseMargin < 0))) return false;
+    if (filter === 'watch' && !(r.baseMargin != null && r.baseMargin >= redTh && r.baseMargin < yelTh)) return false;
+    if (filter === 'high' && !(r.baseMargin != null && r.baseMargin >= 60)) return false;
+    if (filter === 'changed' && !r.isSavedChanged) return false;
+    if (filter === 'stopped' && r.savedOverride?.mode !== 'drop') return false;
+    if (q) {
+      const hit =
+        r.name.toLowerCase().includes(q) ||
+        (r.sku || '').toLowerCase().includes(q) ||
+        (r.accountBreakdown || []).some((a) => a.accountName.toLowerCase().includes(q));
+      if (!hit) return false;
+    }
+    return true;
+  });
+
+  const sortPlanningRowsList = (list) => list.slice().sort((a, b) => {
+    switch (sortBy) {
+      case 'name': return a.name.localeCompare(b.name) * sortDir;
+      case 'baseMargin': return ((a.baseMargin ?? -9999) - (b.baseMargin ?? -9999)) * sortDir;
+      case 'priceDelta': return (a.priceChangePct - b.priceChangePct) * sortDir;
+      case 'cases': return (a.baseCases - b.baseCases) * sortDir;
+      case 'simMargin': return ((a.simMargin ?? -9999) - (b.simMargin ?? -9999)) * sortDir;
+      case 'profitDelta': return (a.profitDelta - b.profitDelta) * sortDir;
+      case 'laborDelta': return (a.laborHoursDelta - b.laborHoursDelta) * sortDir;
+      case 'profitPerHr': return ((a.baseProfitPerLaborHr ?? 999999) - (b.baseProfitPerLaborHr ?? 999999)) * sortDir;
+      case 'priority':
+      default: return (a.priorityScore - b.priorityScore) * sortDir;
+    }
+  });
+
+  // Freeze row order across edits so rows never jump out from under your mouse when tweaked/toggled/unpinned!
+  const orderCtxKey = `${prefs.accountView || 'all'}|${prefs.profitPeriod || '12m'}|${Boolean(prefs.profitIncludeOpen)}`;
+  if (!planningFrozenOrder || planningOrderContextKey !== orderCtxKey || allRows.some((r) => !planningFrozenOrder.has(r.fgId))) {
+    const initialSorted = sortPlanningRowsList(allRows);
+    planningFrozenOrder = new Map(initialSorted.map((r, idx) => [r.fgId, idx]));
+    planningOrderContextKey = orderCtxKey;
+  }
+
+  filtered.sort((a, b) => (planningFrozenOrder.get(a.fgId) ?? 999999) - (planningFrozenOrder.get(b.fgId) ?? 999999));
+
+  // Detect if edits made the current dynamic sort column order stale (offer 1-click Re-sort)
+  const isDynamicSortCol = sortBy === 'simMargin' || sortBy === 'profitDelta' || sortBy === 'priceDelta' || sortBy === 'laborDelta';
+  const showResortBtn = isDynamicSortCol && counts.changed > 0;
+  const sortFriendlyName = ({
+    priority: 'Priority (Losers & Red Drags First)',
+    name: 'Name',
+    baseMargin: 'Baseline Margin',
+    priceDelta: 'Planned Price Δ',
+    cases: 'Volume',
+    simMargin: 'New Margin',
+    profitDelta: 'Profit Δ',
+    profitPerHr: 'Profit / Labor Hr',
+  }[sortBy] || sortBy);
+
+  const autoPinTop = prefs.planningAutoPinTop !== false;
+  const isRowPinnedTop = (r) => {
+    if (!r.isSavedChanged) return false;
+    return autoPinTop ? !unpinnedTopFgIds.has(r.fgId) : pinnedTopFgIds.has(r.fgId);
+  };
+  const pinnedRows = filtered.filter(isRowPinnedTop);
+  const bodyRows = filtered.filter((r) => !isRowPinnedTop(r));
+  const changedInPlaceCount = bodyRows.filter((r) => r.isSavedChanged).length;
+  const sortCls = (key) => (sortBy !== key ? 'sortable' : sortDir === -1 ? 'sortable active-sort desc' : 'sortable active-sort');
+
+  const allVisibleChecked = filtered.length > 0 && filtered.every((r) => planningSelectedIds.has(r.fgId));
+
+  const renderRow = (r, isPinned) => {
+    const isStopped = r.savedOverride?.mode === 'drop';
+    const isRowPaused = Boolean(r.isSavedChanged && (r.isPaused || !simEnabled));
+    const isActiveStopped = isStopped && !isRowPaused;
+    const isChecked = planningSelectedIds.has(r.fgId);
+    const simCls = r.isSavedChanged
+      ? (isRowPaused ? 'row-sim-paused' : isActiveStopped ? 'row-pl-stopped' : 'row-sim-affected')
+      : (r.baseProfit < -0.005 ? 'row-negative' : '');
+    const savedPrice = roundTo(Math.max(0, r.basePrice + r.savedPriceDelta), 2);
+    const displayPrice = isRowPaused ? savedPrice : r.simPrice;
+    const savedPct = r.basePrice > 0 ? roundTo(((savedPrice - r.basePrice) / r.basePrice) * 100, 1) : 0;
+    const ovMode = r.savedOverride?.mode || 'auto';
+    const ovE = r.savedOverride?.elasticity;
+    const sensVal = ovMode === 'keep' ? 'keep' : ovE != null ? `e:${ovE}` : 'auto';
+
+    // Quick target chip: ->floor% for red items, ->ceiling% for extreme items (fixed-width slot for zero horizontal shift!)
+    let quickBtnHtml = '<span class="pl-quick-slot" aria-hidden="true"></span>';
+    if (r.baseMargin != null && r.baseMargin < redTh && r.priceToFloor != null && r.priceToFloor > r.basePrice) {
+      let fp = r.priceToFloor;
+      if (marginPct(fp, r.simCost) < redTh) fp = roundTo(fp + 0.01, 2);
+      quickBtnHtml = `<button type="button" class="btn-lstep pl-quick-tgt" data-pl-setprice="${r.fgId}:${fp.toFixed(2)}" title="Lift to ${redTh}% margin floor (${fmtUsd(fp)})">&rarr;${redTh}%</button>`;
+    } else if (r.baseMargin != null && r.baseMargin > ceilM && r.priceToCeiling != null && r.priceToCeiling < r.basePrice) {
+      quickBtnHtml = `<button type="button" class="btn-lstep pl-quick-tgt" data-pl-setprice="${r.fgId}:${r.priceToCeiling.toFixed(2)}" title="Trim to ${ceilM}% ceiling (${fmtUsd(r.priceToCeiling)})">&rarr;${ceilM}%</button>`;
+    }
+
+    // Break-even cushion badge
+    let cushionHtml = '';
+    if (isActiveStopped) {
+      cushionHtml = `<span class="sub-val down">Stopped (0 cs)</span>`;
+    } else if (r.priceDelta > 0.004 && r.breakevenVolDropPct != null) {
+      const actualDrop = Math.max(0, -r.volumeChangePct);
+      const safe = r.profitDelta >= -0.01;
+      cushionHtml = r.breakevenVolDropPct >= 99.5
+        ? `<span class="sub-val down">Any vol beats loss</span>`
+        : `<span class="sub-val ${safe ? 'down' : 'up'}" title="You can lose up to ${r.breakevenVolDropPct.toFixed(0)}% of volume and still beat baseline profit (projected drop: ${actualDrop.toFixed(1)}%)">Safe to −${r.breakevenVolDropPct.toFixed(0)}% vol</span>`;
+    } else if (r.priceDelta < -0.004 && r.breakevenVolDropPct != null) {
+      cushionHtml = `<span class="sub-val amber">Needs +${r.breakevenVolDropPct.toFixed(0)}% vol</span>`;
+    } else if (r.optimalPrice != null && r.baseMargin != null && r.baseMargin < redTh && r.optimalPrice > r.basePrice + 0.05) {
+      cushionHtml = `<span class="sub-val">P* ${fmtUsd(r.optimalPrice)}</span>`;
+    } else {
+      cushionHtml = `<span class="sub-val">${r.baseMargin != null ? `Base ${fmtPct(r.baseMargin, 1)}` : '—'}</span>`;
+    }
+
+    const hrsFreed = -r.laborHoursDelta;
+    const workloadHtml = Math.abs(hrsFreed) >= 0.1
+      ? `<strong style="color:${hrsFreed > 0 ? 'var(--green)' : 'var(--amber)'}">${hrsFreed > 0 ? '−' : '+'}${Math.abs(hrsFreed).toFixed(1)}h</strong>
+         <span class="sub-val">${hrsFreed > 0 ? 'freed' : 'added'} · ${r.simProfitPerLaborHr != null ? fmtUsd(r.simProfitPerLaborHr, 0) + '/h' : (isActiveStopped ? 'stopped' : '—')}</span>`
+      : `<span class="muted">${r.baseLaborHours > 0 ? r.baseLaborHours.toFixed(1) + 'h' : '—'}</span>
+         <span class="sub-val">${r.baseProfitPerLaborHr != null ? fmtUsd(r.baseProfitPerLaborHr, 0) + '/hr' : '0 labor'}</span>`;
+
+    const fmtCasesClean = (v) => (Math.abs(v) >= 100 ? Math.round(v).toLocaleString('en-US') : fmtQty(v));
+
+    return `
+      <tr class="${simCls}" data-pl-row="${r.fgId}">
+        <td class="pl-chk-cell" data-stop-drawer="1">
+          <input type="checkbox" class="pl-row-chk" name="pl-chk-${r.fgId}" data-pl-chk="${r.fgId}" ${isChecked ? 'checked' : ''} aria-label="Select ${esc(r.name)}" />
+        </td>
+        <td class="clickable pl-prod-td" data-fg-id="${r.fgId}">
+          <div class="pl-prod-wrap">
+            <div class="pl-prod-info">
+              <div class="prod-name" title="${esc(r.name)}">
+                <span class="pl-prod-title ${isActiveStopped ? 'pl-struck' : ''}">${esc(r.name)}</span>
+                ${r.sku ? `<span class="sku-tag">${esc(r.sku)}</span>` : ''}
+                ${isActiveStopped ? '<span class="flag-pill fp-red">STOPPED</span>' : ''}
+              </div>
+              <span class="sub-val">
+                Cost ${fmtUsd(r.simCost)} · ${r.baseProfitPerLaborHr != null ? `${fmtUsd(r.baseProfitPerLaborHr, 0)}/hr` : '0 labor'}${r.marginDragPts < -0.1 ? ` · <span class="up">${r.marginDragPts.toFixed(2)} pt drag</span>` : ''}
+              </span>
+            </div>
+            <div class="pl-row-actions" data-stop-drawer="1">
+              ${r.isSavedChanged ? `
+                <button type="button" class="btn-row-toggle ${r.isPaused ? 'off' : 'on'}" data-pl-toggle-pause="${r.fgId}" title="${r.isPaused ? 'Turn this item’s change back ON' : 'Pause this item’s change (keeps it in place so you can compare)'}">${r.isPaused ? 'OFF' : 'ON'}</button>
+                <button type="button" class="btn-lstep pl-pin-btn ${isPinned ? 'pinned' : ''}" data-pl-toggle-pin="${r.fgId}" title="${isPinned ? 'Return this edited item back to its original row (keeps your edit)' : 'Push this edited item to the top of the list'}">${isPinned ? '&darr; Row' : '&uarr; Top'}</button>
+                <button type="button" class="btn-lstep pl-reset-one" data-pl-reset-one="${r.fgId}" title="Reset this SKU to baseline">&times;</button>
+              ` : ''}
+            </div>
+          </div>
+        </td>
+        <td class="ctr num">
+          <strong>${fmtUsd(r.basePrice)}</strong>
+          <span class="sub-val">
+            <span class="margin-pill mp-${r.baseBand}" style="padding:1px 6px;font-size:10.5px">${fmtPct(r.baseMargin, 1)}</span>
+          </span>
+        </td>
+        <td class="ctr" data-stop-drawer="1">
+          <div class="pl-price-ctrl">
+            <button type="button" class="btn-lstep" data-pl-pstep="${r.fgId}:-1" ${isActiveStopped ? 'disabled' : ''}>−$1</button>
+            <input type="number" class="inline-input lever-in ${Math.abs(r.savedPriceDelta) >= 0.005 ? 'modified' : ''}" name="pl-price-${r.fgId}" data-pl-price="${r.fgId}" step="0.25" min="0" value="${displayPrice.toFixed(2)}" ${isActiveStopped ? 'disabled' : ''} aria-label="Planned price for ${esc(r.name)}" />
+            <button type="button" class="btn-lstep" data-pl-pstep="${r.fgId}:1" ${isActiveStopped ? 'disabled' : ''}>+$1</button>
+            ${quickBtnHtml}
+          </div>
+          <span class="sub-val ${isRowPaused ? '' : r.exceedsCap ? 'up' : Math.abs(r.priceDelta) >= 0.005 ? 'amber' : ''}">
+            ${isRowPaused
+              ? (isStopped ? 'Paused (saved Stop)' : Math.abs(r.savedPriceDelta) >= 0.005 ? `Paused (${fmtSignedUsd(r.savedPriceDelta, 2)} / ${savedPct >= 0 ? '+' : ''}${savedPct.toFixed(1)}%)` : 'Paused')
+              : Math.abs(r.priceDelta) >= 0.005
+                ? `${fmtSignedUsd(r.priceDelta, 2)} (${r.priceChangePct >= 0 ? '+' : ''}${r.priceChangePct.toFixed(1)}%)${r.exceedsCap ? ' · over cap' : ''}`
+                : 'Unchanged'}
+          </span>
+        </td>
+        <td class="ctr" data-stop-drawer="1">
+          <div class="pl-vol-ctrl">
+            <button type="button" class="btn-stop-sku ${isStopped ? 'stopped' : ''}" data-pl-toggle-stop="${r.fgId}" title="${isStopped ? 'Restore this SKU to production' : 'Test stopping production of this SKU altogether (0 cases)'}">
+              ${isStopped ? 'Restore' : 'Stop'}
+            </button>
+            <select class="select-xs pl-sens-sel" name="pl-sens-${r.fgId}" data-pl-sens="${r.fgId}" ${isStopped ? 'disabled' : ''} title="Per-item volume drop override (leave on Auto to follow your top Assume That bar)">
+              <option value="auto" ${sensVal === 'auto' ? 'selected' : ''}>Auto (Global)</option>
+              <option value="keep" ${sensVal === 'keep' ? 'selected' : ''}>No Drop (0%)</option>
+              <option value="e:0.3" ${sensVal === 'e:0.3' ? 'selected' : ''}>Sticky (−3%/+10%)</option>
+              <option value="e:0.5" ${sensVal === 'e:0.5' ? 'selected' : ''}>Low (−5%/+10%)</option>
+              <option value="e:1" ${sensVal === 'e:1' ? 'selected' : ''}>1:1 (−10%/+10%)</option>
+              <option value="e:1.5" ${sensVal === 'e:1.5' ? 'selected' : ''}>High (−15%/+10%)</option>
+              <option value="e:2" ${sensVal === 'e:2' ? 'selected' : ''}>Severe (−20%/+10%)</option>
+            </select>
+          </div>
+          <span class="sub-val num ${r.casesDelta < -0.5 ? 'amber' : r.casesDelta > 0.5 ? 'down' : ''}">
+            ${Math.abs(r.casesDelta) >= 0.5
+              ? `${fmtCasesClean(r.baseCases)} &rarr; <strong>${fmtCasesClean(r.simCases)}</strong> (${r.volumeChangePct >= 0 ? '+' : ''}${r.volumeChangePct.toFixed(0)}%)`
+              : `${fmtCasesClean(r.baseCases)} cs`}
+          </span>
+        </td>
+        <td class="ctr">
+          <span class="margin-pill mp-${isActiveStopped ? 'unpriced' : r.simBand}">${isActiveStopped ? 'Stopped' : fmtPct(r.simMargin, 1)}</span>
+          ${cushionHtml}
+        </td>
+        <td class="ctr num">
+          <strong style="color:${r.profitDelta > 0.5 ? 'var(--green)' : r.profitDelta < -0.5 ? 'var(--red)' : 'var(--fg-secondary)'}">
+            ${Math.abs(r.profitDelta) >= 0.5 ? fmtSignedUsd(r.profitDelta, 0) : '—'}
+          </strong>
+          <span class="sub-val">Now ${fmtSignedUsd(r.simProfit, 0)}</span>
+        </td>
+        <td class="ctr num">
+          ${workloadHtml}
+        </td>
+      </tr>
+    `;
+  };
+
+  const pausedPinnedCount = pinnedRows.filter((r) => r.isPaused).length;
+  const dividerRow = pinnedRows.length && bodyRows.length
+    ? `
+      <tr class="table-sim-divider">
+        <td colspan="8">
+          <div class="table-sim-divider-inner">
+            <span>&#8593; ${simEnabled ? 'Pinned at Top' : 'Paused Plan Items'} (${pinnedRows.length}${pausedPinnedCount > 0 && simEnabled ? ` · ${pausedPinnedCount} off` : ''})</span>
+            <span class="table-sim-divider-line" aria-hidden="true"></span>
+            <span>${changedInPlaceCount > 0 ? `List (${bodyRows.length} · ${changedInPlaceCount} edited in place)` : `Unchanged (${bodyRows.length})`}</span>
+          </div>
+        </td>
+      </tr>
+    `
+    : '';
+
+  const previewBanner = planModel.isCatalogPreview
+    ? `<div class="pl-preview-notice">Showing <strong>Catalog Preview</strong> (100 cases/SKU baseline) because no Wherefour Sales Orders are loaded in this window. Sync Sales Orders on the Profits tab for real volume weighting.</div>`
+    : '';
+
+  body.innerHTML = `
+    ${previewBanner}
+    <div class="profits-table-toolbar">
+      <div class="filter-pills" id="planningFilterPills">
+        <button type="button" class="fpill ${filter === 'all' ? 'active' : ''}" data-plfilter="all">All (${counts.all})</button>
+        <button type="button" class="fpill fpill-red ${filter === 'red' ? 'active' : ''}" data-plfilter="red">Red &lt;${redTh}% (${counts.red})</button>
+        <button type="button" class="fpill fpill-red ${filter === 'negative' ? 'active' : ''}" data-plfilter="negative">Below Cost (${counts.negative})</button>
+        <button type="button" class="fpill ${filter === 'watch' ? 'active' : ''}" data-plfilter="watch">Watch (${counts.watch})</button>
+        <button type="button" class="fpill ${filter === 'high' ? 'active' : ''}" data-plfilter="high">High &gt;60% (${counts.high})</button>
+        <button type="button" class="fpill ${filter === 'changed' ? 'active' : ''}" data-plfilter="changed">Changed (${counts.changed})</button>
+        ${counts.stopped > 0 ? `<button type="button" class="fpill fpill-red ${filter === 'stopped' ? 'active' : ''}" data-plfilter="stopped">Stopped (${counts.stopped})</button>` : ''}
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;justify-content:flex-end">
+        <button type="button" class="fpill ${autoPinTop ? 'active' : ''}" id="btnPlanningAutoPin" title="ON: automatically pin edited/stopped rows to the top. OFF: keep edited rows right in place unless you click ↑ Top on a row.">
+          Auto-Pin Top: ${autoPinTop ? 'ON' : 'OFF'}
+        </button>
+        <div class="search-wrap" style="max-width:235px;min-width:160px">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="search" id="planningSearch" class="search-input" placeholder="Search product, SKU, customer…" value="${esc(planningSearchQuery)}" autocomplete="off" />
+        </div>
+        <button type="button" class="btn-sm btn-outline" id="btnCopyPlanningSummary" title="Copy plain-English forecast summary &amp; action list to clipboard">Copy Plan</button>
+        <button type="button" class="btn-sm btn-outline" id="btnExportPlanningCsv" title="Export Excel-ready forecast pricing plan CSV">CSV</button>
+      </div>
+    </div>
+
+    <div class="table-meta-bar">
+      <span>
+        Showing ${filtered.length} SKUs${pinnedRows.length ? ` · ${pinnedRows.length} pinned at top` : ''}${changedInPlaceCount ? ` · ${changedInPlaceCount} edited in place` : ''}${planningSelectedIds.size ? ` · ${planningSelectedIds.size} checked` : ''} · Click any product name to open full recipe drawer
+      </span>
+      <span class="muted" style="display:inline-flex;align-items:center;gap:6px">
+        <span>Sorted by ${esc(sortFriendlyName)} (locked while editing)</span>
+        <button type="button" class="btn-xs" id="btnPlanningResort" title="Re-sort rows now using updated ${esc(sortFriendlyName)} values" style="${showResortBtn ? '' : 'visibility:hidden;pointer-events:none'}" ${showResortBtn ? '' : 'tabindex="-1" aria-hidden="true"'}>&#8635; Re-sort</button>
+      </span>
+    </div>
+
+    <div class="table-card scroll-table-card" id="planningTableCard">
+      <div class="table-scroll" id="planningTableScroll">
+        <table class="data-table pl-table">
+          <thead>
+            <tr>
+              <th class="pl-chk-cell"><input type="checkbox" id="plCheckAll" ${allVisibleChecked ? 'checked' : ''} aria-label="Select all visible rows" /></th>
+              <th class="${sortCls('priority')}" data-plsort="priority">Finished Good / Priority</th>
+              <th class="ctr ${sortCls('baseMargin')}" data-plsort="baseMargin">Baseline</th>
+              <th class="ctr ${sortCls('priceDelta')}" data-plsort="priceDelta">Planned Price</th>
+              <th class="ctr ${sortCls('cases')}" data-plsort="cases">Volume / Stop Making ${helpDotHtml('plRowVol')}</th>
+              <th class="ctr ${sortCls('simMargin')}" data-plsort="simMargin">New Margin</th>
+              <th class="ctr ${sortCls('profitDelta')}" data-plsort="profitDelta">Profit &Delta;</th>
+              <th class="ctr ${sortCls('profitPerHr')}" data-plsort="profitPerHr">Workload / $/Hr</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${filtered.length ? `
+              ${pinnedRows.map((r) => renderRow(r, true)).join('')}
+              ${dividerRow}
+              ${bodyRows.map((r) => renderRow(r, false)).join('')}
+            ` : `<tr><td colspan="8" class="muted" style="text-align:center;padding:28px">No products match this filter.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  syncViewportHeights();
+  const nextScroll = document.getElementById('planningTableScroll');
+  if (nextScroll && prevScroll > 0) nextScroll.scrollTop = prevScroll;
+}
+
+function renderPlanningTab() {
+  renderPlanningAccountBar();
+  renderPlanningGuide();
+  renderPlanningKpis();
+  renderPlanningStudio();
+  renderPlanningTable();
+}
+
+function recomputePlanningLayers() {
+  const stackRes = applyCustomRulesStack(
+    customRules,
+    planModel?.rows || [],
+    playbookBaseDeltas,
+    playbookBaseOverrides,
+    {
+      settings: state.settings,
+      floorMargin: getPlanningFloorMargin(),
+      elasticity: forecastAssumptions.elasticity,
+      maxHikePct: forecastAssumptions.maxHikePct,
+    }
+  );
+  for (const r of customRules) {
+    if (r.applied) r.matchedCount = stackRes.matchedCounts[r.id] || 0;
+  }
+
+  const nextDeltas = { ...stackRes.priceDeltas, ...manualPriceDeltas };
+  const nextOverrides = structuredClone(stackRes.itemOverrides);
+  for (const [k, v] of Object.entries(manualItemOverrides)) {
+    nextOverrides[k] = structuredClone(v);
+  }
+  for (const exId of excludedRuleFgIds) {
+    delete nextDeltas[exId];
+    delete nextOverrides[exId];
+  }
+
+  whatIfPriceDeltas = nextDeltas;
+  forecastAssumptions.itemOverrides = nextOverrides;
+  simEnabled = true;
+  recompute();
+  renderAll();
+}
+
+function applyPlanningPlaybook(playbookId, layerOnCurrent = false) {
+  if (!planModel) return;
+  const res = generatePricePlaybook(playbookId, planModel.rows, {
+    settings: state.settings,
+    floorMargin: getPlanningFloorMargin(),
+    ceilingMargin: Number(prefs.planningCeilingMargin) || 65,
+    elasticity: forecastAssumptions.elasticity,
+    applyToCuts: forecastAssumptions.applyToCuts,
+    maxHikePct: forecastAssumptions.maxHikePct,
+    layerOnCurrent,
+    currentPriceDeltas: whatIfPriceDeltas,
+    currentItemOverrides: forecastAssumptions.itemOverrides,
+  });
+  playbookBaseDeltas = { ...res.priceDeltas };
+  playbookBaseOverrides = structuredClone(res.itemOverrides);
+  manualPriceDeltas = {};
+  manualItemOverrides = {};
+  excludedRuleFgIds = new Set();
+  pausedSimFgIds = new Set();
+  if (!layerOnCurrent) {
+    customRules = [makeDraftCustomRule(getPlanningFloorMargin())];
+  }
+  whatIfPriceDeltas = { ...res.priceDeltas };
+  forecastAssumptions.itemOverrides = structuredClone(res.itemOverrides);
+  activePlaybookId = playbookId;
+  activePlaybookLabel = res.label;
+  simEnabled = true;
+  recompute();
+  renderAll();
+  toast(`${res.label} (${res.changedCount} SKUs)`, 'green');
+}
+
+function setPlanningSkuPrice(fgId, targetPrice) {
+  const id = Number(fgId);
+  const row = planModel?.rows?.find((r) => r.fgId === id);
+  if (!row || !Number.isFinite(targetPrice)) return;
+  const cleanPrice = Math.max(0, roundTo(targetPrice, 2));
+  const delta = roundTo(cleanPrice - row.basePrice, 2);
+  excludedRuleFgIds.delete(id);
+  pausedSimFgIds.delete(id);
+  if (Math.abs(delta) < 0.005) {
+    delete whatIfPriceDeltas[id];
+    delete manualPriceDeltas[id];
+  } else {
+    whatIfPriceDeltas[id] = delta;
+    manualPriceDeltas[id] = delta;
+  }
+  // Clear stop mode if user actively sets a price
+  if (forecastAssumptions.itemOverrides[id]?.mode === 'drop') {
+    delete forecastAssumptions.itemOverrides[id].mode;
+    if (!Object.keys(forecastAssumptions.itemOverrides[id]).length) delete forecastAssumptions.itemOverrides[id];
+  }
+  if (manualItemOverrides[id]?.mode === 'drop') {
+    delete manualItemOverrides[id].mode;
+    if (!Object.keys(manualItemOverrides[id]).length) delete manualItemOverrides[id];
+  }
+  activePlaybookId = '';
+  activePlaybookLabel = '';
+  simEnabled = true;
+  recompute();
+  renderAll();
+}
+
+function togglePlanningStopSku(fgId) {
+  const id = Number(fgId);
+  excludedRuleFgIds.delete(id);
+  pausedSimFgIds.delete(id);
+  const cur = { ...(forecastAssumptions.itemOverrides[id] || {}) };
+  if (cur.mode === 'drop') {
+    delete cur.mode;
+    if (Object.keys(cur).length) {
+      forecastAssumptions.itemOverrides[id] = cur;
+      manualItemOverrides[id] = structuredClone(cur);
+    } else {
+      delete forecastAssumptions.itemOverrides[id];
+      delete manualItemOverrides[id];
+    }
+  } else {
+    const nextOv = { ...cur, mode: 'drop' };
+    forecastAssumptions.itemOverrides[id] = nextOv;
+    manualItemOverrides[id] = structuredClone(nextOv);
+  }
+  activePlaybookId = '';
+  activePlaybookLabel = '';
+  simEnabled = true;
+  recompute();
+  renderAll();
+}
+
+function togglePlanningPauseSku(fgId) {
+  const id = Number(fgId);
+  if (pausedSimFgIds.has(id)) pausedSimFgIds.delete(id);
+  else pausedSimFgIds.add(id);
+  recompute();
+  renderAll();
+}
+
+function togglePlanningPinSku(fgId) {
+  const id = Number(fgId);
+  const autoPinTop = prefs.planningAutoPinTop !== false;
+  if (autoPinTop) {
+    if (unpinnedTopFgIds.has(id)) unpinnedTopFgIds.delete(id);
+    else unpinnedTopFgIds.add(id);
+  } else {
+    if (pinnedTopFgIds.has(id)) pinnedTopFgIds.delete(id);
+    else pinnedTopFgIds.add(id);
+  }
+  renderPlanningTable();
+}
+
+function setPlanningSkuSensitivity(fgId, val) {
+  const id = Number(fgId);
+  excludedRuleFgIds.delete(id);
+  pausedSimFgIds.delete(id);
+  const cur = { ...(forecastAssumptions.itemOverrides[id] || {}) };
+  if (val === 'auto') {
+    delete cur.mode;
+    delete cur.elasticity;
+  } else if (val === 'keep') {
+    cur.mode = 'keep';
+    delete cur.elasticity;
+  } else if (val.startsWith('e:')) {
+    delete cur.mode;
+    cur.elasticity = Number(val.slice(2));
+  }
+  if (Object.keys(cur).length) {
+    forecastAssumptions.itemOverrides[id] = cur;
+    manualItemOverrides[id] = structuredClone(cur);
+  } else {
+    delete forecastAssumptions.itemOverrides[id];
+    delete manualItemOverrides[id];
+  }
+  simEnabled = true;
+  recompute();
+  renderAll();
+}
+
+function resetPlanningOneSku(fgId) {
+  const id = Number(fgId);
+  delete whatIfPriceDeltas[id];
+  delete forecastAssumptions.itemOverrides[id];
+  delete manualPriceDeltas[id];
+  delete manualItemOverrides[id];
+  delete playbookBaseDeltas[id];
+  delete playbookBaseOverrides[id];
+  pausedSimFgIds.delete(id);
+  pinnedTopFgIds.delete(id);
+  unpinnedTopFgIds.delete(id);
+  if (customRules.some((r) => r.applied && r.enabled)) {
+    excludedRuleFgIds.add(id);
+  }
+  if (whatIfProductSims[id]?.simCases != null) {
+    delete whatIfProductSims[id].simCases;
+    const ps = whatIfProductSims[id];
+    if (ps.batchYield == null && ps.bakeryHrsBatch == null && ps.pkgHrsBatch == null && !Object.keys(ps.lineOverrides || {}).length) {
+      delete whatIfProductSims[id];
+    }
+  }
+  activePlaybookId = '';
+  activePlaybookLabel = '';
+  recompute();
+  renderAll();
+}
+
+function saveCurrentScenario(nameInput) {
+  const cleanName = String(nameInput || '').trim() || `Plan ${(prefs.savedScenarios?.length || 0) + 1}`;
+  const list = Array.isArray(prefs.savedScenarios) ? prefs.savedScenarios.slice() : [];
+  list.unshift({
+    id: 'sc_' + Date.now().toString(36),
+    name: cleanName,
+    savedAt: new Date().toISOString(),
+    priceDeltas: { ...whatIfPriceDeltas },
+    itemOverrides: structuredClone(forecastAssumptions.itemOverrides || {}),
+    pausedFgIds: [...pausedSimFgIds],
+    floorMargin: getPlanningFloorMargin(),
+    customRules: structuredClone(customRules),
+    playbookBaseDeltas: { ...playbookBaseDeltas },
+    playbookBaseOverrides: structuredClone(playbookBaseOverrides),
+    manualPriceDeltas: { ...manualPriceDeltas },
+    manualItemOverrides: structuredClone(manualItemOverrides),
+    elasticity: forecastAssumptions.elasticity,
+    applyToCuts: forecastAssumptions.applyToCuts,
+    maxHikePct: forecastAssumptions.maxHikePct,
+    whatIfCosts: { ...whatIfCosts },
+  });
+  prefs.savedScenarios = list.slice(0, 12);
+  saveLocalPrefs(prefs);
+  renderAll();
+  toast(`Saved plan "${cleanName}"!`, 'green');
+}
+
+function loadSavedScenario(scId) {
+  const sc = (prefs.savedScenarios || []).find((x) => x.id === scId);
+  if (!sc) return;
+  whatIfPriceDeltas = { ...(sc.priceDeltas || {}) };
+  whatIfCosts = { ...(sc.whatIfCosts || {}) };
+  pausedSimFgIds = new Set((sc.pausedFgIds || []).map(Number).filter(Number.isFinite));
+  if (sc.floorMargin != null && Number(sc.floorMargin) > 0) {
+    prefs.planningFloorMargin = Number(sc.floorMargin);
+    saveLocalPrefs(prefs);
+  }
+  playbookBaseDeltas = { ...(sc.playbookBaseDeltas || {}) };
+  playbookBaseOverrides = structuredClone(sc.playbookBaseOverrides || {});
+  manualPriceDeltas = { ...(sc.manualPriceDeltas || sc.priceDeltas || {}) };
+  manualItemOverrides = structuredClone(sc.manualItemOverrides || sc.itemOverrides || {});
+  excludedRuleFgIds = new Set();
+  customRules = Array.isArray(sc.customRules) && sc.customRules.length
+    ? structuredClone(sc.customRules).map((r) => normalizeCustomRule(r, getPlanningFloorMargin(), Number(prefs.planningCeilingMargin) || 65))
+    : [makeDraftCustomRule(getPlanningFloorMargin())];
+  if (!customRules.some((r) => !r.applied)) {
+    customRules.push(makeDraftCustomRule(getPlanningFloorMargin()));
+  }
+  forecastAssumptions = {
+    ...DEFAULT_FORECAST_ASSUMPTIONS,
+    elasticity: sc.elasticity ?? 0.5,
+    applyToCuts: Boolean(sc.applyToCuts),
+    maxHikePct: sc.maxHikePct ?? 20,
+    itemOverrides: structuredClone(sc.itemOverrides || {}),
+  };
+  activePlaybookId = '';
+  activePlaybookLabel = sc.name;
+  simEnabled = true;
+  recompute();
+  renderAll();
+  toast(`Loaded "${sc.name}"`, 'green');
+}
+
+function buildPlanningSummaryText() {
+  if (!planModel) return '';
+  const s = planModel.summary;
+  const eVal = Number(forecastAssumptions.elasticity) || 0;
+  const lines = [
+    `The Calculator — Forecasting & Planning Summary (${periodShortLabel(prefs.profitPeriod || '12m')})`,
+    `Assume That: ${eVal === 0 ? '0% volume loss' : `-${Math.round(eVal * 10)}% volume per +10% price increase`}${forecastAssumptions.applyToCuts ? ' (cuts lift vol ON)' : ''}`,
+    `Real Blended Margin: ${fmtPct(s.baseMargin, 1)} -> ${fmtPct(s.blendedMargin, 1)} (${s.marginDeltaPts >= 0 ? '+' : ''}${s.marginDeltaPts.toFixed(1)} pts)`,
+    `Projected Gross Profit: ${fmtUsd(s.baseProfit, 0)} -> ${fmtUsd(s.profit, 0)} (${fmtSignedUsd(s.profitDelta, 0)}, ${s.profitDeltaPct >= 0 ? '+' : ''}${s.profitDeltaPct.toFixed(1)}%)`,
+    `Projected Revenue: ${fmtUsd(s.baseRevenue, 0)} -> ${fmtUsd(s.revenue, 0)} (${fmtSignedUsd(s.revenueDelta, 0)}, ${s.revenueDeltaPct >= 0 ? '+' : ''}${s.revenueDeltaPct.toFixed(1)}%)`,
+    `Area in the Red (<${getPlanningFloorMargin()}%): ${s.baseRedRevPct.toFixed(1)}% -> ${s.redRevPct.toFixed(1)}% of rev`,
+    `Workload & Capacity: ${fmtQty(s.baseCases)} -> ${fmtQty(s.cases)} cases · Labor ${s.laborHoursDelta <= 0 ? '-' : '+'}${Math.abs(s.laborHoursDelta).toFixed(0)} hrs · Profit/Hr ${s.baseProfitPerLaborHr != null ? fmtUsd(s.baseProfitPerLaborHr, 0) : '—'} -> ${s.simProfitPerLaborHr != null ? fmtUsd(s.simProfitPerLaborHr, 0) : '—'}`,
+    '',
+    `Planned SKU Actions (${s.changedSkuCount}):`,
+  ];
+  const changed = planModel.rows.filter((r) => r.isChanged).sort((a, b) => b.profitDelta - a.profitDelta);
+  for (const r of changed.slice(0, 40)) {
+    if (r.volumeSource === 'drop') {
+      lines.push(`- STOP MAKING ${r.name}${r.sku ? ` (${r.sku})` : ''}: ${fmtQty(r.baseCases)} cs -> 0 cs | Profit ${fmtSignedUsd(r.profitDelta, 0)} | Labor -${Math.abs(r.laborHoursDelta).toFixed(1)}h`);
+    } else {
+      lines.push(`- ${r.name}${r.sku ? ` (${r.sku})` : ''}: ${fmtUsd(r.basePrice)} -> ${fmtUsd(r.simPrice)} (${r.priceChangePct >= 0 ? '+' : ''}${r.priceChangePct.toFixed(1)}%) | Margin ${fmtPct(r.baseMargin, 1)} -> ${fmtPct(r.simMargin, 1)} | Profit ${fmtSignedUsd(r.profitDelta, 0)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function buildMarginHistogramSvg(histogram, metric = 'rev') {
+  if (!Array.isArray(histogram) || !histogram.length) return '';
+  const w = 680;
+  const h = 195;
+  const padL = 16;
+  const padR = 16;
+  const padT = 22;
+  const padB = 34;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const vals = histogram.flatMap((b) => metric === 'rev' ? [b.baseRevPct, b.simRevPct] : [b.baseSkus, b.simSkus]);
+  const maxVal = Math.max(1, ...vals);
+  const slotW = plotW / histogram.length;
+  const barW = Math.max(12, Math.min(26, slotW * 0.34));
+  const toneColors = {
+    neg: '#991b1b',
+    low: '#dc2626',
+    watch: '#d97706',
+    healthy: '#15803d',
+    high: '#0891b2',
+    extreme: '#7e22ce',
+  };
+
+  const groups = histogram.map((b, i) => {
+    const cx = padL + i * slotW + slotW / 2;
+    const bVal = metric === 'rev' ? b.baseRevPct : b.baseSkus;
+    const sVal = metric === 'rev' ? b.simRevPct : b.simSkus;
+    const bH = bVal > 0 ? Math.max(3, (bVal / maxVal) * plotH) : 0;
+    const sH = sVal > 0 ? Math.max(3, (sVal / maxVal) * plotH) : 0;
+    const bY = padT + (plotH - bH);
+    const sY = padT + (plotH - sH);
+    const x1 = cx - barW - 2;
+    const x2 = cx + 2;
+    const fill = toneColors[b.tone] || '#2744b8';
+    const bLbl = metric === 'rev' ? `${bVal.toFixed(0)}%` : String(bVal);
+    const sLbl = metric === 'rev' ? `${sVal.toFixed(0)}%` : String(sVal);
+    return `
+      <g>
+        <title>${esc(b.label)}: Now ${b.baseSkus} SKUs (${b.baseRevPct.toFixed(1)}% rev) → Plan ${b.simSkus} SKUs (${b.simRevPct.toFixed(1)}% rev)</title>
+        ${bH > 0 ? `<rect x="${x1.toFixed(1)}" y="${bY.toFixed(1)}" width="${barW.toFixed(1)}" height="${bH.toFixed(1)}" rx="3" fill="#cbd5e1" />` : ''}
+        ${sH > 0 ? `<rect x="${x2.toFixed(1)}" y="${sY.toFixed(1)}" width="${barW.toFixed(1)}" height="${sH.toFixed(1)}" rx="3" fill="${fill}" opacity="0.92" />` : ''}
+        ${bVal > 0 ? `<text x="${(x1 + barW / 2).toFixed(1)}" y="${Math.max(12, bY - 4).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="#64748b">${bLbl}</text>` : ''}
+        ${sVal > 0 ? `<text x="${(x2 + barW / 2).toFixed(1)}" y="${Math.max(12, sY - 4).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="800" fill="${fill}">${sLbl}</text>` : ''}
+        <text x="${cx.toFixed(1)}" y="${(h - 10).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#334155">${esc(b.label)}</text>
+      </g>
+    `;
+  }).join('');
+
+  return `
+    <svg class="pl-hist-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Before vs after margin distribution chart">
+      <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="#cbd5e1" stroke-width="1" />
+      ${groups}
+    </svg>
+  `;
+}
+
+function openPlanningModal(tab = 'stress') {
+  planningModalTab = tab;
+  renderPlanningModal();
+  document.getElementById('planningModal').hidden = false;
+}
+
+function buildPlanningAnalysisPaneHtml(activeTab = 'stress') {
+  if (!planModel) return '';
+  const s = planModel.summary;
+  const savedList = Array.isArray(prefs.savedScenarios) ? prefs.savedScenarios : [];
+  let paneHtml = '';
+
+  if (activeTab === 'stress') {
+    const hrsFreed = -s.laborHoursDelta;
+    const fte = Math.abs(hrsFreed) / 2080;
+    const beTxt = s.breakevenElasticity == null
+      ? 'Adjust prices or stop low-margin SKUs to calculate your portfolio Break-Even Volume Cushion.'
+      : s.breakevenElasticity === Infinity
+        ? 'Your plan remains net profit-positive at ANY volume drop (even if raised items lost 99% of volume, eliminating losses still beats baseline)!'
+        : `Your plan stays net profit-positive as long as volume loss stays under <strong>−${Math.round(s.breakevenElasticity * 10)}% per +10% price increase</strong> (e = ${s.breakevenElasticity.toFixed(2)}).`;
+
+    paneHtml = `
+      <div class="pl-modal-callout ${s.profitDelta >= 0 ? 'callout-green' : 'callout-amber'}">
+        <div>
+          <strong>Portfolio Break-Even Sensitivity:</strong> ${beTxt}
+        </div>
+        <div class="pl-callout-metrics">
+          <span>Labor Impact: <strong>${hrsFreed >= 0 ? '−' : '+'}${Math.abs(hrsFreed).toFixed(0)} hrs</strong>${fte >= 0.05 ? ` (${fte.toFixed(2)} FTE)` : ''}</span>
+          <span>Profit / Labor Hr: <strong>${s.baseProfitPerLaborHr != null ? fmtUsd(s.baseProfitPerLaborHr, 2) : '—'} &rarr; ${s.simProfitPerLaborHr != null ? fmtUsd(s.simProfitPerLaborHr, 2) : '—'}</strong></span>
+        </div>
+      </div>
+
+      <h3 style="margin:14px 0 8px;font-size:13.5px;font-weight:800">Elasticity Stress-Test Matrix (Same Plan Across 6 Volume-Drop Assumptions)</h3>
+      <div class="table-card">
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>&ldquo;Assume That&rdquo; Volume Sensitivity</th>
+                <th class="ctr">Cases (&Delta;%)</th>
+                <th class="ctr">Revenue (&Delta;)</th>
+                <th class="ctr">Gross Profit</th>
+                <th class="ctr">Profit &Delta;</th>
+                <th class="ctr">Real Margin</th>
+                <th class="ctr">Red Rev %</th>
+                <th class="ctr">Labor Hrs</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${planModel.stressTests.map((st) => `
+                <tr class="${st.isCurrent ? 'row-sim-affected' : ''}">
+                  <td>
+                    <strong>${esc(st.label)}</strong> ${st.isCurrent ? '<span class="flag-pill fp-indigo">Active</span>' : ''}
+                    <span class="sub-val">${esc(st.desc)}</span>
+                  </td>
+                  <td class="ctr num"><strong>${fmtQty(st.cases)}</strong><span class="sub-val">${st.casesDeltaPct >= 0 ? '+' : ''}${st.casesDeltaPct.toFixed(1)}%</span></td>
+                  <td class="ctr num"><strong>${fmtCompactUsd(st.revenue)}</strong><span class="sub-val">${fmtSignedUsd(st.revenueDelta, 0)}</span></td>
+                  <td class="ctr num"><strong>${fmtCompactUsd(st.profit, st.profit < 0)}</strong></td>
+                  <td class="ctr num"><strong style="color:${st.profitDelta >= 0 ? 'var(--green)' : 'var(--red)'}">${fmtSignedUsd(st.profitDelta, 0)}</strong></td>
+                  <td class="ctr num"><strong>${fmtPct(st.blendedMargin, 1)}</strong><span class="sub-val">${st.marginDeltaPts >= 0 ? '+' : ''}${st.marginDeltaPts.toFixed(1)} pt</span></td>
+                  <td class="ctr num">${st.redRevPct.toFixed(1)}%</td>
+                  <td class="ctr num">${st.laborHoursDelta <= 0 ? '−' : '+'}${Math.abs(st.laborHoursDelta).toFixed(0)}h</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  } else if (activeTab === 'spread') {
+    const bs = planModel.baseSpread;
+    const ss = planModel.simSpread;
+    paneHtml = `
+      <div class="pl-spread-kpis">
+        <div class="stat-mini">
+          <span>10th–90th Margin Spread</span>
+          <strong>${ss.p10 != null ? `${ss.p10}%–${ss.p90}%` : '—'}</strong>
+          <small class="pl-spread-was">Now: ${bs.p10 != null ? `${bs.p10}%–${bs.p90}%` : '—'}</small>
+        </div>
+        <div class="stat-mini">
+          <span>Spread Width (Tighter = Fairer)</span>
+          <strong>${ss.p10_90Width != null ? `${ss.p10_90Width} pts` : '—'}</strong>
+          <small class="pl-spread-was">Now: ${bs.p10_90Width != null ? `${bs.p10_90Width} pts` : '—'}</small>
+        </div>
+        <div class="stat-mini">
+          <span>Median SKU Margin</span>
+          <strong>${ss.p50 != null ? `${ss.p50}%` : '—'}</strong>
+          <small class="pl-spread-was">Now: ${bs.p50 != null ? `${bs.p50}%` : '—'}</small>
+        </div>
+        <div class="stat-mini">
+          <span>Full Range (Min–Max)</span>
+          <strong>${ss.min != null ? `${ss.min}%–${ss.max}%` : '—'}</strong>
+          <small class="pl-spread-was">Now: ${bs.min != null ? `${bs.min}%–${bs.max}%` : '—'}</small>
+        </div>
+      </div>
+
+      <div class="section-head" style="margin-top:14px">
+        <h3>Before (Gray) vs. Planned (Color) Margin Distribution</h3>
+        <div class="filter-pills">
+          <button type="button" class="fpill ${planningHistMetric === 'rev' ? 'active' : ''}" data-pl-hist="rev">% of Revenue</button>
+          <button type="button" class="fpill ${planningHistMetric === 'skus' ? 'active' : ''}" data-pl-hist="skus">SKU Count</button>
+        </div>
+      </div>
+      <div class="card-box">
+        ${buildMarginHistogramSvg(planModel.histogram, planningHistMetric)}
+      </div>
+    `;
+  } else if (activeTab === 'customers') {
+    const custs = planModel.customerImpacts || [];
+    paneHtml = custs.length ? `
+      <p class="muted" style="margin:0 0 10px;font-size:12.5px">
+        Shows the projected price change, revenue impact, and margin lift per customer account so you can plan customer conversations carefully.
+      </p>
+      <div class="table-card">
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Customer Account</th>
+                <th class="ctr">SKUs Changed</th>
+                <th class="ctr">Avg Price &Delta;</th>
+                <th class="ctr">Revenue (Now &rarr; Plan)</th>
+                <th class="ctr">Profit &Delta;</th>
+                <th class="ctr">Real Margin</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${custs.map((c) => {
+                const pDelta = Math.abs(c.profitDelta) < 0.5 ? 0 : c.profitDelta;
+                const pColor = pDelta > 0 ? 'var(--green)' : pDelta < 0 ? 'var(--red)' : 'var(--fg-muted)';
+                return `
+                <tr class="${c.changedSkus > 0 ? 'row-sim-affected' : ''}">
+                  <td>
+                    <span class="acct-badge">
+                      <span class="acct-dot" style="background:${esc(c.accountColor)}"></span>
+                      ${esc(c.accountName)}
+                    </span>
+                  </td>
+                  <td class="ctr num"><strong>${c.changedSkus}</strong> / ${c.totalSkus}</td>
+                  <td class="ctr num"><strong style="color:${c.avgPriceChangePct > 0.1 ? 'var(--amber)' : c.avgPriceChangePct < -0.1 ? 'var(--cyan)' : 'var(--fg-muted)'}">${c.avgPriceChangePct >= 0 ? '+' : ''}${c.avgPriceChangePct.toFixed(1)}%</strong></td>
+                  <td class="ctr num">${fmtCompactUsd(c.baseRevenue)} &rarr; <strong>${fmtCompactUsd(c.simRevenue)}</strong></td>
+                  <td class="ctr num"><strong style="color:${pColor}">${pDelta === 0 ? '$0' : fmtSignedUsd(pDelta, 0)}</strong></td>
+                  <td class="ctr num">${fmtPct(c.baseMargin, 1)} &rarr; <strong>${fmtPct(c.simMargin, 1)}</strong></td>
+                </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    ` : '<p class="muted">Customer breakdown requires synced sales orders.</p>';
+  } else if (activeTab === 'compare') {
+    // Evaluate Baseline + Current Working Plan + Every Saved Scenario apples-to-apples!
+    const evalRows = [
+      {
+        id: '__base',
+        name: 'Baseline (Current Wherefour)',
+        elasticity: 0,
+        summary: computeForecastPlan(state.catalog, model, profitsModel, {
+          settings: state.settings,
+          floorMargin: getPlanningFloorMargin(),
+          assumptions: { elasticity: 0, applyToCuts: false, maxHikePct: 0, itemOverrides: {} },
+          whatIfPriceDeltas: {},
+          whatIfProductSims: {},
+          simEnabled: false,
+        }).summary,
+      },
+      {
+        id: '__current',
+        name: activePlaybookLabel ? `Current: ${activePlaybookLabel}` : 'Current Working Plan',
+        elasticity: forecastAssumptions.elasticity,
+        summary: planModel.summary,
+        isCurrent: true,
+      },
+      ...savedList.map((sc) => {
+        const scModel = computeModel(state.catalog, {
+          whatIfCosts: sc.whatIfCosts || {},
+          whatIfPriceDeltas: sc.priceDeltas || {},
+          accounts: state.accounts,
+          accountPrices: state.accountPrices,
+          accountCatalogs: state.accountCatalogs,
+          ignoredIds: state.ignoredIds,
+          settings: state.settings,
+        });
+        const scAssump = {
+          elasticity: sc.elasticity ?? 0.5,
+          applyToCuts: Boolean(sc.applyToCuts),
+          maxHikePct: sc.maxHikePct ?? 20,
+          itemOverrides: sc.itemOverrides || {},
+        };
+        const scProfits = computeProfitsModel(state.catalog, scModel, state.salesOrders || [], {
+          period: prefs.profitPeriod || '12m',
+          includeOpen: Boolean(prefs.profitIncludeOpen),
+          accountView: prefs.accountView || 'all',
+          hiddenAccountIds: prefs.editUnlocked ? [] : [...getAdminOnlyAccountSet()],
+          whatIfPriceDeltas: sc.priceDeltas || {},
+          forecastAssumptions: scAssump,
+          settings: state.settings,
+        });
+        const scPlan = computeForecastPlan(state.catalog, scModel, scProfits, {
+          settings: state.settings,
+          floorMargin: getPlanningFloorMargin(),
+          assumptions: scAssump,
+          whatIfPriceDeltas: sc.priceDeltas || {},
+          pausedFgIds: sc.pausedFgIds || [],
+          simEnabled: true,
+          ceilingMargin: Number(prefs.planningCeilingMargin) || 65,
+        });
+        return { id: sc.id, name: sc.name, elasticity: scAssump.elasticity, summary: scPlan.summary, canLoad: true };
+      }),
+    ];
+
+    paneHtml = `
+      <p class="muted" style="margin:0 0 10px;font-size:12.5px">
+        Apples-to-apples comparison across your current catalog and ${periodShortLabel(prefs.profitPeriod || '12m')} sales window.
+      </p>
+      <div class="table-card">
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Scenario</th>
+                <th class="ctr">Assume</th>
+                <th class="ctr">Real Margin</th>
+                <th class="ctr">Gross Profit (&Delta;)</th>
+                <th class="ctr">Revenue</th>
+                <th class="ctr">Red Rev %</th>
+                <th class="ctr">Labor Hrs</th>
+                <th class="ctr">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${evalRows.map((row) => {
+                const rs = row.summary;
+                return `
+                  <tr class="${row.isCurrent ? 'row-sim-affected' : ''}">
+                    <td>
+                      <strong>${esc(row.name)}</strong>
+                      <span class="sub-val">${rs.changedSkuCount} changed${rs.droppedSkus ? ` · ${rs.droppedSkus} stopped` : ''}</span>
+                    </td>
+                    <td class="ctr num">${row.id === '__base' ? '—' : `−${Math.round(row.elasticity * 10)}%/+10%`}</td>
+                    <td class="ctr num"><strong>${fmtPct(rs.blendedMargin, 1)}</strong></td>
+                    <td class="ctr num">
+                      <strong>${fmtCompactUsd(rs.profit, rs.profit < 0)}</strong>
+                      ${row.id !== '__base' ? `<span class="sub-val ${rs.profitDelta >= 0 ? 'down' : 'up'}">${fmtSignedUsd(rs.profitDelta, 0)}</span>` : ''}
+                    </td>
+                    <td class="ctr num">${fmtCompactUsd(rs.revenue)}</td>
+                    <td class="ctr num">${rs.redRevPct.toFixed(1)}%</td>
+                    <td class="ctr num">${row.id === '__base' ? `${rs.baseLaborHours.toFixed(0)}h` : `${rs.laborHoursDelta <= 0 ? '−' : '+'}${Math.abs(rs.laborHoursDelta).toFixed(0)}h`}</td>
+                    <td class="ctr">
+                      ${row.canLoad ? `<button type="button" class="btn-xs" data-load-scenario="${esc(row.id)}">Load</button>` : '<span class="muted">—</span>'}
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  return paneHtml;
+}
+
+function renderPlanningModal() {
+  const bodyEl = document.getElementById('planningModalBody');
+  const subEl = document.getElementById('planningModalSub');
+  if (!bodyEl || !planModel) return;
+
+  const s = planModel.summary;
+  const savedList = Array.isArray(prefs.savedScenarios) ? prefs.savedScenarios : [];
+  if (subEl) {
+    subEl.textContent = `${periodShortLabel(prefs.profitPeriod || '12m')} · ${s.changedSkuCount} SKUs adjusted (${s.droppedSkus} stopped) · Real Blended Margin ${fmtPct(s.baseMargin, 1)} → ${fmtPct(s.blendedMargin, 1)}`;
+  }
+
+  bodyEl.innerHTML = `
+    <div class="filter-pills" style="margin-bottom:14px">
+      <button type="button" class="fpill ${planningModalTab === 'stress' ? 'active' : ''}" data-plmodal-tab="stress">Elasticity Stress Test</button>
+      <button type="button" class="fpill ${planningModalTab === 'spread' ? 'active' : ''}" data-plmodal-tab="spread">Margin Spread &amp; Leveling</button>
+      <button type="button" class="fpill ${planningModalTab === 'customers' ? 'active' : ''}" data-plmodal-tab="customers">Customer Impact (${planModel.customerImpacts.length})</button>
+      <button type="button" class="fpill ${planningModalTab === 'compare' ? 'active' : ''}" data-plmodal-tab="compare">Compare Plans (${savedList.length + 1})</button>
+    </div>
+    ${buildPlanningAnalysisPaneHtml(planningModalTab)}
+  `;
 }
 
 /* ==========================================================================
@@ -2806,7 +4618,7 @@ function renderHistoryTab() {
         </div>
         <div class="snap-item-kpis">
           <span>Avg Margin: <strong>${fmtPct(s.kpis?.avgMargin)}</strong></span>
-          <span>&lt;30%: <strong>${s.kpis?.lowCount ?? '—'}</strong></span>
+          <span>&lt;${state.settings.redThreshold}%: <strong>${s.kpis?.lowCount ?? '—'}</strong></span>
           <span>Stale: <strong>${(s.kpis?.staleWips || 0) + (s.kpis?.staleFgs || 0)}</strong></span>
         </div>
       </div>
@@ -4182,8 +5994,47 @@ function bindEvents() {
     const subBtn = e.target.closest('.fpill[data-psub]');
     if (subBtn) {
       prefs.profitSubView = subBtn.dataset.psub;
+      profitsFrozenOrder = null;
       saveLocalPrefs(prefs);
       renderProfitsTab();
+      return;
+    }
+
+    if (e.target.id === 'btnProfitsAutoPin') {
+      prefs.profitsAutoPinTop = prefs.profitsAutoPinTop === false;
+      profitsPinnedIds.clear();
+      profitsUnpinnedIds.clear();
+      saveLocalPrefs(prefs);
+      renderProfitsTab();
+      return;
+    }
+
+    if (e.target.id === 'btnProfitsResort') {
+      profitsFrozenOrder = null;
+      renderProfitsTab();
+      return;
+    }
+
+    const pPinBtn = e.target.closest('button[data-p-toggle-pin]');
+    if (pPinBtn) {
+      e.stopPropagation();
+      const key = pPinBtn.dataset.pTogglePin;
+      const autoPin = prefs.profitsAutoPinTop !== false;
+      if (autoPin) {
+        if (profitsUnpinnedIds.has(key)) profitsUnpinnedIds.delete(key);
+        else profitsUnpinnedIds.add(key);
+      } else {
+        if (profitsPinnedIds.has(key)) profitsPinnedIds.delete(key);
+        else profitsPinnedIds.add(key);
+      }
+      renderProfitsTab();
+      return;
+    }
+
+    const pPauseBtn = e.target.closest('button[data-p-toggle-pause]');
+    if (pPauseBtn) {
+      e.stopPropagation();
+      togglePlanningPauseSku(Number(pPauseBtn.dataset.pTogglePause));
       return;
     }
 
@@ -4196,14 +6047,16 @@ function bindEvents() {
         prefs.profitSortBy = s;
         prefs.profitSortDir = s === 'name' ? 'asc' : 'desc';
       }
+      profitsFrozenOrder = null;
       saveLocalPrefs(prefs);
       renderProfitsTab();
       return;
     }
     const custRow = e.target.closest('tr[data-profit-cust]');
-    if (custRow) {
+    if (custRow && !e.target.closest('[data-stop-drawer], button')) {
       prefs.accountView = custRow.dataset.profitCust;
       prefs.profitSubView = 'products';
+      profitsFrozenOrder = null;
       saveLocalPrefs(prefs);
       recompute();
       renderKpis();
@@ -4268,6 +6121,34 @@ function bindEvents() {
     renderMarginsTab();
   });
   document.getElementById('panel-margins').addEventListener('click', (e) => {
+    if (e.target.id === 'btnMarginsAutoPin') {
+      prefs.marginsAutoPinTop = prefs.marginsAutoPinTop === false;
+      marginsPinnedKeys.clear();
+      marginsUnpinnedKeys.clear();
+      saveLocalPrefs(prefs);
+      renderMarginsTab();
+      return;
+    }
+    if (e.target.id === 'btnMarginsResort') {
+      marginsFrozenOrder = null;
+      renderMarginsTab();
+      return;
+    }
+    const mPinBtn = e.target.closest('button[data-m-toggle-pin]');
+    if (mPinBtn) {
+      e.stopPropagation();
+      const key = mPinBtn.dataset.mTogglePin;
+      const autoPin = prefs.marginsAutoPinTop !== false;
+      if (autoPin) {
+        if (marginsUnpinnedKeys.has(key)) marginsUnpinnedKeys.delete(key);
+        else marginsUnpinnedKeys.add(key);
+      } else {
+        if (marginsPinnedKeys.has(key)) marginsPinnedKeys.delete(key);
+        else marginsPinnedKeys.add(key);
+      }
+      renderMarginsTab();
+      return;
+    }
     const th = e.target.closest('th.sortable[data-sort]');
     if (!th) return;
     const s = th.dataset.sort;
@@ -4277,6 +6158,7 @@ function bindEvents() {
       prefs.sortBy = s;
       prefs.sortDir = s === 'name' || s === 'margin' ? 'asc' : 'desc';
     }
+    marginsFrozenOrder = null;
     saveLocalPrefs(prefs);
     renderMarginsTab();
   });
@@ -4377,9 +6259,9 @@ function bindEvents() {
       return;
     }
 
-    // Open FG Inspector Drawer on table row OR grouped multi-account card click
-    if (!e.target.closest('[data-stop-drawer]') && !e.target.closest('input') && !e.target.closest('button') && !e.target.closest('a')) {
-      const fgTarget = e.target.closest('tr[data-fg-id], .multi-group-card[data-fg-id]');
+    // Open FG Inspector Drawer on table row/cell OR grouped multi-account card click
+    if (!e.target.closest('[data-stop-drawer]') && !e.target.closest('input') && !e.target.closest('select') && !e.target.closest('button') && !e.target.closest('a')) {
+      const fgTarget = e.target.closest('tr[data-fg-id], td[data-fg-id], .multi-group-card[data-fg-id]');
       if (fgTarget) {
         openDrawer(Number(fgTarget.dataset.fgId));
       }
@@ -4660,28 +6542,81 @@ function bindEvents() {
     const b = e.target.closest('.fpill');
     if (!b) return;
     whereUsedFilter = b.dataset.wu;
+    wuFrozenOrder = null;
     renderWhereUsedTab();
   });
   const wuPanel = document.getElementById('panel-whereused');
   wuPanel.addEventListener('click', (e) => {
+    if (e.target.id === 'btnWuAutoPin') {
+      prefs.wuAutoPinTop = prefs.wuAutoPinTop === false;
+      wuPinnedTopIds.clear();
+      wuUnpinnedTopIds.clear();
+      saveLocalPrefs(prefs);
+      renderWhereUsedTab();
+      return;
+    }
+    if (e.target.id === 'btnWuResort') {
+      wuFrozenOrder = null;
+      renderWhereUsedTab();
+      return;
+    }
+    const wuPinBtn = e.target.closest('button[data-wu-toggle-pin]');
+    if (wuPinBtn) {
+      e.stopPropagation();
+      const id = Number(wuPinBtn.dataset.wuTogglePin);
+      const autoPin = prefs.wuAutoPinTop !== false;
+      if (autoPin) {
+        if (wuUnpinnedTopIds.has(id)) wuUnpinnedTopIds.delete(id);
+        else wuUnpinnedTopIds.add(id);
+      } else {
+        if (wuPinnedTopIds.has(id)) wuPinnedTopIds.delete(id);
+        else wuPinnedTopIds.add(id);
+      }
+      renderWhereUsedTab();
+      return;
+    }
+    const wuPauseBtn = e.target.closest('button[data-wu-toggle-pause]');
+    if (wuPauseBtn) {
+      e.stopPropagation();
+      const id = Number(wuPauseBtn.dataset.wuTogglePause);
+      if (pausedSimCostIds.has(id)) pausedSimCostIds.delete(id);
+      else pausedSimCostIds.add(id);
+      recompute();
+      renderAll();
+      return;
+    }
+    const wuResetBtn = e.target.closest('button[data-wu-reset-one]');
+    if (wuResetBtn) {
+      e.stopPropagation();
+      const id = Number(wuResetBtn.dataset.wuResetOne);
+      delete whatIfCosts[id];
+      pausedSimCostIds.delete(id);
+      wuPinnedTopIds.delete(id);
+      wuUnpinnedTopIds.delete(id);
+      recompute();
+      renderAll();
+      return;
+    }
+
     const cStepBtn = e.target.closest('[data-wu-cstep]');
     if (cStepBtn) {
       const [idStr, deltaStr] = cStepBtn.dataset.wuCstep.split(':');
       const id = Number(idStr);
       const step = Number(deltaStr);
-      const wasSim = Object.prototype.hasOwnProperty.call(whatIfCosts, id);
       const orig = state.catalog.items[id]?.stdCost ?? 0;
       const cur = whatIfCosts[id] ?? orig;
       const next = Math.max(0, roundTo(cur + step, 2));
-      if (Math.abs(next - orig) < 0.005) delete whatIfCosts[id];
-      else whatIfCosts[id] = next;
+      pausedSimCostIds.delete(id);
+      if (Math.abs(next - orig) < 0.005) {
+        delete whatIfCosts[id];
+        wuPinnedTopIds.delete(id);
+        wuUnpinnedTopIds.delete(id);
+      } else {
+        whatIfCosts[id] = next;
+      }
       simEnabled = true;
       recompute();
       renderAll();
-      if (!wasSim && Object.prototype.hasOwnProperty.call(whatIfCosts, id)) {
-        const wuSc = document.getElementById('wuTableScroll');
-        if (wuSc && wuSc.scrollTop > 120) wuSc.scrollTo({ top: 0, behavior: 'smooth' });
-      }
       return;
     }
 
@@ -4690,20 +6625,21 @@ function bindEvents() {
       const [idStr, pctStr] = cPctBtn.dataset.wuCpct.split(':');
       const id = Number(idStr);
       const pct = Number(pctStr);
-      const wasSim = Object.prototype.hasOwnProperty.call(whatIfCosts, id);
       const orig = state.catalog.items[id]?.stdCost ?? 0;
       const cur = whatIfCosts[id] ?? orig;
       const dec = orig < 0.1 ? 4 : 2;
       const next = Math.max(0, roundTo(cur * (1 + pct / 100), dec));
-      if (Math.abs(next - orig) < 0.0005) delete whatIfCosts[id];
-      else whatIfCosts[id] = next;
+      pausedSimCostIds.delete(id);
+      if (Math.abs(next - orig) < 0.0005) {
+        delete whatIfCosts[id];
+        wuPinnedTopIds.delete(id);
+        wuUnpinnedTopIds.delete(id);
+      } else {
+        whatIfCosts[id] = next;
+      }
       simEnabled = true;
       recompute();
       renderAll();
-      if (!wasSim && Object.prototype.hasOwnProperty.call(whatIfCosts, id)) {
-        const wuSc = document.getElementById('wuTableScroll');
-        if (wuSc && wuSc.scrollTop > 120) wuSc.scrollTo({ top: 0, behavior: 'smooth' });
-      }
       return;
     }
 
@@ -4716,6 +6652,7 @@ function bindEvents() {
       whereUsedSortBy = s;
       whereUsedSortDir = s === 'name' || s === 'category' ? 'asc' : 'desc';
     }
+    wuFrozenOrder = null;
     renderWhereUsedTab();
   });
   wuPanel.addEventListener('change', (e) => {
@@ -4724,16 +6661,17 @@ function bindEvents() {
     const id = Number(costInp.dataset.wuCost);
     const val = Number(costInp.value);
     const orig = state.catalog.items[id]?.stdCost ?? 0;
-    const wasSim = Object.prototype.hasOwnProperty.call(whatIfCosts, id);
-    if (!Number.isFinite(val) || Math.abs(val - orig) < 0.0001) delete whatIfCosts[id];
-    else whatIfCosts[id] = Math.max(0, val);
+    pausedSimCostIds.delete(id);
+    if (!Number.isFinite(val) || Math.abs(val - orig) < 0.0001) {
+      delete whatIfCosts[id];
+      wuPinnedTopIds.delete(id);
+      wuUnpinnedTopIds.delete(id);
+    } else {
+      whatIfCosts[id] = Math.max(0, val);
+    }
     simEnabled = true;
     recompute();
     renderAll();
-    if (!wasSim && Object.prototype.hasOwnProperty.call(whatIfCosts, id)) {
-      const wuSc = document.getElementById('wuTableScroll');
-      if (wuSc && wuSc.scrollTop > 120) wuSc.scrollTo({ top: 0, behavior: 'smooth' });
-    }
   });
   wuPanel.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target.closest('input[data-wu-cost]')) {
@@ -4816,8 +6754,9 @@ function bindEvents() {
       toast('Copied live mobile link!', 'green');
     } else if (e.target.id === 'btnSaveSettings') {
       if (!requireEditUnlocked()) return;
-      state.settings.redThreshold = Number(document.getElementById('inpRedThresh').value) || 30;
+      state.settings.redThreshold = Number(document.getElementById('inpRedThresh').value) || 40;
       state.settings.yellowThreshold = Number(document.getElementById('inpGreenThresh').value) || 45;
+      state.settings.redThresholdCustomized = true;
       commitSharedChange(true);
       toast('Saved margin thresholds!', 'green');
     } else if (e.target.id === 'btnChangePin') {
@@ -4876,12 +6815,452 @@ function bindEvents() {
     }
   });
 
-  // Keep fixed-viewport scroll windows sized cleanly across Margins, Profits & Inventory Use
+  // Forecasting & Planning tab events
+  const planningPanel = document.getElementById('panel-planning');
+  planningPanel?.addEventListener('click', (e) => {
+    // Account pills
+    const acctBtn = e.target.closest('button[data-placct]');
+    if (acctBtn) {
+      prefs.accountView = acctBtn.dataset.placct;
+      saveLocalPrefs(prefs);
+      recompute();
+      renderAll();
+      return;
+    }
+    // Period pills
+    const perBtn = e.target.closest('button[data-plperiod]');
+    if (perBtn) {
+      prefs.profitPeriod = perBtn.dataset.plperiod;
+      saveLocalPrefs(prefs);
+      recompute();
+      renderAll();
+      return;
+    }
+    if (e.target.id === 'btnPlanningToggleOpen') {
+      prefs.profitIncludeOpen = !prefs.profitIncludeOpen;
+      saveLocalPrefs(prefs);
+      recompute();
+      renderAll();
+      return;
+    }
+    if (e.target.id === 'btnTogglePlanningGuide' || e.target.id === 'btnClosePlanningGuide') {
+      showPlanningGuide = !showPlanningGuide;
+      renderPlanningGuide();
+      return;
+    }
+    const openModalBtn = e.target.closest('[data-open-plmodal]');
+    if (openModalBtn) {
+      openPlanningModal(openModalBtn.dataset.openPlmodal || 'stress');
+      return;
+    }
+    const quickFilt = e.target.closest('[data-pl-quickfilter]');
+    if (quickFilt) {
+      const f = quickFilt.dataset.plQuickfilter;
+      prefs.planningFilter = prefs.planningFilter === f ? 'all' : f;
+      saveLocalPrefs(prefs);
+      renderPlanningTable();
+      return;
+    }
+    if (e.target.id === 'btnTogglePlanningStudio') {
+      prefs.planningStudioCollapsed = !prefs.planningStudioCollapsed;
+      saveLocalPrefs(prefs);
+      renderPlanningStudio();
+      syncViewportHeights();
+      return;
+    }
+    // Elasticity quick presets
+    const eBtn = e.target.closest('button[data-pl-elasticity]');
+    if (eBtn) {
+      forecastAssumptions.elasticity = Number(eBtn.dataset.plElasticity) || 0;
+      recompute();
+      renderAll();
+      return;
+    }
+    if (e.target.id === 'btnToggleApplyToCuts') {
+      forecastAssumptions.applyToCuts = !forecastAssumptions.applyToCuts;
+      recompute();
+      renderAll();
+      return;
+    }
+    // Studio phase/mode switcher
+    const stTab = e.target.closest('button[data-plstudio]');
+    if (stTab) {
+      prefs.planningStudioTab = stTab.dataset.plstudio;
+      saveLocalPrefs(prefs);
+      renderPlanningStudio();
+      syncViewportHeights();
+      return;
+    }
+    // 1-click Strategy Playbooks
+    const pbBtn = e.target.closest('button[data-playbook]');
+    if (pbBtn) {
+      applyPlanningPlaybook(pbBtn.dataset.playbook, pbBtn.dataset.playbookLayer === '1');
+      return;
+    }
+    // Stackable Custom Rules: Apply, Toggle ON/OFF, Delete
+    const applyRuleBtn = e.target.closest('button[data-rule-apply]');
+    if (applyRuleBtn) {
+      const ruleId = applyRuleBtn.dataset.ruleApply;
+      const rule = customRules.find((r) => r.id === ruleId);
+      if (!rule) return;
+      if (rule.target === 'selected' && planningSelectedIds.size === 0) {
+        toast('Check one or more product rows first, or pick another Target.', 'amber');
+        return;
+      }
+      if (rule.target === 'selected') {
+        rule.selectedIds = [...planningSelectedIds];
+      }
+      rule.applied = true;
+      rule.enabled = true;
+      // Ensure a fresh new draft rule line appears right below so the user can stack another rule!
+      if (!customRules.some((r) => !r.applied)) {
+        customRules.push(makeDraftCustomRule(getPlanningFloorMargin()));
+      }
+      excludedRuleFgIds.clear();
+      activePlaybookId = '';
+      activePlaybookLabel = '';
+      recomputePlanningLayers();
+      toast(`Applied Rule (${rule.matchedCount || 0} ${rule.matchedCount === 1 ? 'SKU' : 'SKUs'}) — ready to stack another!`, 'green');
+      return;
+    }
+    const togRuleBtn = e.target.closest('button[data-rule-toggle]');
+    if (togRuleBtn) {
+      const rule = customRules.find((r) => r.id === togRuleBtn.dataset.ruleToggle);
+      if (rule) {
+        rule.enabled = !rule.enabled;
+        recomputePlanningLayers();
+      }
+      return;
+    }
+    const delRuleBtn = e.target.closest('button[data-rule-del]');
+    if (delRuleBtn) {
+      const rid = delRuleBtn.dataset.ruleDel;
+      customRules = customRules.filter((r) => r.id !== rid);
+      if (!customRules.some((r) => !r.applied)) {
+        customRules.push(makeDraftCustomRule(getPlanningFloorMargin()));
+      }
+      recomputePlanningLayers();
+      toast('Removed custom rule.');
+      return;
+    }
+    if (e.target.id === 'btnClearPlanningSelection') {
+      planningSelectedIds.clear();
+      renderPlanningStudio();
+      renderPlanningTable();
+      return;
+    }
+    // Save / Load / Delete Saved Scenarios
+    if (e.target.id === 'btnSaveScenarioNow') {
+      const inp = document.getElementById('plScenarioNameInput');
+      saveCurrentScenario(inp?.value);
+      return;
+    }
+    const loadScBtn = e.target.closest('[data-load-scenario]');
+    if (loadScBtn) {
+      loadSavedScenario(loadScBtn.dataset.loadScenario);
+      return;
+    }
+    const delScBtn = e.target.closest('[data-del-scenario]');
+    if (delScBtn) {
+      const sid = delScBtn.dataset.delScenario;
+      prefs.savedScenarios = (prefs.savedScenarios || []).filter((x) => x.id !== sid);
+      saveLocalPrefs(prefs);
+      renderPlanningStudio();
+      toast('Deleted saved plan.');
+      return;
+    }
+    // Auto-Pin Top global toggle (keeps edits in place vs consolidating to top)
+    if (e.target.id === 'btnPlanningAutoPin') {
+      prefs.planningAutoPinTop = prefs.planningAutoPinTop === false;
+      pinnedTopFgIds.clear();
+      unpinnedTopFgIds.clear();
+      saveLocalPrefs(prefs);
+      renderPlanningTable();
+      return;
+    }
+    // Table filter pills
+    const filtBtn = e.target.closest('button[data-plfilter]');
+    if (filtBtn) {
+      prefs.planningFilter = filtBtn.dataset.plfilter;
+      saveLocalPrefs(prefs);
+      renderPlanningTable();
+      return;
+    }
+    // Re-sort explicitly on current sort column
+    if (e.target.id === 'btnPlanningResort') {
+      planningFrozenOrder = null;
+      renderPlanningTable();
+      return;
+    }
+    // Table column sort
+    const sortTh = e.target.closest('th.sortable[data-plsort]');
+    if (sortTh) {
+      const key = sortTh.dataset.plsort;
+      if (prefs.planningSortBy === key) {
+        prefs.planningSortDir = prefs.planningSortDir === 'desc' ? 'asc' : 'desc';
+      } else {
+        prefs.planningSortBy = key;
+        prefs.planningSortDir = (key === 'name' || key === 'baseMargin' || key === 'profitPerHr') ? 'asc' : 'desc';
+      }
+      planningFrozenOrder = null;
+      saveLocalPrefs(prefs);
+      renderPlanningTable();
+      return;
+    }
+    // Row inline price steppers
+    const pStep = e.target.closest('button[data-pl-pstep]');
+    if (pStep) {
+      const [idStr, deltaStr] = pStep.dataset.plPstep.split(':');
+      const id = Number(idStr);
+      const step = Number(deltaStr);
+      const row = planModel?.rows?.find((r) => r.fgId === id);
+      if (row && Number.isFinite(step)) {
+        const curPrice = row.isPaused ? roundTo(Math.max(0, row.basePrice + row.savedPriceDelta), 2) : row.simPrice;
+        setPlanningSkuPrice(id, curPrice + step);
+      }
+      return;
+    }
+    // Per-SKU ON/OFF pause toggle inside Modified/Stopped section
+    const pPause = e.target.closest('button[data-pl-toggle-pause]');
+    if (pPause) {
+      togglePlanningPauseSku(Number(pPause.dataset.plTogglePause));
+      return;
+    }
+    // Per-SKU Push to Top / Return to Row toggle (retains edit!)
+    const pPin = e.target.closest('button[data-pl-toggle-pin]');
+    if (pPin) {
+      togglePlanningPinSku(Number(pPin.dataset.plTogglePin));
+      return;
+    }
+    // Quick floor/ceiling target button (->30% / ->65%)
+    const qTgt = e.target.closest('button[data-pl-setprice]');
+    if (qTgt) {
+      const [idStr, priceStr] = qTgt.dataset.plSetprice.split(':');
+      setPlanningSkuPrice(Number(idStr), Number(priceStr));
+      return;
+    }
+    // Reset single SKU
+    const rOne = e.target.closest('button[data-pl-reset-one]');
+    if (rOne) {
+      resetPlanningOneSku(Number(rOne.dataset.plResetOne));
+      return;
+    }
+    // 1-click Stop Making / Restore toggle
+    const stopBtn = e.target.closest('button[data-pl-toggle-stop]');
+    if (stopBtn) {
+      togglePlanningStopSku(Number(stopBtn.dataset.plToggleStop));
+      return;
+    }
+    // Copy Summary / Export CSV
+    if (e.target.id === 'btnCopyPlanningSummary') {
+      const txt = buildPlanningSummaryText();
+      if (txt) {
+        navigator.clipboard?.writeText(txt).catch(() => {});
+        toast('Copied Forecast & Planning summary to clipboard!', 'green');
+      }
+      return;
+    }
+    if (e.target.id === 'btnExportPlanningCsv') {
+      const onlyChanged = (planModel?.summary?.changedSkuCount || 0) > 0;
+      exportPlanningCsv(planModel, onlyChanged);
+      toast(onlyChanged ? 'Exported planned SKU changes CSV.' : 'Exported full forecast CSV.', 'green');
+      return;
+    }
+  });
+
+  planningPanel?.addEventListener('input', (e) => {
+    // Live smooth Elasticity slider dragging (updates KPIs & table in-place without recreating slider DOM!)
+    if (e.target.id === 'plElasticitySlider') {
+      const v = roundTo(Number(e.target.value) || 0, 1);
+      forecastAssumptions.elasticity = v;
+      recompute();
+      const readout = document.getElementById('plElasticityVal');
+      if (readout) {
+        const drop = Math.round(v * 10);
+        readout.textContent = drop === 0 ? '0% drop' : `−${drop}% / +10%`;
+      }
+      document.querySelectorAll('.pl-e-presets .fpill').forEach((b) => {
+        b.classList.toggle('active', Math.abs(Number(b.dataset.plElasticity) - v) < 0.04);
+      });
+      const rcMount = document.getElementById('planningRedCompareMount');
+      if (rcMount && planModel) rcMount.innerHTML = buildRedCompareHtml(planModel.summary);
+      renderTopBar();
+      renderSimBanner();
+      renderKpis();
+      renderPlanningKpis();
+      renderPlanningTable();
+      return;
+    }
+    if (e.target.id === 'planningSearch') {
+      const pos = e.target.selectionStart;
+      planningSearchQuery = e.target.value;
+      renderPlanningTable();
+      const nextInp = document.getElementById('planningSearch');
+      if (nextInp) {
+        nextInp.focus();
+        try { nextInp.setSelectionRange(pos, pos); } catch {}
+      }
+    }
+  });
+
+  planningPanel?.addEventListener('change', (e) => {
+    if (e.target.id === 'plElasticitySlider') {
+      renderPlanningStudio();
+      syncViewportHeights();
+      return;
+    }
+    if (e.target.id === 'plFloorMarginInput') {
+      const prevFloor = getPlanningFloorMargin();
+      const v = Math.max(5, Math.min(80, Math.round(Number(e.target.value) || 40)));
+      prefs.planningFloorMargin = v;
+      saveLocalPrefs(prefs);
+      // Keep unapplied draft rule thresholds/floor values synced to new Min Margin
+      for (const r of customRules) {
+        if (!r.applied) {
+          if (r.target === 'margin_below' && (r.targetValue == null || Number(r.targetValue) === prevFloor)) r.targetValue = v;
+          if (r.action === 'floor_margin' && Number(r.value) === prevFloor) r.value = v;
+        }
+      }
+      if (customRules.some((r) => r.applied && r.enabled)) {
+        recomputePlanningLayers();
+      } else {
+        recompute();
+        renderAll();
+      }
+      return;
+    }
+    if (e.target.id === 'plMaxHikeSelect') {
+      forecastAssumptions.maxHikePct = Number(e.target.value) || 0;
+      if (customRules.some((r) => r.applied && r.enabled)) {
+        recomputePlanningLayers();
+      } else {
+        recompute();
+        renderAll();
+      }
+      return;
+    }
+    if (e.target.id === 'plCeilingInput') {
+      const v = Math.max(40, Math.min(90, Number(e.target.value) || 65));
+      prefs.planningCeilingMargin = v;
+      saveLocalPrefs(prefs);
+      recompute();
+      renderAll();
+      return;
+    }
+    // Stackable Custom Rule field edits (live re-evaluate if already applied!)
+    const ruleFieldEl = e.target.closest('[data-rule-field]');
+    if (ruleFieldEl) {
+      const rule = customRules.find((r) => r.id === ruleFieldEl.dataset.ruleId);
+      if (!rule) return;
+      const fld = ruleFieldEl.dataset.ruleField;
+      if (fld === 'target') {
+        rule.target = ruleFieldEl.value;
+        if (rule.target === 'margin_below') rule.targetValue = getPlanningFloorMargin();
+        else if (rule.target === 'margin_above') rule.targetValue = Number(prefs.planningCeilingMargin) || 65;
+        else if (rule.target === 'profit_hr_below') rule.targetValue = 25;
+      } else if (fld === 'targetValue') {
+        rule.targetValue = Number(ruleFieldEl.value) || 0;
+      } else if (fld === 'action') {
+        rule.action = ruleFieldEl.value;
+        if (rule.action === 'floor_margin') rule.value = getPlanningFloorMargin();
+        else if (rule.action === 'cap_margin') rule.value = Number(prefs.planningCeilingMargin) || 65;
+        else if (rule.action === 'target_margin') rule.value = Math.max(getPlanningFloorMargin(), 40);
+        else if (rule.action === 'pct_up') rule.value = 10;
+        else if (rule.action === 'pct_down') rule.value = 5;
+        else if (rule.action === 'dollar_up' || rule.action === 'dollar_down') rule.value = 1;
+        else if (rule.action === 'dollar') rule.value = 2;
+        else if (rule.action === 'pct') rule.value = 10;
+      } else if (fld === 'value') {
+        rule.value = Math.max(0, Number(ruleFieldEl.value) || 0);
+      }
+      if (rule.applied) {
+        recomputePlanningLayers();
+      } else {
+        renderPlanningStudio();
+        syncViewportHeights();
+      }
+      return;
+    }
+    // Check/uncheck individual row
+    const chk = e.target.closest('input[data-pl-chk]');
+    if (chk) {
+      const id = Number(chk.dataset.plChk);
+      if (chk.checked) planningSelectedIds.add(id);
+      else planningSelectedIds.delete(id);
+      if (prefs.planningStudioTab !== 'saved') renderPlanningStudio();
+      renderPlanningTable();
+      return;
+    }
+    // Check/uncheck all visible rows
+    if (e.target.id === 'plCheckAll') {
+      const boxes = document.querySelectorAll('#panel-planning input[data-pl-chk]');
+      boxes.forEach((b) => {
+        const id = Number(b.dataset.plChk);
+        if (e.target.checked) planningSelectedIds.add(id);
+        else planningSelectedIds.delete(id);
+      });
+      if (prefs.planningStudioTab !== 'saved') renderPlanningStudio();
+      renderPlanningTable();
+      return;
+    }
+    // Inline SKU price input
+    const pInp = e.target.closest('input[data-pl-price]');
+    if (pInp) {
+      const val = Number(pInp.value);
+      if (Number.isFinite(val) && val >= 0) {
+        setPlanningSkuPrice(Number(pInp.dataset.plPrice), val);
+      }
+      return;
+    }
+    // Inline SKU sensitivity select
+    const sSel = e.target.closest('select[data-pl-sens]');
+    if (sSel) {
+      setPlanningSkuSensitivity(Number(sSel.dataset.plSens), sSel.value);
+      return;
+    }
+  });
+
+  planningPanel?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.closest('input[data-pl-price]')) {
+      e.preventDefault();
+      e.target.blur();
+    }
+  });
+
+  // Forecasting & Planning Deep-Dive Modal events
+  const planningModal = document.getElementById('planningModal');
+  planningModal?.addEventListener('click', (e) => {
+    if (e.target === planningModal) {
+      planningModal.hidden = true;
+      return;
+    }
+    const tabBtn = e.target.closest('button[data-plmodal-tab]');
+    if (tabBtn) {
+      planningModalTab = tabBtn.dataset.plmodalTab;
+      renderPlanningModal();
+      return;
+    }
+    const histBtn = e.target.closest('button[data-pl-hist]');
+    if (histBtn) {
+      planningHistMetric = histBtn.dataset.plHist;
+      renderPlanningModal();
+      return;
+    }
+    const loadSc = e.target.closest('button[data-load-scenario]');
+    if (loadSc) {
+      loadSavedScenario(loadSc.dataset.loadScenario);
+      planningModal.hidden = true;
+    }
+  });
+
+  // Keep fixed-viewport scroll windows sized cleanly across Margins, Profits, Inventory Use & Planning
   const appShell = document.querySelector('.app-shell');
   const topbarEl = document.querySelector('.topbar');
   const marginsDockEl = document.getElementById('marginsHeaderDock');
   const profitsStickyEl = document.getElementById('profitsStickyHeader');
   const wuKpiEl = document.getElementById('wuKpiStrip');
+  const planHeaderEl = document.getElementById('planningHeaderDock');
+  const planStudioEl = document.getElementById('planningStudioMount');
   const syncStickyMetrics = () => {
     if (appShell && topbarEl) {
       appShell.style.setProperty('--topbar-h', `${Math.round(topbarEl.getBoundingClientRect().height)}px`);
@@ -4895,6 +7274,8 @@ function bindEvents() {
     if (marginsDockEl) ro.observe(marginsDockEl);
     if (profitsStickyEl) ro.observe(profitsStickyEl);
     if (wuKpiEl) ro.observe(wuKpiEl);
+    if (planHeaderEl) ro.observe(planHeaderEl);
+    if (planStudioEl) ro.observe(planStudioEl);
   }
   window.addEventListener('resize', syncStickyMetrics, { passive: true });
   const marginsVpEl = document.getElementById('marginsScrollViewport');

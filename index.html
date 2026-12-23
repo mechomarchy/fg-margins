@@ -9,14 +9,14 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="The Calculator" />
-  <link rel="manifest" href="./manifest.json?v=9" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=9" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=9" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=9" />
+  <link rel="manifest" href="./manifest.json?v=10" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=10" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=10" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=10" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=9" />
+  <link rel="stylesheet" href="./styles.css?v=10" />
 </head>
 <body>
   <div class="app-shell">
@@ -40,6 +40,9 @@
           </button>
           <button type="button" class="nav-tab" data-tab="whereused" role="tab" aria-selected="false">
             Inventory Use
+          </button>
+          <button type="button" class="nav-tab" data-tab="planning" role="tab" aria-selected="false">
+            Forecasting &amp; Planning
           </button>
         </nav>
 
@@ -111,6 +114,9 @@
             </div>
 
             <div class="page-controls-right">
+              <button type="button" class="fpill active" id="btnMarginsAutoPin" title="ON: automatically pin simulated rows to the top. OFF: keep simulated rows in place unless you pin them with ↑ Top.">
+                Auto-Pin Top: ON
+              </button>
               <div class="search-wrap search-wrap-top">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
                 <input type="search" id="marginsSearch" class="search-input" placeholder="Search product, SKU, or ingredient…" autocomplete="off" />
@@ -135,17 +141,17 @@
               <span class="kpi-sub" id="kpiAvgSub">—</span>
             </button>
             <button type="button" class="kpi-card kpi-danger" data-kpi-action="low">
-              <span class="kpi-label">Under 30% Alert</span>
+              <span class="kpi-label" id="kpiLowLabel">Under 40% Alert</span>
               <span class="kpi-value" id="kpiLowCount">—</span>
               <span class="kpi-sub" id="kpiLowSub">—</span>
             </button>
             <button type="button" class="kpi-card kpi-amber" data-kpi-action="watch">
-              <span class="kpi-label">Watch (30–45%)</span>
+              <span class="kpi-label" id="kpiWatchLabel">Watch (40–45%)</span>
               <span class="kpi-value" id="kpiWatchCount">—</span>
               <span class="kpi-sub">Target band review</span>
             </button>
             <button type="button" class="kpi-card kpi-green" data-kpi-action="healthy">
-              <span class="kpi-label">Healthy (&ge; 45%)</span>
+              <span class="kpi-label" id="kpiHealthyLabel">Healthy (&ge; 45%)</span>
               <span class="kpi-value" id="kpiHealthyCount">—</span>
               <span class="kpi-sub" id="kpiHealthySub">—</span>
             </button>
@@ -174,11 +180,14 @@
 
           <div class="table-meta-bar">
             <span id="marginsCountNote">Showing 0 items</span>
-            <span class="legend-inline">
-              <span class="leg"><i class="sw sw-ing"></i>Ingredients</span>
-              <span class="leg"><i class="sw sw-pkg"></i>Packaging</span>
-              <span class="leg"><i class="sw sw-lb"></i>Bakery Labor</span>
-              <span class="leg"><i class="sw sw-lp"></i>Pkg Labor</span>
+            <span style="display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <span class="legend-inline">
+                <span class="leg"><i class="sw sw-ing"></i>Ingredients</span>
+                <span class="leg"><i class="sw sw-pkg"></i>Packaging</span>
+                <span class="leg"><i class="sw sw-lb"></i>Bakery Labor</span>
+                <span class="leg"><i class="sw sw-lp"></i>Pkg Labor</span>
+              </span>
+              <button type="button" class="btn-xs" id="btnMarginsResort" title="Re-sort rows now using updated values" style="visibility:hidden;pointer-events:none" tabindex="-1" aria-hidden="true">&#8635; Re-sort</button>
             </span>
           </div>
         </div>
@@ -375,14 +384,23 @@
             <button type="button" class="fpill" data-wu="packaging">Packaging</button>
             <button type="button" class="fpill" data-wu="work_in_progress">WIPs</button>
           </div>
-          <div class="search-wrap" style="max-width:300px;min-width:200px">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input type="search" id="whereUsedSearch" class="search-input" placeholder="Search labor, raw materials, packaging, or WIPs…" autocomplete="off" />
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;justify-content:flex-end">
+            <button type="button" class="fpill active" id="btnWuAutoPin" title="ON: automatically pin simulated inputs to the top. OFF: keep edited inputs right in place unless you click ↑ Top on a row.">
+              Auto-Pin Top: ON
+            </button>
+            <div class="search-wrap" style="max-width:280px;min-width:190px">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="search" id="whereUsedSearch" class="search-input" placeholder="Search labor, raw materials, packaging, or WIPs…" autocomplete="off" />
+            </div>
           </div>
         </div>
 
         <div class="table-meta-bar">
           <span id="whereUsedCountNote">Adjust any labor rate or ingredient cost to simulate live BOM &amp; profit impact · Click a row to see every Finished Good using it</span>
+          <span class="muted" style="display:inline-flex;align-items:center;gap:6px">
+            <span id="wuSortNote">Sorted by Spend (locked while editing)</span>
+            <button type="button" class="btn-xs" id="btnWuResort" title="Re-sort inputs now using updated simulated values" style="visibility:hidden;pointer-events:none" tabindex="-1" aria-hidden="true">&#8635; Re-sort</button>
+          </span>
         </div>
 
         <div class="table-card wu-list-card scroll-table-card" id="wuTableCard">
@@ -402,6 +420,43 @@
             </table>
           </div>
         </div>
+      </section>
+
+      <!-- ================================================================
+           TAB 4: FORECASTING & PLANNING (PRICE ARCHITECTURE, ELASTICITY & PRUNING)
+           ================================================================ -->
+      <section class="tab-panel" id="panel-planning" role="tabpanel" hidden>
+        <div class="planning-header-dock" id="planningHeaderDock">
+          <div class="profits-controls-row">
+            <div class="account-bar profits-acct-bar">
+              <div class="account-pills" id="planningAccountPills" role="group" aria-label="Filter planning by customer account"></div>
+            </div>
+
+            <div class="profits-window-bar">
+              <div class="filter-pills" id="planningPeriodPills" role="group" aria-label="Planning sales period">
+                <button type="button" class="fpill" data-plperiod="30d">30D</button>
+                <button type="button" class="fpill" data-plperiod="90d">90D</button>
+                <button type="button" class="fpill" data-plperiod="ytd">YTD</button>
+                <button type="button" class="fpill active" data-plperiod="12m">12M</button>
+                <button type="button" class="fpill" data-plperiod="all">All</button>
+              </div>
+              <button type="button" class="fpill" id="btnPlanningToggleOpen" title="Include Open &amp; Pending orders alongside Complete orders">
+                + Open/Pending
+              </button>
+              <button type="button" class="fpill fpill-guide" id="btnTogglePlanningGuide" aria-expanded="false" title="Show plain-English guide to Forecasting &amp; Planning">
+                ? Guide
+              </button>
+            </div>
+          </div>
+
+          <div id="planningKpiMount"></div>
+        </div>
+
+        <div class="profits-guide-panel" id="planningGuidePanel" hidden></div>
+
+        <div id="planningStudioMount"></div>
+
+        <div id="planningBody"></div>
       </section>
 
       <!-- ================================================================
@@ -553,6 +608,26 @@
   </div>
 
   <!-- ====================================================================
+       MODAL: FORECASTING & PLANNING DEEP-DIVE (STRESS TEST, SPREAD, CUSTOMERS, COMPARE)
+       ==================================================================== -->
+  <div class="modal-backdrop" id="planningModal" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="planningModalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="planningModalTitle">Forecasting &amp; Planning Analysis</h2>
+          <p class="muted" id="planningModalSub"></p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="planningModal">&times;</button>
+      </div>
+      <div class="modal-body" id="planningModalBody"></div>
+      <div class="modal-footer">
+        <span class="muted" id="planningModalFootNote" style="font-size:11.5px;font-weight:600">Read-only projection — live Wherefour prices are never altered</span>
+        <button type="button" class="btn-primary" data-close-modal="planningModal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ====================================================================
        MODAL: PIN UNLOCK (EDIT MODE)
        ==================================================================== -->
   <div class="modal-backdrop" id="pinModal" hidden>
@@ -581,6 +656,6 @@
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=9"></script>
+  <script type="module" src="./app.js?v=10"></script>
 </body>
 </html>

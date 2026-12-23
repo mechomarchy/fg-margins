@@ -1,19 +1,19 @@
-const CACHE_NAME = 'fg-margins-v9';
+const CACHE_NAME = 'fg-margins-v10';
 const CORE_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=9',
-  './app.js?v=9',
+  './styles.css?v=10',
+  './app.js?v=10',
   './engine.js',
   './data.js',
   './sync.js',
   './bridge.js',
-  './manifest.json?v=9',
-  './icons/icon.svg?v=9',
-  './icons/icon-192.png?v=9',
-  './icons/icon-512.png?v=9',
-  './icons/icon-maskable-512.png?v=9',
-  './icons/apple-touch-icon.png?v=9',
+  './manifest.json?v=10',
+  './icons/icon.svg?v=10',
+  './icons/icon-192.png?v=10',
+  './icons/icon-512.png?v=10',
+  './icons/icon-maskable-512.png?v=10',
+  './icons/apple-touch-icon.png?v=10',
 ];
 
 self.addEventListener('install', (event) => {

@@ -139,6 +139,18 @@ export function loadLocalPrefs() {
     profitSubView: 'products',
     profitSortBy: 'profit',
     profitSortDir: 'desc',
+    marginsAutoPinTop: true,
+    profitsAutoPinTop: true,
+    wuAutoPinTop: true,
+    planningFilter: 'all',
+    planningSortBy: 'priority',
+    planningSortDir: 'desc',
+    planningStudioTab: 'rules',
+    planningStudioCollapsed: false,
+    planningAutoPinTop: true,
+    planningFloorMargin: null,
+    planningCeilingMargin: 65,
+    savedScenarios: [],
   };
   try {
     const raw = localStorage.getItem(LOCAL_PREFS_KEY);

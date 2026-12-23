@@ -324,6 +324,64 @@ export function exportProfitsCsv(profitsModel, subView = 'products') {
   downloadTextFile(`authentic-gourmet-product-profits-${period}-${stamp}.csv`, csv, 'text/csv;charset=utf-8');
 }
 
+export function exportPlanningCsv(planModel, onlyChanged = false) {
+  const stamp = new Date().toISOString().slice(0, 10);
+  const rowsSrc = (planModel?.rows || []).filter((r) => !onlyChanged || r.isChanged);
+  const headers = [
+    'Finished Good',
+    'SKU',
+    'Status / Action',
+    'Current Price ($)',
+    'Planned Price ($)',
+    'Price Change ($)',
+    'Price Change (%)',
+    'BOM Cost ($)',
+    'Current Margin (%)',
+    'Planned Margin (%)',
+    'Margin Shift (pts)',
+    'Base Cases',
+    'Projected Cases',
+    'Volume Change (%)',
+    'Base Profit ($)',
+    'Projected Profit ($)',
+    'Profit Delta ($)',
+    'Labor Hours Delta',
+    'Base Profit / Labor Hr ($)',
+    'Break-Even Vol Drop Cushion (%)',
+  ];
+  const rows = rowsSrc.map((r) => [
+    r.name,
+    r.sku,
+    r.volumeSource === 'drop'
+      ? 'STOP MAKING'
+      : r.priceDelta > 0.004
+        ? 'RAISE PRICE'
+        : r.priceDelta < -0.004
+          ? 'LOWER PRICE'
+          : 'UNCHANGED',
+    r.basePrice.toFixed(2),
+    r.simPrice.toFixed(2),
+    r.priceDelta.toFixed(2),
+    r.priceChangePct.toFixed(1) + '%',
+    r.simCost.toFixed(2),
+    r.baseMargin != null ? r.baseMargin.toFixed(1) + '%' : '',
+    r.simMargin != null ? r.simMargin.toFixed(1) + '%' : '',
+    r.marginDeltaPts.toFixed(1),
+    r.baseCases.toFixed(1),
+    r.simCases.toFixed(1),
+    r.volumeChangePct.toFixed(1) + '%',
+    r.baseProfit.toFixed(2),
+    r.simProfit.toFixed(2),
+    r.profitDelta.toFixed(2),
+    r.laborHoursDelta.toFixed(1),
+    r.baseProfitPerLaborHr != null ? r.baseProfitPerLaborHr.toFixed(2) : '',
+    r.breakevenVolDropPct != null ? r.breakevenVolDropPct.toFixed(1) + '%' : '',
+  ]);
+  const csv = [headers.map(csvEscape).join(','), ...rows.map((r) => r.map(csvEscape).join(','))].join('\r\n');
+  const suffix = onlyChanged ? 'changed-plan' : 'full-plan';
+  downloadTextFile(`the-calculator-forecast-${suffix}-${stamp}.csv`, csv, 'text/csv;charset=utf-8');
+}
+
 export function exportPushPlanJson(plan) {
   const stamp = new Date().toISOString().slice(0, 10);
   downloadTextFile(
