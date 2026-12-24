@@ -150,6 +150,8 @@ export function loadLocalPrefs() {
     planningAutoPinTop: true,
     planningFloorMargin: null,
     planningCeilingMargin: 65,
+    planningMaxMargin: 45,
+    planningMaxMarginEnabled: true,
     savedScenarios: [],
   };
   try {

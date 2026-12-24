@@ -8,6 +8,9 @@ import {
   buildPushPlan,
   resolveFgForAccount,
   priceForMargin,
+  minPriceForMargin,
+  marginPct,
+  DEFAULT_FORECAST_ASSUMPTIONS,
   mergeSalesOrders,
   parseWherefourOrdersCsv,
   computeProfitsModel,
@@ -19,6 +22,12 @@ import {
   generatePricePlaybook,
   applyCustomPlanningRule,
   applyCustomRulesStack,
+  optimizeLaborVsProfit,
+  findMaxWorkCutKeepingProfit,
+  optimizeProfitAggressiveness,
+  optimizeMenuPruning,
+  optimizeFairLeveling,
+  computeLaborProfitFrontier,
   LABOR_BAKERY_ID,
   LABOR_PACKAGING_ID,
   KNOWN_502_ITEM_ID,
@@ -677,17 +686,19 @@ const stackRes = applyCustomRulesStack(
   { floorMargin: 35, maxHikePct: 0 }
 );
 assert.equal(stackRes.matchedCounts.r1, 1);
-assert.equal(stackRes.matchedCounts.r2, 2);
+assert.equal(stackRes.matchedCounts.r2, 1, 'Rule #2 must preserve Rule #1 Stop on #302 and only lift #301');
+assert.equal(stackRes.itemOverrides[302]?.mode, 'drop', '#302 must remain stopped after Rule #2');
 assert.equal(stackRes.matchedCounts.r3, 0, 'Disabled rule must not apply');
 assert.equal(stackRes.priceDeltas[303], undefined, 'Disabled rule #3 must leave #303 untouched');
 assert.ok(stackRes.priceDeltas[301] > 1.4, 'Rule #2 must lift #301 to 35% margin');
 
 // Simplified general rule targets (margin_below, margin_above, profit_hr_below) & clear directional actions (pct_up, pct_down, dollar_up, dollar_down)
+// Also verifies true sequential stacking: g3 reads running price/margin after g1 and compounds cleanly!
 const generalStack = applyCustomRulesStack(
   [
     { id: 'g1', applied: true, enabled: true, target: 'margin_below', targetValue: 20, action: 'pct_up', value: 10 },
     { id: 'g2', applied: true, enabled: true, target: 'margin_above', targetValue: 70, action: 'pct_down', value: 5 },
-    { id: 'g3', applied: true, enabled: true, target: 'profit_hr_below', targetValue: 0, action: 'dollar_up', value: 2 },
+    { id: 'g3', applied: true, enabled: true, target: 'profit_hr_below', targetValue: 5, action: 'dollar_up', value: 2 },
   ],
   basePlan.rows,
   {},
@@ -698,13 +709,219 @@ assert.equal(generalStack.matchedCounts.g1, 2, 'margin_below 20% must match #301
 assert.equal(generalStack.priceDeltas[301], 0.5, 'pct_up +10% on $5.00 = +$0.50');
 assert.equal(generalStack.matchedCounts.g2, 1, 'margin_above 70% must match #303 (79%)');
 assert.equal(generalStack.priceDeltas[303], -1.0, 'pct_down -5% on $20.00 = -$1.00');
-assert.equal(generalStack.matchedCounts.g3, 1, 'profit_hr_below $0 must match losing #302');
-assert.equal(generalStack.priceDeltas[302], 2.0, 'dollar_up +$2 on #302 overrides g1 cleanly');
+assert.equal(generalStack.matchedCounts.g3, 1, 'profit_hr_below $5 must match #302 ($2.25/hr after g1)');
+assert.equal(generalStack.priceDeltas[302], 2.85, 'dollar_up +$2 compounds on top of g1 ($8.50 * 1.10 + $2 = $11.35 => +$2.85)');
 const dollarDownRes = applyCustomPlanningRule(
   { target: 'margin_above', targetValue: 70, action: 'dollar_down', value: 1.5 },
   basePlan.rows
 );
 assert.equal(dollarDownRes.priceDeltas[303], -1.5, 'dollar_down -$1.50 on #303');
+
+// Full Math Audit Regression Checks
+// A. Default maxHikePct must be 0 (No Cap) so Raise Floor to 40% & floor_margin 40% reach >= 40.0% on every item!
+assert.equal(DEFAULT_FORECAST_ASSUMPTIONS.maxHikePct, 0, 'Default maxHikePct must be 0 (No Cap)');
+assert.equal(minPriceForMargin(13.37, 40), 22.29, 'minPriceForMargin must round up to $22.29 so margin >= 40.0% (not $22.28 / 39.99%)');
+assert.ok(marginPct(minPriceForMargin(13.37, 40), 13.37) >= 40, 'minPriceForMargin must strictly satisfy >= target margin');
+
+const pbFloor40Default = generatePricePlaybook('floor_30', basePlan.rows, { floorMargin: 40 });
+const floor40Plan = computeForecastPlan(planCat, planMod, baseProfits, {
+  floorMargin: 40,
+  whatIfPriceDeltas: pbFloor40Default.priceDeltas,
+  assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS },
+});
+assert.equal(floor40Plan.summary.redSkus, 0, 'Default uncapped Raise Floor to 40% must leave 0 SKUs below 40%');
+for (const r of floor40Plan.rows) {
+  assert.ok(r.simMargin >= 40, `SKU #${r.fgId} must reach >= 40% margin (got ${r.simMargin})`);
+}
+
+// B. When Max Hike cap IS explicitly set (e.g. +20%), rows hitting the cap must be flagged `isCapped: true`
+const pbFloor40Cap20 = generatePricePlaybook('floor_30', basePlan.rows, { floorMargin: 40, maxHikePct: 20 });
+const floor40CapPlan = computeForecastPlan(planCat, planMod, baseProfits, {
+  floorMargin: 40,
+  whatIfPriceDeltas: pbFloor40Cap20.priceDeltas,
+  assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS, maxHikePct: 20 },
+});
+assert.equal(floor40CapPlan.rows.find((r) => r.fgId === 302).isCapped, true, 'Below-cost SKU capped at +20% must report isCapped=true');
+
+// C. Uncapped Level Corridor (40%-65%) must bring every SKU strictly inside [40%, 65%]
+const pbCorridor = generatePricePlaybook('level_corridor', basePlan.rows, { floorMargin: 40, ceilingMargin: 65, maxHikePct: 0 });
+const corridorPlan = computeForecastPlan(planCat, planMod, baseProfits, {
+  floorMargin: 40,
+  ceilingMargin: 65,
+  whatIfPriceDeltas: pbCorridor.priceDeltas,
+  assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS, maxHikePct: 0 },
+});
+for (const r of corridorPlan.rows) {
+  assert.ok(r.simMargin >= 39.99 && r.simMargin <= 65.05, `Corridor SKU #${r.fgId} must lie inside 40%-65% (got ${r.simMargin})`);
+}
+
+// D. Profits monthlySeries & customerRows must reconcile to the penny with totalRevenue, totalProfit, totalCases after elasticity & drop
+const simProfitsCheck = computeProfitsModel(planCat, planMod, planOrders, {
+  period: '12m',
+  nowDate: '2026-12-21T12:00:00Z',
+  whatIfPriceDeltas: { 301: 1.5 },
+  forecastAssumptions: { elasticity: 0.5, applyToCuts: false, itemOverrides: { 302: { mode: 'drop' } } },
+});
+const sumMonthRev = simProfitsCheck.monthlySeries.reduce((s, m) => s + m.revenue, 0);
+const sumMonthProf = simProfitsCheck.monthlySeries.reduce((s, m) => s + m.profit, 0);
+const sumMonthCases = simProfitsCheck.monthlySeries.reduce((s, m) => s + m.cases, 0);
+assert.ok(Math.abs(sumMonthRev - simProfitsCheck.totalRevenue) < 0.01, 'monthlySeries revenue must reconcile with totalRevenue');
+assert.ok(Math.abs(sumMonthProf - simProfitsCheck.totalProfit) < 0.01, 'monthlySeries profit must reconcile with totalProfit');
+assert.ok(Math.abs(sumMonthCases - simProfitsCheck.totalCases) < 0.02, 'monthlySeries cases must reconcile with totalCases');
+
+// E. Profits & Forecasting totals must match to the penny even with 3-decimal quantities
+const fracQtyOrders = [
+  { id: 4001, no: 'SO4001', dt: '2026-12-01', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 300, q: 12.333, p: 19.75 }] },
+];
+const fqProfits = computeProfitsModel(planCat, planMod, fracQtyOrders, { period: '12m', nowDate: '2026-12-21T12:00:00Z' });
+const fqPlan = computeForecastPlan(planCat, planMod, fqProfits, { assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS } });
+assert.ok(Math.abs(fqPlan.summary.baseRevenue - fqProfits.baseTotalRevenue) < 0.001, 'Planning baseRevenue must match Profits to the penny');
+assert.ok(Math.abs(fqPlan.summary.baseProfit - fqProfits.baseTotalProfit) < 0.001, 'Planning baseProfit must match Profits to the penny');
+
+// F. Max-Profit (P*) playbook must match the row.optimalPrice displayed in the table identically
+const pbOptRed = generatePricePlaybook('optimize_red', basePlan.rows, { floorMargin: 40, elasticity: 0.5, maxHikePct: 0 });
+const row301Base = basePlan.rows.find((r) => r.fgId === 301);
+assert.equal(
+  Math.round((row301Base.basePrice + pbOptRed.priceDeltas[301]) * 100),
+  Math.round(computeOptimalPriceForItem(row301Base.basePrice, row301Base.simCost, 0.5, { maxHikePct: null, allowCut: false }) * 100),
+  'optimize_red playbook must match unconstrained P* displayed in table row'
+);
+
+// G. Fractional multi-order average basePrice must STILL reach >= 40.0% after 2-decimal delta rounding (0 red SKUs!)
+const fracBaseOrders = [
+  { id: 5001, no: 'SO5001', dt: '2026-12-01', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 302, q: 1, p: 8.51 }] },
+  { id: 5002, no: 'SO5002', dt: '2026-12-02', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 302, q: 2, p: 8.50 }] },
+]; // avg basePrice = 8.503333..., cost = 8.90, 40% floor = 14.84, raw delta = 6.3366 -> 6.34; test 8.506667 too!
+const fracBaseOrders2 = [
+  { id: 5003, no: 'SO5003', dt: '2026-12-01', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 302, q: 2, p: 8.51 }] },
+  { id: 5004, no: 'SO5004', dt: '2026-12-02', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 302, q: 1, p: 8.50 }] },
+]; // avg basePrice = 8.506667, minPriceForMargin(8.90, 40) = 14.84 (margin 40.027%), raw delta = 6.3333 -> 6.33 => 14.8367 (40.01%), check tighter case with cost 4.20 -> 7.00
+const fracTightOrders = [
+  { id: 5005, no: 'SO5005', dt: '2026-12-01', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 301, q: 2, p: 5.01 }] },
+  { id: 5006, no: 'SO5006', dt: '2026-12-02', st: 'complete', cid: 1747880, cn: 'US Foods', lines: [{ i: 301, q: 1, p: 5.00 }] },
+]; // avg basePrice = 5.006667, cost = 4.20, 40% floor = 7.00 EXACT, raw delta = 1.9933 -> 1.99 => 6.9967 (39.97% < 40% without fix!)
+const ftProfits = computeProfitsModel(planCat, planMod, [...fracBaseOrders, ...fracBaseOrders2, ...fracTightOrders], { period: '12m', nowDate: '2026-12-21T12:00:00Z' });
+const ftBasePlan = computeForecastPlan(planCat, planMod, ftProfits, { floorMargin: 40, assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS } });
+const ftPb = generatePricePlaybook('floor_30', ftBasePlan.rows, { floorMargin: 40, maxHikePct: 0 });
+const ftAfterPb = computeForecastPlan(planCat, planMod, ftProfits, { floorMargin: 40, whatIfPriceDeltas: ftPb.priceDeltas, assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS } });
+assert.equal(ftAfterPb.summary.redSkus, 0, 'Fractional basePrice SKUs must strictly clear >= 40% floor under Raise Floor shortcut (0 red)');
+const ftRule = applyCustomPlanningRule({ target: 'margin_below', targetValue: 40, action: 'floor_margin', value: 40 }, ftBasePlan.rows, {}, {}, { floorMargin: 40, maxHikePct: 0 });
+const ftAfterRule = computeForecastPlan(planCat, planMod, ftProfits, { floorMargin: 40, whatIfPriceDeltas: ftRule.priceDeltas, assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS } });
+assert.equal(ftAfterRule.summary.redSkus, 0, 'Fractional basePrice SKUs must strictly clear >= 40% floor under Raise to Margin rule (0 red)');
+
+// H. Multi-Axis Pareto Optimization Solvers (Labor-vs-Profit Lagrangian, Sweet Spot, Peak Profit, Menu Pruning, Fair Leveling, Frontier)
+const optLab20 = optimizeLaborVsProfit(basePlan.rows, { targetCutPct: 20, allowStop: true, elasticity: 0.5, maxHikePct: 0 });
+assert.ok(optLab20.achievedCutPct >= 18, `Labor optimizer must shave >= ~20% labor (got ${optLab20.achievedCutPct}%)`);
+assert.ok(optLab20.profitDelta > 0, 'Shaving worst 20% labor hours (including below-cost #302) must INCREASE total profit');
+const optLabPriceOnly = optimizeLaborVsProfit(basePlan.rows, { targetCutPct: 15, allowStop: false, elasticity: 0.5, maxHikePct: 0 });
+assert.equal(optLabPriceOnly.stoppedCount, 0, 'allowStop=false must never stop any SKU');
+assert.ok(optLabPriceOnly.achievedCutPct >= 10, 'Price-only labor optimizer must reduce hours via targeted hikes');
+
+const sweetSpot = findMaxWorkCutKeepingProfit(basePlan.rows, { allowStop: true, elasticity: 0.5, maxHikePct: 0 });
+assert.ok(sweetSpot.achievedCutPct >= 20, 'Sweet Spot must find meaningful labor savings at >=100% baseline profit');
+assert.ok(sweetSpot.profitDelta >= -1, 'Sweet Spot must keep profit >= baseline');
+
+const agg50 = optimizeProfitAggressiveness(basePlan.rows, { aggressivenessPct: 50, scope: 'red', floorMargin: 40, elasticity: 0.5 });
+assert.equal(agg50.theoreticalGainCapturePct, 75, 'Halfway move to P* on quadratic curve captures 75% of max gain');
+assert.ok(agg50.priceDeltas[301] > 0 && agg50.priceDeltas[302] > 0);
+assert.equal(agg50.priceDeltas[303], undefined, 'Red-only scope must not alter high-margin #303');
+
+const menu50 = optimizeMenuPruning(basePlan.rows, { keepSkuPct: 50, rankBy: 'profit_per_hr' });
+assert.equal(menu50.itemOverrides[302]?.mode, 'drop', 'Menu pruning must always drop below-cost SKU first');
+assert.equal(menu50.keptCount, 2);
+
+const lvl50 = optimizeFairLeveling(basePlan.rows, { levelPct: 50, floorMargin: 40, ceilingMargin: 65, protectProfit: true, elasticity: 0.5 });
+assert.ok(lvl50.priceDeltas[301] > 0 && lvl50.priceDeltas[303] < 0, 'Fair leveling must lift red and soften >65% outlier');
+const lvlPlan = computeForecastPlan(planCat, planMod, baseProfits, { floorMargin: 40, whatIfPriceDeltas: lvl50.priceDeltas, assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS } });
+assert.ok(lvlPlan.summary.profitDelta > 0, 'Protect Profit leveling must stay net profit-positive');
+
+const frontier = computeLaborProfitFrontier(basePlan.rows, { allowStop: true, elasticity: 0.5 });
+assert.equal(frontier.points.length, 11, 'Frontier must return 11 points (0%..50% in 5% steps)');
+assert.ok(frontier.points[4].laborHoursSaved > frontier.points[1].laborHoursSaved, 'Frontier labor saved must increase along axis');
+
+// I. Max Margin Cap Guardrail (default 45%) + Red-Only scope + Checked-item override
+assert.equal(DEFAULT_FORECAST_ASSUMPTIONS.maxMarginPct, 45, 'Default maxMarginPct must be 45%');
+const optLabCapped = optimizeLaborVsProfit(basePlan.rows, { targetCutPct: 30, allowStop: false, elasticity: 0.5, maxMarginPct: 45 });
+assert.equal(optLabCapped.priceDeltas[300], undefined, 'Already-55.5% SKU #300 must be left untouched when maxMarginPct=45');
+assert.equal(optLabCapped.priceDeltas[303], undefined, 'Already-79% SKU #303 must be left untouched when maxMarginPct=45');
+const labCappedPlan = computeForecastPlan(planCat, planMod, baseProfits, {
+  whatIfPriceDeltas: optLabCapped.priceDeltas,
+  assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS, maxMarginPct: 45 },
+});
+for (const r of labCappedPlan.rows) {
+  if (r.priceDelta > 0) {
+    assert.ok(r.simMargin <= 45.05, `Raised SKU #${r.fgId} must never exceed Max Margin 45% (got ${r.simMargin})`);
+  }
+}
+const optLabRedOnly = optimizeLaborVsProfit(basePlan.rows, { targetCutPct: 25, allowStop: true, scope: 'red', floorMargin: 40, elasticity: 0.5, maxMarginPct: 45 });
+assert.equal(optLabRedOnly.priceDeltas[300], undefined, 'Red-only Shave Labor must not touch healthy 55.5% SKU #300');
+assert.equal(optLabRedOnly.priceDeltas[303], undefined, 'Red-only Shave Labor must not touch extreme 79% SKU #303');
+assert.equal(optLabRedOnly.itemOverrides[300], undefined);
+assert.equal(optLabRedOnly.itemOverrides[303], undefined);
+
+// Bulk Raise rule respects Max Margin 45% + Max Hike +20%, while Checked-item (line-item) rule overrides Max Margin!
+const cappedRuleRes = applyCustomPlanningRule(
+  { target: 'all', action: 'pct_up', value: 50 },
+  basePlan.rows,
+  {},
+  {},
+  { maxHikePct: 20, maxMarginPct: 45 }
+);
+assert.equal(cappedRuleRes.priceDeltas[300], undefined, 'Bulk raise rule must leave already-55.5% SKU #300 untouched at maxMarginPct=45');
+assert.equal(cappedRuleRes.priceDeltas[303], undefined, 'Bulk raise rule must leave already-79% SKU #303 untouched at maxMarginPct=45');
+assert.equal(cappedRuleRes.priceDeltas[301], 1.0, 'SKU #301 ($5 -> $6, +20%, 30% margin) hits tighter Max Hike +20% cap');
+const marginCapOnlyRule = applyCustomPlanningRule(
+  { target: 'all', action: 'pct_up', value: 50 },
+  basePlan.rows,
+  {},
+  {},
+  { maxHikePct: 0, maxMarginPct: 65 }
+);
+assert.equal(marginCapOnlyRule.priceDeltas[303], undefined, 'Already-79% SKU #303 untouched');
+const sku300AfterCap = 20.0 + (marginCapOnlyRule.priceDeltas[300] || 0);
+assert.ok(marginPct(sku300AfterCap, 8.9) <= 65.01, 'SKU #300 raised by +50% must clamp at <= 65% Max Margin');
+const lineItemOverrideRule = applyCustomPlanningRule(
+  { target: 'selected', action: 'pct_up', value: 10 },
+  basePlan.rows,
+  {},
+  {},
+  { selectedIds: [300], maxHikePct: 0, maxMarginPct: 45 }
+);
+assert.equal(lineItemOverrideRule.priceDeltas[300], 2.0, 'Explicit Checked Items (line-item) rule must bypass Max Margin 45% cap');
+
+// J. Inventory Use cost simulations report costDelta & isCostAffected in Forecasting & Planning while keeping Changed/Pinned dedicated to price/volume/stop edits
+const costSimModel = computeModel(planCat, { whatIfCosts: { 101: 1.5 } }); // Lower butter $2.50 -> $1.50
+const costSimProfits = computeProfitsModel(planCat, costSimModel, planOrders, { period: '12m', nowDate: '2026-12-21T12:00:00Z' });
+const costSimPlan = computeForecastPlan(planCat, costSimModel, costSimProfits, {
+  whatIfCosts: { 101: 1.5 },
+  assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS },
+});
+const row300CostSim = costSimPlan.rows.find((r) => r.fgId === 300);
+assert.equal(row300CostSim.isCostAffected, true, 'Inventory Use cost change must mark affected SKU as isCostAffected');
+assert.equal(row300CostSim.isSavedChanged, false, 'Cost-only SKU must not flood the Pricing/Stop Plan Changed/Pinned list');
+assert.equal(row300CostSim.hasDirectPlanEdit, false, 'Cost-only SKU should not report a direct plan edit');
+assert.ok(row300CostSim.costDelta < -0.5, 'Cost-affected SKU must report negative costDelta');
+assert.equal(costSimPlan.summary.changedSkuCount, 0, 'Summary changedSkuCount must stay dedicated to direct price/volume/stop plan edits');
+
+// K. Shave Labor Hours must fix worst $/hr money-losers FIRST (never skip a below-cost item to tweak a 44.5% item) and slide monotonically
+const shaveRows = [
+  { fgId: 901, baseCases: 1000, basePrice: 13.25, baseCost: 13.40, simCost: 13.40, baseMargin: -1.1, baseRevenue: 13250, baseProfit: -150, baseLaborHours: 200, baseProfitPerLaborHr: -0.75 },
+  { fgId: 902, baseCases: 400, basePrice: 20.00, baseCost: 18.00, simCost: 18.00, baseMargin: 10.0, baseRevenue: 8000, baseProfit: 800, baseLaborHours: 160, baseProfitPerLaborHr: 5.0 },
+  { fgId: 903, baseCases: 200, basePrice: 28.00, baseCost: 15.50, simCost: 15.50, baseMargin: 44.6, baseRevenue: 5600, baseProfit: 2500, baseLaborHours: 30, baseProfitPerLaborHr: 83.3 },
+];
+const shaveSmall = optimizeLaborVsProfit(shaveRows, { targetCutPct: 10, allowStop: true, elasticity: 0.5, maxMarginPct: 45, floorMargin: 40 });
+assert.ok(
+  (shaveSmall.priceDeltas[901] || 0) > 0 || shaveSmall.itemOverrides[901]?.mode === 'drop',
+  'Below-cost -$0.75/hr loser (#901) MUST be fixed first on small Shave Labor cuts'
+);
+assert.equal(shaveSmall.priceDeltas[903], undefined, 'Already-44.6% $83/hr item (#903) must NOT be tweaked ahead of below-cost loser');
+for (const pct of [10, 15, 25, 35]) {
+  const s = optimizeLaborVsProfit(shaveRows, { targetCutPct: pct, allowStop: true, elasticity: 0.5, maxMarginPct: 45, floorMargin: 40 });
+  assert.ok(
+    (s.priceDeltas[901] || 0) > 0 || s.itemOverrides[901]?.mode === 'drop',
+    `Money-loser #901 must stay monotonically fixed at −${pct}% labor cut`
+  );
+}
 
 // Catalog preview fallback when no sales orders exist yet
 const emptyProfits = computeProfitsModel(planCat, planMod, [], { period: '12m' });

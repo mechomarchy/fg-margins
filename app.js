@@ -17,6 +17,7 @@ import {
   computeProductSandbox,
   buildHistoryEntry,
   priceForMargin,
+  minPriceForMargin,
   marginPct,
   roundTo,
   mergeSalesOrders,
@@ -27,6 +28,12 @@ import {
   generatePricePlaybook,
   applyCustomPlanningRule,
   applyCustomRulesStack,
+  optimizeLaborVsProfit,
+  findMaxWorkCutKeepingProfit,
+  optimizeProfitAggressiveness,
+  optimizeMenuPruning,
+  optimizeFairLeveling,
+  computeLaborProfitFrontier,
 } from './engine.js';
 
 import {
@@ -72,6 +79,18 @@ let planningModalTab = 'stress'; // 'stress' | 'spread' | 'customers' | 'compare
 let planningHistMetric = 'rev';  // 'rev' | 'skus'
 let activePlaybookId = '';
 let activePlaybookLabel = '';
+let optState = {
+  activeAxis: '',         // '' | 'labor' | 'profit' | 'menu' | 'level'
+  laborCutPct: 0,         // 0..50 (% labor hours shaved)
+  laborAllowStop: true,   // Allow stopping low-$/hr SKUs
+  laborScope: 'all',      // 'all' | 'red'
+  profitAggPct: 0,        // 0..100 (% move toward peak profit P*)
+  profitScope: 'red',     // 'red' | 'all'
+  menuCutPct: 0,          // 0..75 (% tail SKUs trimmed; Keep = 100 - menuCutPct)
+  menuRankBy: 'profit_per_hr', // 'profit_per_hr' | 'profit'
+  levelPct: 0,            // 0..100 (% margin gap leveling)
+  levelProtectProfit: true,
+};
 let pausedSimFgIds = new Set(); // Per-SKU ON/OFF pause toggles inside Modified/Stopped section
 let pausedSimCostIds = new Set(); // Per-input ON/OFF pause toggles inside Inventory Use
 let pinnedTopFgIds = new Set(); // Individual rows pushed to top when Auto-Pin Top is OFF (Planning)
@@ -344,6 +363,17 @@ function getPlanningFloorMargin() {
   return state?.settings?.redThreshold || 40;
 }
 
+function getPlanningCeilingMargin() {
+  const v = Number(prefs?.planningMaxMargin);
+  if (Number.isFinite(v) && v >= 20 && v <= 90) return v;
+  return 45;
+}
+
+function getActiveMaxMargin() {
+  if (prefs?.planningMaxMarginEnabled === false) return 0;
+  return getPlanningCeilingMargin();
+}
+
 function hasSavedSimulations() {
   return (
     Object.keys(whatIfCosts).length > 0 ||
@@ -394,6 +424,7 @@ function recompute() {
       if (!pausedSimFgIds.has(Number(k))) activeItemOverrides[k] = v;
     }
   }
+  forecastAssumptions.maxMarginPct = getActiveMaxMargin();
   const activeForecast = simEnabled ? { ...forecastAssumptions, itemOverrides: activeItemOverrides } : null;
   model = computeModel(state.catalog, {
     whatIfCosts: activeCosts,
@@ -421,11 +452,12 @@ function recompute() {
     settings: state.settings,
     floorMargin: getPlanningFloorMargin(),
     assumptions: forecastAssumptions,
+    whatIfCosts,
     whatIfPriceDeltas,
     whatIfProductSims,
     pausedFgIds: pausedSimFgIds,
     simEnabled,
-    ceilingMargin: Number(prefs.planningCeilingMargin) || 65,
+    ceilingMargin: getPlanningCeilingMargin(),
   });
 
   if (!hasSavedSimulations()) {
@@ -477,7 +509,23 @@ function resetAllSimulations() {
   customRules = [makeDraftCustomRule(getPlanningFloorMargin())];
   activePlaybookId = '';
   activePlaybookLabel = '';
+  optState = {
+    activeAxis: '',
+    laborCutPct: 0,
+    laborAllowStop: optState.laborAllowStop,
+    laborScope: optState.laborScope,
+    profitAggPct: 0,
+    profitScope: optState.profitScope,
+    menuCutPct: 0,
+    menuRankBy: optState.menuRankBy,
+    levelPct: 0,
+    levelProtectProfit: optState.levelProtectProfit,
+  };
   simEnabled = true;
+  if (prefs.planningFilter === 'stopped' || prefs.planningFilter === 'changed') {
+    prefs.planningFilter = 'all';
+    saveLocalPrefs(prefs);
+  }
   cachedAffectedProfitFgIds = new Set();
   cachedAffectedProfitCustIds = new Set();
   recompute();
@@ -629,7 +677,7 @@ async function init() {
 
   // Register offline PWA service worker (skip on localhost dev)
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('./sw.js?v=10').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=11').catch(() => {});
   }
 }
 
@@ -701,7 +749,7 @@ function syncViewportHeights() {
   if (planCard) {
     if (isDesktop && tab === 'planning') {
       const top = planCard.getBoundingClientRect().top;
-      const avail = Math.max(240, Math.floor(window.innerHeight - top - 12));
+      const avail = Math.max(195, Math.floor(window.innerHeight - top - 12));
       planCard.style.height = `${avail}px`;
     } else {
       planCard.style.height = '';
@@ -760,6 +808,7 @@ function renderTopBar() {
   }
 
   // Show/hide separated Admin controls (Cost Audit, History, Quick Sync, WF Bridge, Live Sync, admin toolbar filters/actions)
+  document.getElementById('appTopbar')?.classList.toggle('admin-mode', Boolean(prefs.editUnlocked));
   const adminNav = document.getElementById('adminNavTabs');
   if (adminNav) adminNav.hidden = !prefs.editUnlocked;
   const quickBtn = document.getElementById('btnQuickPull');
@@ -1806,20 +1855,65 @@ const METRIC_TIPS = {
     body: 'Projects how much volume you might lose proportionally when you raise prices. For example, −5% / +10% means a +10% price hike assumes a −5% drop in cases sold (and +20% assumes −10%).',
     ex: 'You can also override sensitivity on any individual product (Sticky, Sensitive, Hold 0%) or click Stop to test discontinuing it altogether.',
   },
+  plRealMargin: {
+    title: 'Projected Real Margin (%)',
+    body: 'Your bakery’s projected company-wide gross margin (Total Gross Profit ÷ Total Revenue) after applying your planned price changes and assumed volume shifts.',
+    ex: 'Weighted by real sales dollars — fixing high-volume thin-margin items lifts this number much faster than tweaking slow movers. Click this card to open the full Analysis pop-up.',
+  },
+  plGrossProfit: {
+    title: 'Projected Gross Profit ($)',
+    body: 'Total gross profit dollars left after ingredients, packaging, and direct bakery/packaging labor — already factoring in any volume you assume is lost from raising prices.',
+    ex: '“If no vol lost” shows the upside profit if customers keep buying the exact same number of cases after your price changes.',
+  },
+  plRevenue: {
+    title: 'Projected Revenue ($)',
+    body: 'Total projected sales dollars across all active products in this period, combining your new planned prices and projected case volumes.',
+    ex: 'Tip for owners: Revenue can dip while Gross Profit climbs! That happens when shedding unprofitable cases cuts top-line sales but leaves more actual profit in the bank.',
+  },
   plRedArea: {
     title: 'Area in the Red (Under Min Margin)',
-    body: 'Share of your total revenue coming from products under your minimum margin threshold (default 40%, including below-cost money losers). Shrinking the red area first lifts real blended margin with the least risk.',
-    ex: 'Raising a thin-margin item or stopping a below-cost item shrinks the red share immediately without touching high-margin winners.',
+    body: 'The share of your total sales dollars coming from products below your Minimum Margin floor (default 40%, including below-cost money losers). Shrinking the red area first builds healthier profits with less risk.',
+    ex: 'Click this card to filter the product list below straight to your under-floor items.',
   },
   plWorkload: {
-    title: 'Workload Freed & Profit / Labor Hour',
-    body: 'Tracks how many total cases and bakery/packaging labor hours change under your plan. Stopping low-margin labor hogs or shedding low-margin volume can raise Profit/Hr while freeing hundreds of hours.',
-    ex: '~2,080 labor hours ≈ 1 full-time worker/year (40 hrs/week). Freed hours mean less overtime or more capacity for high-margin stars.',
+    title: 'Profit / Labor Hour & Workload',
+    body: 'Headline ($/hr) shows gross profit earned per bakery + packaging labor hour worked. The line underneath shows how many production labor hours this plan frees up ("less work") or adds ("more work").',
+    ex: 'Example: jumping from $49/hr to $69/hr with "5,345 hrs less work (2.6 FTE)" means you make MORE total profit while freeing ~2.6 full-time workers’ worth of production time (1 FTE = 2,080 hrs/yr).',
+  },
+  plPlanCushion: {
+    title: 'Plan Safety Cushion (Break-Even Sensitivity)',
+    body: 'Measures how much customer volume drop your entire plan can absorb and still beat your current baseline profit.',
+    ex: 'Example: "Safe to −24% / +10%" means even if every +10% price hike lost 24% of cases (far steeper than typical wholesale churn), your total profit would still come out ahead.',
   },
   plSelfFunded: {
     title: 'Self-Funded Leveling',
     body: 'First lifts under-floor items toward your Min Margin, measures the realistic extra profit earned under your Assume That volume rule, then uses 35% of that new profit to gently lower items above your Ceiling %.',
     ex: 'Levels the playing field across high- and low-margin items while keeping total projected profit strongly positive.',
+  },
+  plMaxProfit: {
+    title: 'Max-Profit Solver (P*)',
+    body: 'Solves the exact price P* = 0.5 × (Cost + BasePrice × (1 + 1/e)) that maximizes Gross Profit = (Price − Cost) × Volume for each under-floor item under your current "Assume That" volume-loss sensitivity (capped by Max Hike if set).',
+    ex: 'At low churn (−5%/+10%), P* often lands above 40% margin. At steep churn (−15%/+10%), P* stops lower because pushing price further loses more profit in lost cases than you gain per case.',
+  },
+  optLabor: {
+    title: 'Shave Labor Hours (Worst $/Hr First)',
+    body: 'Targets your lowest-paying labor hours first (money-losers and low-$/hr red drags before healthy items), using price increases — and optionally stopping the worst labor hogs — to cut your target % of total bakery hours while preserving the highest Gross Profit.',
+    ex: 'Click "Sweet Spot" to automatically find the maximum labor hours you can eliminate while keeping at least 100% of your current baseline profit!',
+  },
+  optProfit: {
+    title: 'Push Toward Peak Profit (P*)',
+    body: 'Slides smoothly from 0% (Baseline) to 100% (mathematical peak profit P*) under your Assume That sensitivity. Because profit rises on a curve, moving just 50% of the way to P* typically captures ~75% of the maximum possible profit gain with half the price hike!',
+    ex: 'Switch between "Red <40%" (protect healthy winners) and "All Items" to test broader pricing power.',
+  },
+  optMenu: {
+    title: 'Simplify Menu (80/20 Focus)',
+    body: 'Tests discontinuing your lowest-performing tail items (money losers dropped first, then ranked by Profit per Labor Hour or Total Profit) to see how much simpler your bakery runs while keeping the vast majority of profit.',
+    ex: 'Many wholesale bakeries discover that trimming the bottom 30% of SKUs keeps 92%–98% of profit while cutting huge complexity and setup time.',
+  },
+  optLevel: {
+    title: 'Level Margin Gaps (Fairness)',
+    body: 'Smoothly pulls under-floor items up toward your Min Margin and trims over-ceiling items down toward your Max Margin % so no customer feels overcharged.',
+    ex: 'With "Protect Profit: ON", high-margin trims are automatically funded by a bounded share of the floor gains so total projected profit still grows.',
   },
   plCutsLiftVol: {
     title: 'Cuts Lift Volume (ON / OFF)',
@@ -1827,14 +1921,19 @@ const METRIC_TIPS = {
     ex: 'OFF (conservative): price cuts assume 0% extra volume so you never count unproven sales. ON: a −10% price cut lifts volume using your Assume That ratio (e.g. +5% cases at −5%/+10%).',
   },
   plMaxHike: {
-    title: 'Max Hike Cap (Bulk Playbook Guardrail)',
-    body: 'Limits the maximum % price increase any 1-click playbook (like Lift to Floor or Max-Profit Red) will propose on a single SKU, and flags manual edits that exceed it.',
-    ex: 'At +20%, an item needing +35% to reach your Min Margin is capped at +20% to avoid customer sticker shock. Pick "No Cap" to see the full uncapped price needed.',
+    title: 'Max Hike Cap (Optional Guardrail)',
+    body: 'Optional cap on the maximum % price increase that floor Shortcuts and "Raise to Margin %" rules will propose on a single item. Defaults to No Cap so items reach your exact target margin.',
+    ex: 'Turn on +20% to prevent sticker shock — any item needing more than +20% to reach your Min Margin will stop at +20% and display "capped".',
   },
   plMinMargin: {
     title: 'Minimum Margin Floor (%)',
-    body: 'Sets the target minimum margin threshold used across Forecasting & Planning — defining what counts as "Area in the Red", powering your Floor playbooks, quick →% lift buttons, and Custom Rules.',
+    body: 'Sets the target minimum margin threshold used across Forecasting & Planning — defining what counts as "Area in the Red", powering your Floor shortcuts, quick →% lift buttons, and Custom Rules.',
     ex: 'Defaults to 40%. Change to 30%, 35%, or 45% anytime to test softer or stricter margin floors without modifying Wherefour.',
+  },
+  plMaxMargin: {
+    title: 'Max Margin Cap (%)',
+    body: 'Caps how high bulk simulations, shortcuts, and broad raise rules can push any item’s margin (defaults to 45%). Items already above 45% are left completely untouched unless you edit that row directly or apply a Checked Items / Lower rule.',
+    ex: 'Stacks with Max Hike: e.g. Min 40% / Max 45% lifts low-margin items into the 40%–45% band while leaving every already-healthy item alone. Click ON/OFF to uncap.',
   },
   plRowVol: {
     title: 'Per-Item Volume Sensitivity & Stop Making',
@@ -1890,9 +1989,32 @@ function getDrawerBreakevenTip() {
   };
 }
 
+function getLiveMaxMarginTip() {
+  const enabled = prefs?.planningMaxMarginEnabled !== false;
+  const ceilM = getPlanningCeilingMargin();
+  const floorM = getPlanningFloorMargin();
+  if (!enabled) {
+    return {
+      title: 'Max Margin Cap (Currently OFF)',
+      body: `Uncapped — bulk simulations, shortcuts, and broad raise rules can push any item’s margin past ${ceilM}%. Click "Max Margin: OFF" to turn the ${ceilM}% cap back on.`,
+      ex: `When ON at 45%, low-margin items lift into the ${floorM}%–45% band while every item already above 45% stays completely untouched.`,
+      tone: 'amber',
+    };
+  }
+  return {
+    title: `Max Margin Cap (Currently ${ceilM}%)`,
+    body: `Caps how high bulk simulations, shortcuts, and broad raise rules can push any item’s margin. Right now it is set to ${ceilM}%, so items below ${ceilM}% can be raised up to ${ceilM}% and items already above ${ceilM}% are left completely untouched (unless you edit a row directly or apply a Checked Items / Lower rule).`,
+    ex: `Change the box next to Max Margin to 45% to keep raises inside ${floorM}%–45% and leave all >45% items alone. Click "Max Margin" to toggle ON/OFF.`,
+  };
+}
+
 function showMetricTip(tipKey, anchorEl) {
   const pop = document.getElementById('metricTip');
-  const info = tipKey === 'drawerBreakeven' ? getDrawerBreakevenTip() : METRIC_TIPS[tipKey];
+  const info = tipKey === 'drawerBreakeven'
+    ? getDrawerBreakevenTip()
+    : tipKey === 'plMaxMargin'
+      ? getLiveMaxMarginTip()
+      : METRIC_TIPS[tipKey];
   if (!pop || !info || !anchorEl) return;
 
   activeMetricTipKey = tipKey;
@@ -3342,22 +3464,33 @@ function renderPlanningKpis() {
   const hasEdits = s.changedSkuCount > 0 || Math.abs(s.profitDelta) >= 1;
 
   const pphNow = s.simProfitPerLaborHr != null ? fmtUsd(s.simProfitPerLaborHr, 0) + '/hr' : '—';
-  const pphBase = s.baseProfitPerLaborHr != null ? fmtUsd(s.baseProfitPerLaborHr, 0) + '/hr' : '—';
+  const pphDelta = s.simProfitPerLaborHr != null && s.baseProfitPerLaborHr != null
+    ? Math.round(s.simProfitPerLaborHr - s.baseProfitPerLaborHr)
+    : 0;
+  const pphDeltaTag = Math.abs(pphDelta) >= 1
+    ? `<span class="pkpi-inline-delta ${pphDelta > 0 ? 'up-good' : 'down-bad'}">${pphDelta > 0 ? '+' : '−'}$${Math.abs(pphDelta)}</span>`
+    : '';
+
+  const workloadSubHtml = hrsFreed >= 0.5
+    ? `${Math.round(hrsFreed).toLocaleString('en-US')} hrs saved${fteFreed >= 0.05 ? ` (${fteFreed.toFixed(1)} FTE)` : ''} · ${s.droppedSkus > 0 ? `${s.droppedSkus} stopped` : `${s.casesDeltaPct.toFixed(0)}% cs`}`
+    : hrsFreed <= -0.5
+      ? `+${Math.round(-hrsFreed).toLocaleString('en-US')} hrs added · +${Math.abs(s.casesDeltaPct).toFixed(1)}% cs`
+      : `${Math.round(s.baseLaborHours).toLocaleString('en-US')} labor hrs · ${hasEdits ? '0% vol change' : `${s.activeSkuCount} active items`}`;
 
   mount.innerHTML = `
     <div class="profits-kpi-grid">
       <button type="button" class="pkpi-card pkpi-clickable ${marginTone}" data-open-plmodal="stress" title="Click for Stress-Test Matrix, Margin Spread Chart &amp; Customer Impact">
         <span class="pkpi-label pkpi-label-row">
-          <span>Projected Real Margin ${helpDotHtml('realMargin')}</span>
+          <span>Projected Real Margin ${helpDotHtml('plRealMargin')}</span>
           <span class="pkpi-link-cue" aria-hidden="true">&#8599;</span>
         </span>
         <span class="pkpi-value">${fmtPct(s.blendedMargin, 1)}</span>
         <span class="pkpi-sub">
           ${Math.abs(s.marginDeltaPts) >= 0.05
-            ? `${s.marginDeltaPts >= 0 ? '+' : ''}${s.marginDeltaPts.toFixed(1)} pts vs ${fmtPct(s.baseMargin, 1)}${planModel.isCatalogPreview ? ' (preview)' : ''}`
+            ? `${s.marginDeltaPts >= 0 ? 'Up +' : 'Down −'}${Math.abs(s.marginDeltaPts).toFixed(1)} pts from ${fmtPct(s.baseMargin, 1)}${planModel.isCatalogPreview ? ' (preview)' : ''}`
             : planModel.isCatalogPreview
-              ? `Catalog preview (${s.activeSkuCount} SKUs · 100 cs/ea)`
-              : `Baseline ${fmtPct(s.baseMargin, 1)} · Click for Stress Test`}
+              ? `Catalog preview (${s.activeSkuCount} items · 100 cs/ea)`
+              : `Baseline ${fmtPct(s.baseMargin, 1)} · Click for Analysis`}
         </span>
         <span class="pkpi-mix-bar" aria-hidden="true">
           <span class="bm-seg bm-healthy" style="width:${s.bands.healthy.revSharePct.toFixed(1)}%"></span>
@@ -3368,49 +3501,45 @@ function renderPlanningKpis() {
       </button>
 
       <div class="pkpi-card ${profDeltaCls}">
-        <span class="pkpi-label">Projected Gross Profit ${helpDotHtml('grossProfit')}</span>
+        <span class="pkpi-label">Projected Gross Profit ${helpDotHtml('plGrossProfit')}</span>
         <span class="pkpi-value">${fmtCompactUsd(s.profit, s.profit < 0)}</span>
         <span class="pkpi-sub">
           ${Math.abs(s.profitDelta) >= 1
-            ? `${fmtSignedUsd(s.profitDelta, 0)} (${s.profitDeltaPct >= 0 ? '+' : ''}${s.profitDeltaPct.toFixed(1)}%)${Math.abs(s.elasticityDragDollars) >= 10 ? ` · 0%-drop: ${fmtSignedUsd(s.volumeHoldProfitDelta, 0)}` : ''}`
-            : `Baseline ${fmtCompactUsd(s.baseProfit, s.baseProfit < 0)} · ${s.changedSkuCount} SKUs adjusted`}
+            ? `${fmtCompactUsd(s.profitDelta, true)} (${s.profitDeltaPct >= 0 ? '+' : ''}${s.profitDeltaPct.toFixed(1)}%)${Math.abs(s.elasticityDragDollars) >= 10 ? ` · if held: ${fmtCompactUsd(s.volumeHoldProfitDelta, true)}` : ''}`
+            : `Baseline ${fmtCompactUsd(s.baseProfit, s.baseProfit < 0)} · ${s.changedSkuCount} items adjusted`}
         </span>
       </div>
 
       <div class="pkpi-card">
-        <span class="pkpi-label">Projected Revenue</span>
+        <span class="pkpi-label">Projected Revenue ${helpDotHtml('plRevenue')}</span>
         <span class="pkpi-value">${fmtCompactUsd(s.revenue)}</span>
         <span class="pkpi-sub">
           ${Math.abs(s.revenueDelta) >= 1
-            ? `${fmtSignedUsd(s.revenueDelta, 0)} (${s.revenueDeltaPct >= 0 ? '+' : ''}${s.revenueDeltaPct.toFixed(1)}%) · avg price ${s.avgPriceChangePct >= 0 ? '+' : ''}${s.avgPriceChangePct.toFixed(1)}%`
+            ? `${fmtCompactUsd(s.revenueDelta, true)} (${s.revenueDeltaPct >= 0 ? '+' : ''}${s.revenueDeltaPct.toFixed(1)}%) · avg price ${s.avgPriceChangePct >= 0 ? '+' : ''}${s.avgPriceChangePct.toFixed(1)}%`
             : `Baseline ${fmtCompactUsd(s.baseRevenue)} · ${fmtQty(s.baseCases)} cases`}
         </span>
       </div>
 
-      <button type="button" class="pkpi-card pkpi-clickable ${redTone}" data-pl-quickfilter="red" title="Click to filter table to Under-${redTh}% Red SKUs">
+      <button type="button" class="pkpi-card pkpi-clickable ${redTone}" data-pl-quickfilter="red" title="Click to filter table to Under-${redTh}% Red items">
         <span class="pkpi-label pkpi-label-row">
           <span>Area in the Red (&lt;${redTh}%) ${helpDotHtml('plRedArea')}</span>
           <span class="pkpi-link-cue" aria-hidden="true">&#8595;</span>
         </span>
-        <span class="pkpi-value">${s.redRevPct.toFixed(1)}% <span style="font-size:12px;font-weight:700;color:var(--fg-muted)">of rev</span></span>
+        <span class="pkpi-value">${s.redRevPct.toFixed(1)}% <span style="font-size:12px;font-weight:700;color:var(--fg-muted)">of sales</span></span>
         <span class="pkpi-sub">
           ${Math.abs(s.redRevDeltaPts) >= 0.05
-            ? `Was ${s.baseRedRevPct.toFixed(1)}% (${s.redRevDeltaPts >= 0 ? '+' : ''}${s.redRevDeltaPts.toFixed(1)} pt) · ${s.redSkus} red`
-            : `${s.baseRedSkus} red SKUs${s.baseLosingSkus > 0 ? ` · ${s.baseLosingSkus} losing ${fmtCompactUsd(Math.abs(s.baseLosingDollars))}` : ''}`}
+            ? `${s.redRevDeltaPts <= 0 ? 'Down ' : 'Up +'}${Math.abs(s.redRevDeltaPts).toFixed(1)} pts from ${s.baseRedRevPct.toFixed(1)}% · ${s.redSkus} left`
+            : `${s.baseRedSkus} items under ${redTh}%${s.baseLosingSkus > 0 ? ` · ${s.baseLosingSkus} losing ${fmtCompactUsd(Math.abs(s.baseLosingDollars))}` : ''}`}
         </span>
       </button>
 
-      <button type="button" class="pkpi-card pkpi-clickable pkpi-indigo" data-open-plmodal="stress" title="Click to inspect workload, freed labor hours, and profit per hour">
+      <button type="button" class="pkpi-card pkpi-clickable pkpi-indigo" data-open-plmodal="stress" title="Click to open Analysis and inspect labor hours saved and profit per hour">
         <span class="pkpi-label pkpi-label-row">
-          <span>Workload &amp; Profit / Hr ${helpDotHtml('plWorkload')}</span>
+          <span>Profit / Hr &amp; Workload ${helpDotHtml('plWorkload')}</span>
           <span class="pkpi-link-cue" aria-hidden="true">&#8599;</span>
         </span>
-        <span class="pkpi-value">${Math.abs(hrsFreed) >= 0.5 ? `${hrsFreed > 0 ? '−' : '+'}${Math.abs(hrsFreed).toLocaleString('en-US', { maximumFractionDigits: 0 })} hrs` : pphNow}</span>
-        <span class="pkpi-sub">
-          ${Math.abs(hrsFreed) >= 0.5
-            ? `${pphBase} → ${pphNow} · ${s.droppedSkus > 0 ? `${s.droppedSkus} stopped` : `${s.casesDeltaPct >= 0 ? '+' : ''}${s.casesDeltaPct.toFixed(1)}% cs`}${fteFreed >= 0.05 ? ` (${fteFreed.toFixed(2)} FTE)` : ''}`
-            : `${s.baseLaborHours.toLocaleString('en-US', { maximumFractionDigits: 0 })} hrs · ${hasEdits ? `${s.casesDeltaPct >= 0 ? '+' : ''}${s.casesDeltaPct.toFixed(1)}% vol` : `${s.activeSkuCount} active SKUs`}`}
-        </span>
+        <span class="pkpi-value">${pphNow} ${pphDeltaTag}</span>
+        <span class="pkpi-sub">${workloadSubHtml}</span>
       </button>
     </div>
   `;
@@ -3424,10 +3553,12 @@ function renderPlanningStudio() {
   const volDropPer10 = Math.round(eVal * 10);
   const capVal = Number(forecastAssumptions.maxHikePct) || 0;
   const collapsed = Boolean(prefs.planningStudioCollapsed);
-  const studioTab = prefs.planningStudioTab === 'saved' ? 'saved' : 'rules';
+  const studioTab = (prefs.planningStudioTab === 'saved' || prefs.planningStudioTab === 'optimize')
+    ? prefs.planningStudioTab
+    : 'rules';
   const savedList = Array.isArray(prefs.savedScenarios) ? prefs.savedScenarios : [];
   const redTh = getPlanningFloorMargin();
-  const ceilM = Number(prefs.planningCeilingMargin) || 65;
+  const ceilM = getPlanningCeilingMargin();
   const selCount = planningSelectedIds.size;
   const activeCostSims = Object.keys(whatIfCosts).length;
   const appliedRulesCount = customRules.filter((r) => r.applied).length;
@@ -3517,25 +3648,91 @@ function renderPlanningStudio() {
       <div class="pl-shortcuts-bar">
         <span class="pl-pb-label">Shortcuts</span>
         <div class="pl-pb-btns">
-          <button type="button" class="${pbCls('floor_30', 'btn-pb-indigo')}" data-playbook="floor_30" title="Raise every item under ${redTh}% up to the ${redTh}% margin floor (respecting Max Hike)">Raise Floor to ${redTh}%</button>
+          <button type="button" class="${pbCls('floor_30', 'btn-pb-indigo')}" data-playbook="floor_30" title="Raise every item under ${redTh}% up to the ${redTh}% margin floor (respecting Max Hike &amp; Max Margin)">Raise Floor to ${redTh}%</button>
           <button type="button" class="${pbCls('halfway_floor')}" data-playbook="halfway_floor" title="Move each under-${redTh}% item halfway to ${redTh}%">Halfway to ${redTh}%</button>
           <button type="button" class="${pbCls('level_corridor')}" data-playbook="level_corridor" title="Lift items under ${redTh}% up to ${redTh}% and lower items above ${ceilM}% down to ${ceilM}%">Level (${redTh}%–${ceilM}%)</button>
-          <button type="button" class="${pbCls('self_funded_level')}" data-playbook="self_funded_level" title="Lift under-${redTh}% items first, then reinvest 35% of the projected profit gain to soften items above ${ceilM}%">Self-Funded Level ${helpDotHtml('plSelfFunded')}</button>
-          <button type="button" class="${pbCls('drop_losers', 'btn-pb-red')}" data-playbook="drop_losers" title="Stop making every below-cost (&lt;0% margin) item">Stop Below-Cost</button>
-          <button type="button" class="${pbCls('optimize_red')}" data-playbook="optimize_red" title="Find the profit-maximizing price for under-${redTh}% items under your Assume That sensitivity">Max-Profit (P*)</button>
+          <button type="button" class="${pbCls('optimize_red')}" data-playbook="optimize_red" title="Find the profit-maximizing price for under-${redTh}% items under your Assume That sensitivity (respecting Max Margin &amp; Max Hike)">Max-Profit (P*) ${helpDotHtml('plMaxProfit')}</button>
         </div>
-        <label class="pl-inline-num pl-ceiling-inline" title="Upper margin ceiling used by Level and Self-Funded shortcuts">
-          <span>Ceiling</span>
-          <span class="pwb-input-wrap has-suffix">
-            <input type="number" id="plCeilingInput" class="inline-input pl-rule-num" min="45" max="90" step="1" value="${ceilM}" aria-label="Ceiling margin percent" />
-            <span class="pwb-affix pwb-affix-right">%</span>
-          </span>
-        </label>
       </div>
       <div class="pl-rules-section">
         <span class="pl-pb-label pl-rules-lbl">Rules</span>
         <div class="pl-rules-stack">
           ${customRules.map(renderRuleLine).join('')}
+        </div>
+      </div>
+    `;
+  } else if (studioTab === 'optimize') {
+    const hrsSavedNow = Math.max(0, Math.round(-s.laborHoursDelta));
+    const laborReadout = optState.activeAxis === 'labor' && optState.laborCutPct > 0
+      ? `−${optState.laborCutPct}% (${hrsSavedNow.toLocaleString('en-US')} hrs)`
+      : `${optState.laborCutPct}%`;
+    const profT = optState.profitAggPct / 100;
+    const gainCapPct = Math.round((2 * profT - profT * profT) * 100);
+    const profitReadout = optState.profitAggPct > 0
+      ? `${optState.profitAggPct}% (~${gainCapPct}% gain)`
+      : '0% (Off)';
+    const menuKeepPct = 100 - optState.menuCutPct;
+    const menuReadout = optState.menuCutPct > 0
+      ? `Cut ${optState.menuCutPct}% (Keep ${menuKeepPct}%)`
+      : 'Keep All (100%)';
+    const levelReadout = optState.levelPct > 0
+      ? `${optState.levelPct}% (${redTh}%–${ceilM}%)`
+      : '0% (Off)';
+
+    tabContentHtml = `
+      <div class="pl-opt-grid">
+        <div class="pl-opt-card ${optState.activeAxis === 'labor' ? 'active' : ''}" data-opt-card="labor">
+          <div class="pl-opt-top">
+            <span class="pl-opt-title">Shave Labor Hours ${helpDotHtml('optLabor')}</span>
+            <div class="pl-opt-ctrls">
+              <button type="button" class="btn-opt-tog ${optState.laborScope === 'red' ? 'on' : ''}" id="btnOptLaborScope" title="Toggle between optimizing All Items (bounded by Max Margin) vs. Red (&lt;${redTh}%) items only">${optState.laborScope === 'red' ? `Red <${redTh}%` : 'All Items'}</button>
+              <button type="button" class="btn-opt-tog ${optState.laborAllowStop ? 'on' : ''}" id="btnOptLaborStop" title="Allow stopping the lowest-$/hr labor hogs alongside smart pricing">Can Stop: ${optState.laborAllowStop ? 'ON' : 'OFF'}</button>
+              <button type="button" class="btn-opt-sweet" id="btnOptLaborSweet" title="Automatically find the maximum labor hours you can shave off while keeping >= 100% of current baseline profit">Sweet Spot</button>
+            </div>
+          </div>
+          <div class="pl-opt-slider-row">
+            <input type="range" id="optLaborSlider" min="0" max="50" step="1" value="${optState.laborCutPct}" aria-label="Target percent of labor hours to shave off" />
+            <span class="pl-opt-val num" id="optLaborVal">${laborReadout}</span>
+          </div>
+        </div>
+
+        <div class="pl-opt-card ${optState.activeAxis === 'profit' ? 'active' : ''}" data-opt-card="profit">
+          <div class="pl-opt-top">
+            <span class="pl-opt-title">Push Toward Peak Profit (P*) ${helpDotHtml('optProfit')}</span>
+            <div class="pl-opt-ctrls">
+              <button type="button" class="btn-opt-tog ${optState.profitScope === 'all' ? 'on' : ''}" id="btnOptProfitScope" title="Toggle between optimizing under-floor Red items only vs. All Items">${optState.profitScope === 'all' ? 'All Items' : `Red <${redTh}%`}</button>
+            </div>
+          </div>
+          <div class="pl-opt-slider-row">
+            <input type="range" id="optProfitSlider" min="0" max="100" step="5" value="${optState.profitAggPct}" aria-label="Aggressiveness toward peak profit P star" />
+            <span class="pl-opt-val num" id="optProfitVal">${profitReadout}</span>
+          </div>
+        </div>
+
+        <div class="pl-opt-card ${optState.activeAxis === 'menu' ? 'active' : ''}" data-opt-card="menu">
+          <div class="pl-opt-top">
+            <span class="pl-opt-title">Simplify Menu (80/20 Focus) ${helpDotHtml('optMenu')}</span>
+            <div class="pl-opt-ctrls">
+              <button type="button" class="btn-opt-tog ${optState.menuRankBy === 'profit_per_hr' ? 'on' : ''}" id="btnOptMenuRank" title="Rank items to keep by Profit per Labor Hour vs. Total Profit Dollars">Rank: ${optState.menuRankBy === 'profit_per_hr' ? '$/Hr' : 'Profit $'}</button>
+            </div>
+          </div>
+          <div class="pl-opt-slider-row">
+            <input type="range" id="optMenuSlider" min="0" max="75" step="5" value="${optState.menuCutPct}" aria-label="Percent of lowest-performing menu SKUs to trim" />
+            <span class="pl-opt-val num" id="optMenuVal">${menuReadout}</span>
+          </div>
+        </div>
+
+        <div class="pl-opt-card ${optState.activeAxis === 'level' ? 'active' : ''}" data-opt-card="level">
+          <div class="pl-opt-top">
+            <span class="pl-opt-title">Level Margin Gaps (Fairness) ${helpDotHtml('optLevel')}</span>
+            <div class="pl-opt-ctrls">
+              <button type="button" class="btn-opt-tog ${optState.levelProtectProfit ? 'on' : ''}" id="btnOptLevelProtect" title="ON: cap high-margin cuts using floor gains so total profit still grows">Protect Profit: ${optState.levelProtectProfit ? 'ON' : 'OFF'}</button>
+            </div>
+          </div>
+          <div class="pl-opt-slider-row">
+            <input type="range" id="optLevelSlider" min="0" max="100" step="5" value="${optState.levelPct}" aria-label="Percent leveling toward fair margin corridor" />
+            <span class="pl-opt-val num" id="optLevelVal">${levelReadout}</span>
+          </div>
         </div>
       </div>
     `;
@@ -3604,7 +3801,16 @@ function renderPlanningStudio() {
               <span class="pl-cap-wrap">
                 <span>Min Margin${helpDotHtml('plMinMargin')}</span>
                 <span class="pwb-input-wrap has-suffix">
-                  <input type="number" id="plFloorMarginInput" class="inline-input" style="width:58px;padding:3px 18px 3px 6px;font-size:12px" min="5" max="80" step="1" value="${redTh}" aria-label="Minimum target margin floor percent" />
+                  <input type="number" id="plFloorMarginInput" class="inline-input" style="width:54px;padding:3px 16px 3px 6px;font-size:12px" min="5" max="80" step="1" value="${redTh}" aria-label="Minimum target margin floor percent" />
+                  <span class="pwb-affix pwb-affix-right">%</span>
+                </span>
+              </span>
+              <span class="pl-cap-wrap" style="gap:3px">
+                <button type="button" class="fpill ${prefs.planningMaxMarginEnabled !== false ? 'active' : ''}" id="btnToggleMaxMargin" title="Toggle Max Margin cap ON/OFF across all optimizers, shortcuts, and raise rules">
+                  Max Margin${prefs.planningMaxMarginEnabled === false ? ': OFF' : ''}
+                </button>${helpDotHtml('plMaxMargin')}
+                <span class="pwb-input-wrap has-suffix" style="${prefs.planningMaxMarginEnabled === false ? 'opacity:0.45' : ''}">
+                  <input type="number" id="plCeilingInput" class="inline-input" style="width:54px;padding:3px 16px 3px 6px;font-size:12px" min="20" max="90" step="1" value="${ceilM}" ${prefs.planningMaxMarginEnabled === false ? 'disabled' : ''} aria-label="Maximum margin cap percent" />
                   <span class="pwb-affix pwb-affix-right">%</span>
                 </span>
               </span>
@@ -3626,17 +3832,19 @@ function renderPlanningStudio() {
             </div>
           </div>
 
-          <!-- Strip 2: Rules & Shortcuts / Saved Plans / Analysis Pop-up -->
+          <!-- Strip 2: Rules & Shortcuts / Optimize / Saved Plans / Analysis Pop-up -->
           <div class="pl-strategy-tabs-row">
+            <span class="pl-strategy-spacer" aria-hidden="true"></span>
             <div class="filter-pills" id="planningStudioTabs">
               <button type="button" class="fpill ${studioTab === 'rules' ? 'active' : ''}" data-plstudio="rules">Rules &amp; Shortcuts${appliedRulesCount > 0 ? ` (${appliedRulesCount})` : selCount > 0 ? ` (${selCount} checked)` : ''}</button>
+              <button type="button" class="fpill ${studioTab === 'optimize' ? 'active' : ''}" data-plstudio="optimize">Optimize${optState.activeAxis ? ' ●' : ''}</button>
               <button type="button" class="fpill ${studioTab === 'saved' ? 'active' : ''}" data-plstudio="saved">Saved Plans (${savedList.length})</button>
-              <button type="button" class="fpill fpill-analysis" data-open-plmodal="stress" title="Open full Stress-Test Matrix, Margin Spread Chart, Customer Impact &amp; Plan Comparison pop-up">Analysis &#8599;</button>
+              <button type="button" class="fpill fpill-analysis" data-open-plmodal="stress" title="Open full Stress-Test Matrix, Profit vs. Work Curve, Margin Spread Chart, Customer Impact &amp; Plan Comparison pop-up">Analysis &#8599;</button>
             </div>
             <div class="pl-strategy-quick-right">
               ${s.breakevenElasticity != null ? `
                 <span class="pl-be-pill" title="Highest volume-loss ratio where this entire plan stays net profit-positive">
-                  Plan Cushion: <strong>${s.breakevenElasticity === Infinity ? 'Profitable at ANY vol drop' : `Safe to −${Math.round(s.breakevenElasticity * 10)}% / +10%`}</strong>
+                  Plan Cushion: <strong>${s.breakevenElasticity === Infinity ? 'Profitable at ANY vol drop' : `Safe to −${Math.round(s.breakevenElasticity * 10)}% / +10%`}</strong>${helpDotHtml('plPlanCushion')}
                 </span>
               ` : ''}
             </div>
@@ -3656,8 +3864,7 @@ function renderPlanningTable() {
 
   const redTh = getPlanningFloorMargin();
   const yelTh = Math.max(state.settings.yellowThreshold, redTh + 5);
-  const ceilM = Number(prefs.planningCeilingMargin) || 65;
-  const filter = prefs.planningFilter || 'all';
+  const ceilM = getPlanningCeilingMargin();
   const sortBy = prefs.planningSortBy || 'priority';
   const sortDir = prefs.planningSortDir === 'asc' ? 1 : -1;
   const q = planningSearchQuery.trim().toLowerCase();
@@ -3672,6 +3879,13 @@ function renderPlanningTable() {
     changed: allRows.filter((r) => r.isSavedChanged).length,
     stopped: allRows.filter((r) => r.savedOverride?.mode === 'drop').length,
   };
+
+  let filter = prefs.planningFilter || 'all';
+  if ((filter === 'stopped' && counts.stopped === 0) || (filter === 'changed' && counts.changed === 0 && !hasSavedSimulations())) {
+    filter = 'all';
+    prefs.planningFilter = 'all';
+    saveLocalPrefs(prefs);
+  }
 
   let filtered = allRows.filter((r) => {
     if (filter === 'red' && !(r.baseMargin != null && r.baseMargin < redTh)) return false;
@@ -3756,13 +3970,13 @@ function renderPlanningTable() {
     const ovE = r.savedOverride?.elasticity;
     const sensVal = ovMode === 'keep' ? 'keep' : ovE != null ? `e:${ovE}` : 'auto';
 
-    // Quick target chip: ->floor% for red items, ->ceiling% for extreme items (fixed-width slot for zero horizontal shift!)
+    // Quick target chip: ->floor% for red items, ->ceiling% for extreme (>65%) outliers (fixed-width slot for zero horizontal shift!)
     let quickBtnHtml = '<span class="pl-quick-slot" aria-hidden="true"></span>';
     if (r.baseMargin != null && r.baseMargin < redTh && r.priceToFloor != null && r.priceToFloor > r.basePrice) {
       let fp = r.priceToFloor;
       if (marginPct(fp, r.simCost) < redTh) fp = roundTo(fp + 0.01, 2);
       quickBtnHtml = `<button type="button" class="btn-lstep pl-quick-tgt" data-pl-setprice="${r.fgId}:${fp.toFixed(2)}" title="Lift to ${redTh}% margin floor (${fmtUsd(fp)})">&rarr;${redTh}%</button>`;
-    } else if (r.baseMargin != null && r.baseMargin > ceilM && r.priceToCeiling != null && r.priceToCeiling < r.basePrice) {
+    } else if (ceilM >= 60 && r.baseMargin != null && r.baseMargin > ceilM && r.priceToCeiling != null && r.priceToCeiling < r.basePrice) {
       quickBtnHtml = `<button type="button" class="btn-lstep pl-quick-tgt" data-pl-setprice="${r.fgId}:${r.priceToCeiling.toFixed(2)}" title="Trim to ${ceilM}% ceiling (${fmtUsd(r.priceToCeiling)})">&rarr;${ceilM}%</button>`;
     }
 
@@ -3786,8 +4000,8 @@ function renderPlanningTable() {
 
     const hrsFreed = -r.laborHoursDelta;
     const workloadHtml = Math.abs(hrsFreed) >= 0.1
-      ? `<strong style="color:${hrsFreed > 0 ? 'var(--green)' : 'var(--amber)'}">${hrsFreed > 0 ? '−' : '+'}${Math.abs(hrsFreed).toFixed(1)}h</strong>
-         <span class="sub-val">${hrsFreed > 0 ? 'freed' : 'added'} · ${r.simProfitPerLaborHr != null ? fmtUsd(r.simProfitPerLaborHr, 0) + '/h' : (isActiveStopped ? 'stopped' : '—')}</span>`
+      ? `<strong style="color:${hrsFreed > 0 ? 'var(--green)' : 'var(--amber)'}">${hrsFreed > 0 ? `${Math.abs(hrsFreed).toFixed(1)}h saved` : `+${Math.abs(hrsFreed).toFixed(1)}h added`}</strong>
+         <span class="sub-val">${r.simProfitPerLaborHr != null ? `${fmtUsd(r.simProfitPerLaborHr, 0)}/hr` : (isActiveStopped ? 'stopped' : '—')}</span>`
       : `<span class="muted">${r.baseLaborHours > 0 ? r.baseLaborHours.toFixed(1) + 'h' : '—'}</span>
          <span class="sub-val">${r.baseProfitPerLaborHr != null ? fmtUsd(r.baseProfitPerLaborHr, 0) + '/hr' : '0 labor'}</span>`;
 
@@ -3807,7 +4021,7 @@ function renderPlanningTable() {
                 ${isActiveStopped ? '<span class="flag-pill fp-red">STOPPED</span>' : ''}
               </div>
               <span class="sub-val">
-                Cost ${fmtUsd(r.simCost)} · ${r.baseProfitPerLaborHr != null ? `${fmtUsd(r.baseProfitPerLaborHr, 0)}/hr` : '0 labor'}${r.marginDragPts < -0.1 ? ` · <span class="up">${r.marginDragPts.toFixed(2)} pt drag</span>` : ''}
+                Cost ${fmtUsd(r.simCost)}${Math.abs(r.costDelta || 0) >= 0.005 ? ` <span class="${r.costDelta < 0 ? 'down' : 'up'}">(${fmtSignedUsd(r.costDelta, 2)})</span>` : ''} · ${r.baseProfitPerLaborHr != null ? `${fmtUsd(r.baseProfitPerLaborHr, 0)}/hr` : '0 labor'}${r.marginDragPts < -0.1 ? ` · <span class="up">${r.marginDragPts.toFixed(2)} pt drag</span>` : ''}
               </span>
             </div>
             <div class="pl-row-actions" data-stop-drawer="1">
@@ -3832,11 +4046,11 @@ function renderPlanningTable() {
             <button type="button" class="btn-lstep" data-pl-pstep="${r.fgId}:1" ${isActiveStopped ? 'disabled' : ''}>+$1</button>
             ${quickBtnHtml}
           </div>
-          <span class="sub-val ${isRowPaused ? '' : r.exceedsCap ? 'up' : Math.abs(r.priceDelta) >= 0.005 ? 'amber' : ''}">
+          <span class="sub-val ${isRowPaused ? '' : (r.exceedsCap || r.isCapped || r.exceedsMarginCap) ? 'up' : Math.abs(r.priceDelta) >= 0.005 ? 'amber' : ''}" ${r.isCapped ? `title="Stopped at your +${Number(forecastAssumptions.maxHikePct) || 0}% Max Hike cap — change Max Hike to No Cap above to lift higher"` : r.isMarginCapped ? `title="Stopped at your ${getActiveMaxMargin()}% Max Margin cap"` : ''}>
             ${isRowPaused
               ? (isStopped ? 'Paused (saved Stop)' : Math.abs(r.savedPriceDelta) >= 0.005 ? `Paused (${fmtSignedUsd(r.savedPriceDelta, 2)} / ${savedPct >= 0 ? '+' : ''}${savedPct.toFixed(1)}%)` : 'Paused')
               : Math.abs(r.priceDelta) >= 0.005
-                ? `${fmtSignedUsd(r.priceDelta, 2)} (${r.priceChangePct >= 0 ? '+' : ''}${r.priceChangePct.toFixed(1)}%)${r.exceedsCap ? ' · over cap' : ''}`
+                ? `${fmtSignedUsd(r.priceDelta, 2)} (${r.priceChangePct >= 0 ? '+' : ''}${r.priceChangePct.toFixed(1)}%)${r.exceedsCap ? ' · over cap' : r.isCapped ? ' · capped' : r.isMarginCapped ? ' · max margin' : ''}`
                 : 'Unchanged'}
           </span>
         </td>
@@ -3973,7 +4187,166 @@ function renderPlanningTab() {
   renderPlanningTable();
 }
 
+function solveActiveOptimizer(rows) {
+  const params = {
+    floorMargin: getPlanningFloorMargin(),
+    ceilingMargin: getPlanningCeilingMargin(),
+    maxMarginPct: getActiveMaxMargin(),
+    elasticity: forecastAssumptions.elasticity,
+    applyToCuts: forecastAssumptions.applyToCuts,
+    maxHikePct: forecastAssumptions.maxHikePct,
+  };
+  if (optState.activeAxis === 'labor') {
+    return optimizeLaborVsProfit(rows, {
+      ...params,
+      targetCutPct: optState.laborCutPct,
+      allowStop: optState.laborAllowStop,
+      scope: optState.laborScope,
+    });
+  }
+  if (optState.activeAxis === 'profit') {
+    return optimizeProfitAggressiveness(rows, {
+      ...params,
+      aggressivenessPct: optState.profitAggPct,
+      scope: optState.profitScope,
+    });
+  }
+  if (optState.activeAxis === 'menu') {
+    return optimizeMenuPruning(rows, {
+      ...params,
+      keepSkuPct: 100 - optState.menuCutPct,
+      rankBy: optState.menuRankBy,
+    });
+  }
+  if (optState.activeAxis === 'level') {
+    return optimizeFairLeveling(rows, {
+      ...params,
+      levelPct: optState.levelPct,
+      protectProfit: optState.levelProtectProfit,
+    });
+  }
+  return null;
+}
+
+function runOptimizationAxis(axis, { liveDrag = false } = {}) {
+  if (!planModel?.rows) return;
+  optState.activeAxis = axis;
+  // Zero out inactive sliders so only the chosen optimization axis drives the base plan cleanly
+  if (axis !== 'labor') optState.laborCutPct = 0;
+  if (axis !== 'profit') optState.profitAggPct = 0;
+  if (axis !== 'menu') optState.menuCutPct = 0;
+  if (axis !== 'level') optState.levelPct = 0;
+
+  const isOff =
+    (axis === 'labor' && optState.laborCutPct <= 0) ||
+    (axis === 'profit' && optState.profitAggPct <= 0) ||
+    (axis === 'menu' && optState.menuCutPct <= 0) ||
+    (axis === 'level' && optState.levelPct <= 0);
+
+  activePlaybookId = '';
+  manualPriceDeltas = {};
+  manualItemOverrides = {};
+  excludedRuleFgIds = new Set();
+  pausedSimFgIds = new Set();
+
+  if (isOff) {
+    optState.activeAxis = '';
+    playbookBaseDeltas = {};
+    playbookBaseOverrides = {};
+    activePlaybookLabel = '';
+  } else {
+    const res = solveActiveOptimizer(planModel.rows);
+    playbookBaseDeltas = { ...(res?.priceDeltas || {}) };
+    playbookBaseOverrides = structuredClone(res?.itemOverrides || {});
+    activePlaybookLabel = res?.label || '';
+  }
+
+  const stackRes = applyCustomRulesStack(
+    customRules,
+    planModel.rows,
+    playbookBaseDeltas,
+    playbookBaseOverrides,
+    {
+      settings: state.settings,
+      floorMargin: getPlanningFloorMargin(),
+      elasticity: forecastAssumptions.elasticity,
+      maxHikePct: forecastAssumptions.maxHikePct,
+      maxMarginPct: getActiveMaxMargin(),
+    }
+  );
+  whatIfPriceDeltas = { ...stackRes.priceDeltas };
+  forecastAssumptions.itemOverrides = structuredClone(stackRes.itemOverrides);
+  simEnabled = true;
+  recompute();
+
+  if (liveDrag) {
+    // Update live readouts & active highlights in place without recreating slider DOM
+    document.querySelectorAll('.pl-opt-card').forEach((card) => {
+      card.classList.toggle('active', card.dataset.optCard === optState.activeAxis);
+    });
+    const s = planModel.summary;
+    const redTh = getPlanningFloorMargin();
+    const ceilM = getPlanningCeilingMargin();
+    const labEl = document.getElementById('optLaborVal');
+    if (labEl) {
+      const hrs = Math.max(0, Math.round(-s.laborHoursDelta));
+      labEl.textContent = optState.activeAxis === 'labor' && optState.laborCutPct > 0 ? `−${optState.laborCutPct}% (${hrs.toLocaleString('en-US')} hrs)` : '0%';
+    }
+    const labSlider = document.getElementById('optLaborSlider');
+    if (labSlider && axis !== 'labor') labSlider.value = '0';
+    const profEl = document.getElementById('optProfitVal');
+    if (profEl) {
+      const t = optState.profitAggPct / 100;
+      profEl.textContent = optState.profitAggPct > 0 ? `${optState.profitAggPct}% (~${Math.round((2 * t - t * t) * 100)}% gain)` : '0% (Off)';
+    }
+    const profSlider = document.getElementById('optProfitSlider');
+    if (profSlider && axis !== 'profit') profSlider.value = '0';
+    const menuEl = document.getElementById('optMenuVal');
+    if (menuEl) {
+      menuEl.textContent = optState.menuCutPct > 0 ? `Cut ${optState.menuCutPct}% (Keep ${100 - optState.menuCutPct}%)` : 'Keep All (100%)';
+    }
+    const menuSlider = document.getElementById('optMenuSlider');
+    if (menuSlider && axis !== 'menu') menuSlider.value = '0';
+    const lvlEl = document.getElementById('optLevelVal');
+    if (lvlEl) {
+      lvlEl.textContent = optState.levelPct > 0 ? `${optState.levelPct}% (${redTh}%–${ceilM}%)` : '0% (Off)';
+    }
+    const lvlSlider = document.getElementById('optLevelSlider');
+    if (lvlSlider && axis !== 'level') lvlSlider.value = '0';
+
+    const rcMount = document.getElementById('planningRedCompareMount');
+    if (rcMount && planModel) rcMount.innerHTML = buildRedCompareHtml(planModel.summary);
+    renderTopBar();
+    renderSimBanner();
+    renderKpis();
+    renderPlanningKpis();
+    renderPlanningTable();
+  } else {
+    renderAll();
+  }
+}
+
 function recomputePlanningLayers() {
+  const maxMarginPct = getActiveMaxMargin();
+  if (optState.activeAxis && planModel?.rows) {
+    const res = solveActiveOptimizer(planModel.rows);
+    playbookBaseDeltas = { ...(res?.priceDeltas || {}) };
+    playbookBaseOverrides = structuredClone(res?.itemOverrides || {});
+    activePlaybookLabel = res?.label || '';
+  } else if (activePlaybookId && planModel?.rows) {
+    const res = generatePricePlaybook(activePlaybookId, planModel.rows, {
+      settings: state.settings,
+      floorMargin: getPlanningFloorMargin(),
+      ceilingMargin: getPlanningCeilingMargin(),
+      maxMarginPct,
+      elasticity: forecastAssumptions.elasticity,
+      applyToCuts: forecastAssumptions.applyToCuts,
+      maxHikePct: forecastAssumptions.maxHikePct,
+    });
+    playbookBaseDeltas = { ...res.priceDeltas };
+    playbookBaseOverrides = structuredClone(res.itemOverrides);
+    activePlaybookLabel = res.label;
+  }
   const stackRes = applyCustomRulesStack(
     customRules,
     planModel?.rows || [],
@@ -3984,6 +4357,7 @@ function recomputePlanningLayers() {
       floorMargin: getPlanningFloorMargin(),
       elasticity: forecastAssumptions.elasticity,
       maxHikePct: forecastAssumptions.maxHikePct,
+      maxMarginPct,
     }
   );
   for (const r of customRules) {
@@ -4012,7 +4386,8 @@ function applyPlanningPlaybook(playbookId, layerOnCurrent = false) {
   const res = generatePricePlaybook(playbookId, planModel.rows, {
     settings: state.settings,
     floorMargin: getPlanningFloorMargin(),
-    ceilingMargin: Number(prefs.planningCeilingMargin) || 65,
+    ceilingMargin: getPlanningCeilingMargin(),
+    maxMarginPct: getActiveMaxMargin(),
     elasticity: forecastAssumptions.elasticity,
     applyToCuts: forecastAssumptions.applyToCuts,
     maxHikePct: forecastAssumptions.maxHikePct,
@@ -4031,12 +4406,19 @@ function applyPlanningPlaybook(playbookId, layerOnCurrent = false) {
   }
   whatIfPriceDeltas = { ...res.priceDeltas };
   forecastAssumptions.itemOverrides = structuredClone(res.itemOverrides);
+  optState.activeAxis = '';
+  optState.laborCutPct = 0;
+  optState.profitAggPct = 0;
+  optState.menuCutPct = 0;
+  optState.levelPct = 0;
   activePlaybookId = playbookId;
   activePlaybookLabel = res.label;
   simEnabled = true;
   recompute();
   renderAll();
-  toast(`${res.label} (${res.changedCount} SKUs)`, 'green');
+  const capPct = Number(forecastAssumptions.maxHikePct) || 0;
+  const cappedCnt = capPct > 0 ? (planModel?.rows || []).filter((r) => r.isCapped).length : 0;
+  toast(`${res.label} (${res.changedCount} SKUs${cappedCnt > 0 ? ` · ${cappedCnt} capped at +${capPct}%` : ''})`, 'green');
 }
 
 function setPlanningSkuPrice(fgId, targetPrice) {
@@ -4065,6 +4447,18 @@ function setPlanningSkuPrice(fgId, targetPrice) {
   }
   activePlaybookId = '';
   activePlaybookLabel = '';
+  optState = {
+    activeAxis: '',
+    laborCutPct: 0,
+    laborAllowStop: optState.laborAllowStop,
+    laborScope: optState.laborScope,
+    profitAggPct: 0,
+    profitScope: optState.profitScope,
+    menuCutPct: 0,
+    menuRankBy: optState.menuRankBy,
+    levelPct: 0,
+    levelProtectProfit: optState.levelProtectProfit,
+  };
   simEnabled = true;
   recompute();
   renderAll();
@@ -4091,6 +4485,18 @@ function togglePlanningStopSku(fgId) {
   }
   activePlaybookId = '';
   activePlaybookLabel = '';
+  optState = {
+    activeAxis: '',
+    laborCutPct: 0,
+    laborAllowStop: optState.laborAllowStop,
+    laborScope: optState.laborScope,
+    profitAggPct: 0,
+    profitScope: optState.profitScope,
+    menuCutPct: 0,
+    menuRankBy: optState.menuRankBy,
+    levelPct: 0,
+    levelProtectProfit: optState.levelProtectProfit,
+  };
   simEnabled = true;
   recompute();
   renderAll();
@@ -4223,7 +4629,7 @@ function loadSavedScenario(scId) {
     ...DEFAULT_FORECAST_ASSUMPTIONS,
     elasticity: sc.elasticity ?? 0.5,
     applyToCuts: Boolean(sc.applyToCuts),
-    maxHikePct: sc.maxHikePct ?? 20,
+    maxHikePct: sc.maxHikePct ?? 0,
     itemOverrides: structuredClone(sc.itemOverrides || {}),
   };
   activePlaybookId = '';
@@ -4322,6 +4728,66 @@ function openPlanningModal(tab = 'stress') {
   document.getElementById('planningModal').hidden = false;
 }
 
+function buildFrontierSvg(frontier, currentSummary) {
+  const pts = frontier?.points || [];
+  if (!pts.length) return '';
+  const w = 680;
+  const h = 195;
+  const padL = 62;
+  const padR = 40;
+  const padT = 20;
+  const padB = 34;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const baseP = frontier.baseProfit || 0;
+  const curCutPct = frontier.baseLabor > 0 ? Math.max(0, Math.min(55, (-currentSummary.laborHoursDelta / frontier.baseLabor) * 100)) : 0;
+  const allProfs = [...pts.map((p) => p.profit), baseP, currentSummary.profit];
+  const minP = Math.min(...allProfs) * 0.96;
+  const maxP = Math.max(...allProfs) * 1.04;
+  const spanP = Math.max(1, maxP - minP);
+
+  const xOf = (cutPct) => padL + (Math.min(50, Math.max(0, cutPct)) / 50) * plotW;
+  const yOf = (prof) => padT + plotH - ((prof - minP) / spanP) * plotH;
+
+  const baseY = yOf(baseP);
+  const lineD = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.achievedCutPct).toFixed(1)},${yOf(p.profit).toFixed(1)}`).join(' ');
+  const areaD = `${lineD} L${xOf(pts[pts.length - 1].achievedCutPct).toFixed(1)},${(padT + plotH).toFixed(1)} L${xOf(pts[0].achievedCutPct).toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+
+  const curX = xOf(curCutPct);
+  const curY = yOf(currentSummary.profit);
+
+  const xTicks = [0, 10, 20, 30, 40, 50].map((v) => `
+    <g>
+      <line x1="${xOf(v).toFixed(1)}" y1="${padT}" x2="${xOf(v).toFixed(1)}" y2="${padT + plotH}" stroke="#e2e8f0" stroke-width="1" />
+      <text x="${xOf(v).toFixed(1)}" y="${(h - 10).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#475569">${v === 0 ? '0% cut' : `−${v}% work`}</text>
+    </g>
+  `).join('');
+
+  const dotEls = pts.map((p) => `
+    <circle cx="${xOf(p.achievedCutPct).toFixed(1)}" cy="${yOf(p.profit).toFixed(1)}" r="4" fill="${p.profitDelta >= 0 ? '#15803d' : '#2744b8'}" stroke="#fff" stroke-width="1.5">
+      <title>−${p.achievedCutPct}% work (${p.laborHoursSaved.toLocaleString('en-US')} hrs / ${p.fteSaved} FTE saved) → Profit ${fmtCompactUsd(p.profit)} (${fmtSignedUsd(p.profitDelta, 0)}) · ${p.profitPerHr != null ? fmtUsd(p.profitPerHr, 0) + '/hr' : ''}</title>
+    </circle>
+  `).join('');
+
+  return `
+    <svg class="pl-hist-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Profit versus Labor Hours Saved Pareto frontier chart">
+      ${xTicks}
+      <line x1="${padL}" y1="${baseY.toFixed(1)}" x2="${w - padR}" y2="${baseY.toFixed(1)}" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4" />
+      <text x="${(padL - 6).toFixed(1)}" y="${(baseY + 3).toFixed(1)}" text-anchor="end" font-size="10" font-weight="700" fill="#64748b">${fmtCompactUsd(baseP)}</text>
+      <text x="${(padL - 6).toFixed(1)}" y="${(padT + 8).toFixed(1)}" text-anchor="end" font-size="10" font-weight="700" fill="#15803d">${fmtCompactUsd(maxP)}</text>
+      <path d="${areaD}" fill="#2744b8" opacity="0.08" />
+      <path d="${lineD}" fill="none" stroke="#2744b8" stroke-width="2.5" stroke-linejoin="round" />
+      ${dotEls}
+      <circle cx="${curX.toFixed(1)}" cy="${curY.toFixed(1)}" r="6.5" fill="#d97706" stroke="#fff" stroke-width="2">
+        <title>Your Current Plan: −${curCutPct.toFixed(1)}% work → ${fmtCompactUsd(currentSummary.profit)}</title>
+      </circle>
+      <text x="${Math.min(w - 90, Math.max(padL + 10, curX + 10)).toFixed(1)}" y="${Math.max(padT + 14, curY - 8).toFixed(1)}" font-size="10.5" font-weight="800" fill="#b45309">Current Plan</text>
+      <text x="${(w - padR).toFixed(1)}" y="${(baseY - 5).toFixed(1)}" text-anchor="end" font-size="9.5" font-weight="700" fill="#64748b">Baseline Profit</text>
+    </svg>
+  `;
+}
+
 function buildPlanningAnalysisPaneHtml(activeTab = 'stress') {
   if (!planModel) return '';
   const s = planModel.summary;
@@ -4378,6 +4844,63 @@ function buildPlanningAnalysisPaneHtml(activeTab = 'stress') {
                   <td class="ctr num"><strong>${fmtPct(st.blendedMargin, 1)}</strong><span class="sub-val">${st.marginDeltaPts >= 0 ? '+' : ''}${st.marginDeltaPts.toFixed(1)} pt</span></td>
                   <td class="ctr num">${st.redRevPct.toFixed(1)}%</td>
                   <td class="ctr num">${st.laborHoursDelta <= 0 ? '−' : '+'}${Math.abs(st.laborHoursDelta).toFixed(0)}h</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  } else if (activeTab === 'frontier') {
+    const frontierParams = {
+      allowStop: optState.laborAllowStop,
+      scope: optState.laborScope,
+      elasticity: forecastAssumptions.elasticity,
+      applyToCuts: forecastAssumptions.applyToCuts,
+      maxHikePct: forecastAssumptions.maxHikePct,
+      maxMarginPct: getActiveMaxMargin(),
+      floorMargin: getPlanningFloorMargin(),
+    };
+    const frontier = computeLaborProfitFrontier(planModel.rows, frontierParams);
+    const sweet = findMaxWorkCutKeepingProfit(planModel.rows, frontierParams);
+    const scopeTag = `${optState.laborScope === 'red' ? `Red <${getPlanningFloorMargin()}%, ` : ''}${optState.laborAllowStop ? 'Price + Stop' : 'Price Only'}${getActiveMaxMargin() > 0 ? `, Max ${getActiveMaxMargin()}% Margin` : ''}`;
+    paneHtml = `
+      <div class="pl-modal-callout callout-green">
+        <div>
+          <strong>Work-Less Sweet Spot (${scopeTag}):</strong>
+          You can shave off up to <strong>${sweet.achievedCutPct}% of total labor hours (${Math.round(sweet.laborHoursSaved || 0).toLocaleString('en-US')} hrs / ${(sweet.fteSaved || 0).toFixed(1)} FTE)</strong>
+          while still keeping Gross Profit at or above your current baseline (<strong>${fmtCompactUsd(sweet.profit)}</strong>, <strong>${sweet.profitPerHr != null ? fmtUsd(sweet.profitPerHr, 0) + '/hr' : '—'}</strong>).
+        </div>
+      </div>
+
+      <div class="card-box" style="margin-top:10px;padding:10px 12px">
+        ${buildFrontierSvg(frontier, s)}
+      </div>
+
+      <div class="table-card" style="margin-top:10px">
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Workload Shaved</th>
+                <th class="ctr">Hours Saved (FTE)</th>
+                <th class="ctr">Max Profit</th>
+                <th class="ctr">Profit &Delta;</th>
+                <th class="ctr">Profit / Hr</th>
+                <th class="ctr">Changes</th>
+                <th class="ctr">Apply</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${frontier.points.filter((p) => p.targetCutPct > 0).map((p) => `
+                <tr class="${optState.activeAxis === 'labor' && Math.abs(optState.laborCutPct - p.targetCutPct) <= 2 ? 'row-sim-affected' : ''}">
+                  <td><strong>−${p.targetCutPct}% Labor</strong></td>
+                  <td class="ctr num"><strong>${p.laborHoursSaved.toLocaleString('en-US')} hrs</strong> <span class="muted">(${p.fteSaved.toFixed(1)} FTE)</span></td>
+                  <td class="ctr num"><strong>${fmtCompactUsd(p.profit, p.profit < 0)}</strong></td>
+                  <td class="ctr num"><strong style="color:${p.profitDelta >= 0 ? 'var(--green)' : 'var(--red)'}">${fmtSignedUsd(p.profitDelta, 0)}</strong></td>
+                  <td class="ctr num"><strong>${p.profitPerHr != null ? fmtUsd(p.profitPerHr, 0) + '/hr' : '—'}</strong></td>
+                  <td class="ctr num">${p.changedCount} SKUs${p.stoppedCount > 0 ? ` · ${p.stoppedCount} stopped` : ''}</td>
+                  <td class="ctr"><button type="button" class="btn-xs" data-apply-frontier="${p.targetCutPct}">Apply</button></td>
                 </tr>
               `).join('')}
             </tbody>
@@ -4503,7 +5026,7 @@ function buildPlanningAnalysisPaneHtml(activeTab = 'stress') {
         const scAssump = {
           elasticity: sc.elasticity ?? 0.5,
           applyToCuts: Boolean(sc.applyToCuts),
-          maxHikePct: sc.maxHikePct ?? 20,
+          maxHikePct: sc.maxHikePct ?? 0,
           itemOverrides: sc.itemOverrides || {},
         };
         const scProfits = computeProfitsModel(state.catalog, scModel, state.salesOrders || [], {
@@ -4522,7 +5045,7 @@ function buildPlanningAnalysisPaneHtml(activeTab = 'stress') {
           whatIfPriceDeltas: sc.priceDeltas || {},
           pausedFgIds: sc.pausedFgIds || [],
           simEnabled: true,
-          ceilingMargin: Number(prefs.planningCeilingMargin) || 65,
+          ceilingMargin: getPlanningCeilingMargin(),
         });
         return { id: sc.id, name: sc.name, elasticity: scAssump.elasticity, summary: scPlan.summary, canLoad: true };
       }),
@@ -4593,8 +5116,9 @@ function renderPlanningModal() {
   }
 
   bodyEl.innerHTML = `
-    <div class="filter-pills" style="margin-bottom:14px">
+    <div class="filter-pills pl-modal-tabs">
       <button type="button" class="fpill ${planningModalTab === 'stress' ? 'active' : ''}" data-plmodal-tab="stress">Elasticity Stress Test</button>
+      <button type="button" class="fpill ${planningModalTab === 'frontier' ? 'active' : ''}" data-plmodal-tab="frontier">Profit vs. Work Curve</button>
       <button type="button" class="fpill ${planningModalTab === 'spread' ? 'active' : ''}" data-plmodal-tab="spread">Margin Spread &amp; Leveling</button>
       <button type="button" class="fpill ${planningModalTab === 'customers' ? 'active' : ''}" data-plmodal-tab="customers">Customer Impact (${planModel.customerImpacts.length})</button>
       <button type="button" class="fpill ${planningModalTab === 'compare' ? 'active' : ''}" data-plmodal-tab="compare">Compare Plans (${savedList.length + 1})</button>
@@ -6313,7 +6837,7 @@ function bindEvents() {
       if (sb && sb.simCost > 0 && Number.isFinite(step)) {
         const curM = sb.simPrimaryMargin != null ? sb.simPrimaryMargin : 30;
         const nextM = Math.max(1, Math.min(95, roundTo(curM + step, 1)));
-        const targetPrice = roundTo(priceForMargin(sb.simCost, nextM), 2);
+        const targetPrice = minPriceForMargin(sb.simCost, nextM);
         setGlobalPriceDelta(openDrawerFgId, targetPrice - sb.basePrimaryPrice);
       }
       return;
@@ -6325,7 +6849,7 @@ function bindEvents() {
       const pct = Number(mChip.dataset.drawerTargetMargin);
       const sb = getCurrentDrawerSandbox();
       if (sb && sb.simCost > 0 && Number.isFinite(pct)) {
-        const targetPrice = roundTo(priceForMargin(sb.simCost, pct), 2);
+        const targetPrice = minPriceForMargin(sb.simCost, pct);
         setGlobalPriceDelta(openDrawerFgId, targetPrice - sb.basePrimaryPrice);
       }
       return;
@@ -6424,7 +6948,7 @@ function bindEvents() {
       const val = Number(e.target.value);
       if (sb && sb.simCost > 0 && Number.isFinite(val)) {
         const clamped = Math.max(0, Math.min(95, val));
-        const targetPrice = roundTo(priceForMargin(sb.simCost, clamped), 2);
+        const targetPrice = minPriceForMargin(sb.simCost, clamped);
         setGlobalPriceDelta(openDrawerFgId, targetPrice - sb.basePrimaryPrice);
       }
       return;
@@ -6818,6 +7342,8 @@ function bindEvents() {
   // Forecasting & Planning tab events
   const planningPanel = document.getElementById('panel-planning');
   planningPanel?.addEventListener('click', (e) => {
+    // Let ? help badges open their plain-English explainer without triggering the parent card/button/sort
+    if (e.target.closest('.help-dot')) return;
     // Account pills
     const acctBtn = e.target.closest('button[data-placct]');
     if (acctBtn) {
@@ -6872,14 +7398,87 @@ function bindEvents() {
     const eBtn = e.target.closest('button[data-pl-elasticity]');
     if (eBtn) {
       forecastAssumptions.elasticity = Number(eBtn.dataset.plElasticity) || 0;
-      recompute();
-      renderAll();
+      if (optState.activeAxis || activePlaybookId || customRules.some((r) => r.applied && r.enabled)) {
+        recomputePlanningLayers();
+      } else {
+        recompute();
+        renderAll();
+      }
+      return;
+    }
+    if (e.target.id === 'btnToggleMaxMargin') {
+      prefs.planningMaxMarginEnabled = prefs.planningMaxMarginEnabled === false;
+      saveLocalPrefs(prefs);
+      if (optState.activeAxis || activePlaybookId || customRules.some((r) => r.applied && r.enabled)) {
+        recomputePlanningLayers();
+      } else {
+        recompute();
+        renderAll();
+      }
       return;
     }
     if (e.target.id === 'btnToggleApplyToCuts') {
       forecastAssumptions.applyToCuts = !forecastAssumptions.applyToCuts;
-      recompute();
-      renderAll();
+      if (optState.activeAxis || activePlaybookId || customRules.some((r) => r.applied && r.enabled)) {
+        recomputePlanningLayers();
+      } else {
+        recompute();
+        renderAll();
+      }
+      return;
+    }
+    // Optimization Workbench toggles & Sweet Spot button
+    if (e.target.id === 'btnOptLaborScope') {
+      optState.laborScope = optState.laborScope === 'red' ? 'all' : 'red';
+      if (optState.activeAxis === 'labor' && optState.laborCutPct > 0) runOptimizationAxis('labor');
+      else renderPlanningStudio();
+      return;
+    }
+    if (e.target.id === 'btnOptLaborStop') {
+      optState.laborAllowStop = !optState.laborAllowStop;
+      if (optState.activeAxis === 'labor' && optState.laborCutPct > 0) runOptimizationAxis('labor');
+      else renderPlanningStudio();
+      return;
+    }
+    if (e.target.id === 'btnOptLaborSweet') {
+      if (!planModel?.rows) return;
+      const sweet = findMaxWorkCutKeepingProfit(planModel.rows, {
+        allowStop: optState.laborAllowStop,
+        scope: optState.laborScope,
+        elasticity: forecastAssumptions.elasticity,
+        applyToCuts: forecastAssumptions.applyToCuts,
+        maxHikePct: forecastAssumptions.maxHikePct,
+        maxMarginPct: getActiveMaxMargin(),
+        floorMargin: getPlanningFloorMargin(),
+      });
+      const clampedPct = Math.min(50, Math.round(sweet.targetCutPct || 0));
+      optState.laborCutPct = clampedPct;
+      if (clampedPct <= 0) {
+        toast('Turn on "Can Stop" or set Assume That > 0% to shave labor hours.', 'amber');
+        return;
+      }
+      runOptimizationAxis('labor');
+      const hrs = Math.max(0, Math.round(-(planModel?.summary?.laborHoursDelta || 0)));
+      const hitMax = Math.round(sweet.targetCutPct || 0) > 50;
+      toast(`Sweet Spot: −${clampedPct}% work (${hrs.toLocaleString('en-US')} hrs saved)${hitMax ? ' — set a Max Hike cap for tighter price limits' : ' while keeping ≥100% profit!'}`, 'green');
+      return;
+    }
+    if (e.target.id === 'btnOptProfitScope') {
+      optState.profitScope = optState.profitScope === 'all' ? 'red' : 'all';
+      if (optState.activeAxis === 'profit' && optState.profitAggPct > 0) runOptimizationAxis('profit');
+      else renderPlanningStudio();
+      return;
+    }
+    if (e.target.id === 'btnOptMenuRank') {
+      optState.menuRankBy = optState.menuRankBy === 'profit_per_hr' ? 'profit' : 'profit_per_hr';
+      if (optState.activeAxis === 'menu' && optState.menuCutPct > 0) runOptimizationAxis('menu');
+      else renderPlanningStudio();
+      return;
+    }
+    if (e.target.id === 'btnOptLevelProtect') {
+      optState.levelProtectProfit = !optState.levelProtectProfit;
+      if (optState.activeAxis === 'level' && optState.levelPct > 0) runOptimizationAxis('level');
+      else renderPlanningStudio();
       return;
     }
     // Studio phase/mode switcher
@@ -6917,10 +7516,10 @@ function bindEvents() {
         customRules.push(makeDraftCustomRule(getPlanningFloorMargin()));
       }
       excludedRuleFgIds.clear();
-      activePlaybookId = '';
-      activePlaybookLabel = '';
       recomputePlanningLayers();
-      toast(`Applied Rule (${rule.matchedCount || 0} ${rule.matchedCount === 1 ? 'SKU' : 'SKUs'}) — ready to stack another!`, 'green');
+      const capPct = Number(forecastAssumptions.maxHikePct) || 0;
+      const cappedCnt = capPct > 0 ? (planModel?.rows || []).filter((r) => r.isCapped).length : 0;
+      toast(`Applied Rule (${rule.matchedCount || 0} ${rule.matchedCount === 1 ? 'SKU' : 'SKUs'}${cappedCnt > 0 ? ` · ${cappedCnt} capped at +${capPct}%` : ''}) — ready to stack another!`, 'green');
       return;
     }
     const togRuleBtn = e.target.closest('button[data-rule-toggle]');
@@ -7069,6 +7668,27 @@ function bindEvents() {
   });
 
   planningPanel?.addEventListener('input', (e) => {
+    // Live smooth Optimization Sliders (60fps in-place updates without recreating slider DOM)
+    if (e.target.id === 'optLaborSlider') {
+      optState.laborCutPct = Number(e.target.value) || 0;
+      runOptimizationAxis('labor', { liveDrag: true });
+      return;
+    }
+    if (e.target.id === 'optProfitSlider') {
+      optState.profitAggPct = Number(e.target.value) || 0;
+      runOptimizationAxis('profit', { liveDrag: true });
+      return;
+    }
+    if (e.target.id === 'optMenuSlider') {
+      optState.menuCutPct = Number(e.target.value) || 0;
+      runOptimizationAxis('menu', { liveDrag: true });
+      return;
+    }
+    if (e.target.id === 'optLevelSlider') {
+      optState.levelPct = Number(e.target.value) || 0;
+      runOptimizationAxis('level', { liveDrag: true });
+      return;
+    }
     // Live smooth Elasticity slider dragging (updates KPIs & table in-place without recreating slider DOM!)
     if (e.target.id === 'plElasticitySlider') {
       const v = roundTo(Number(e.target.value) || 0, 1);
@@ -7104,9 +7724,18 @@ function bindEvents() {
   });
 
   planningPanel?.addEventListener('change', (e) => {
-    if (e.target.id === 'plElasticitySlider') {
+    if (e.target.id === 'optLaborSlider' || e.target.id === 'optProfitSlider' || e.target.id === 'optMenuSlider' || e.target.id === 'optLevelSlider') {
       renderPlanningStudio();
       syncViewportHeights();
+      return;
+    }
+    if (e.target.id === 'plElasticitySlider') {
+      if (optState.activeAxis || activePlaybookId || customRules.some((r) => r.applied && r.enabled)) {
+        recomputePlanningLayers();
+      } else {
+        renderPlanningStudio();
+        syncViewportHeights();
+      }
       return;
     }
     if (e.target.id === 'plFloorMarginInput') {
@@ -7121,7 +7750,7 @@ function bindEvents() {
           if (r.action === 'floor_margin' && Number(r.value) === prevFloor) r.value = v;
         }
       }
-      if (customRules.some((r) => r.applied && r.enabled)) {
+      if (optState.activeAxis || activePlaybookId || customRules.some((r) => r.applied && r.enabled)) {
         recomputePlanningLayers();
       } else {
         recompute();
@@ -7131,7 +7760,7 @@ function bindEvents() {
     }
     if (e.target.id === 'plMaxHikeSelect') {
       forecastAssumptions.maxHikePct = Number(e.target.value) || 0;
-      if (customRules.some((r) => r.applied && r.enabled)) {
+      if (optState.activeAxis || activePlaybookId || customRules.some((r) => r.applied && r.enabled)) {
         recomputePlanningLayers();
       } else {
         recompute();
@@ -7140,11 +7769,15 @@ function bindEvents() {
       return;
     }
     if (e.target.id === 'plCeilingInput') {
-      const v = Math.max(40, Math.min(90, Number(e.target.value) || 65));
-      prefs.planningCeilingMargin = v;
+      const v = Math.max(20, Math.min(90, Number(e.target.value) || 45));
+      prefs.planningMaxMargin = v;
       saveLocalPrefs(prefs);
-      recompute();
-      renderAll();
+      if (optState.activeAxis || activePlaybookId || customRules.some((r) => r.applied && r.enabled)) {
+        recomputePlanningLayers();
+      } else {
+        recompute();
+        renderAll();
+      }
       return;
     }
     // Stackable Custom Rule field edits (live re-evaluate if already applied!)
@@ -7220,12 +7853,26 @@ function bindEvents() {
     }
   });
 
+  planningPanel?.addEventListener('focusin', (e) => {
+    if (e.target.id === 'plFloorMarginInput' || e.target.id === 'plCeilingInput') {
+      e.target.select();
+    }
+  });
+
   planningPanel?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && e.target.closest('input[data-pl-price]')) {
+    if (e.key === 'Enter' && (e.target.closest('input[data-pl-price]') || e.target.id === 'plFloorMarginInput' || e.target.id === 'plCeilingInput')) {
       e.preventDefault();
       e.target.blur();
     }
   });
+
+  // Prevent accidental mouse-wheel / trackpad scroll from silently spinning focused number inputs (e.g. Max Margin 45 -> 90)
+  document.addEventListener('wheel', (e) => {
+    const ae = document.activeElement;
+    if (ae && ae.tagName === 'INPUT' && ae.type === 'number' && (e.target === ae || ae.contains(e.target))) {
+      ae.blur();
+    }
+  }, { passive: true });
 
   // Forecasting & Planning Deep-Dive Modal events
   const planningModal = document.getElementById('planningModal');
@@ -7250,6 +7897,16 @@ function bindEvents() {
     if (loadSc) {
       loadSavedScenario(loadSc.dataset.loadScenario);
       planningModal.hidden = true;
+      return;
+    }
+    const applyFront = e.target.closest('button[data-apply-frontier]');
+    if (applyFront) {
+      optState.laborCutPct = Number(applyFront.dataset.applyFrontier) || 0;
+      prefs.planningStudioTab = 'optimize';
+      saveLocalPrefs(prefs);
+      runOptimizationAxis('labor');
+      planningModal.hidden = true;
+      toast(`Applied Pareto point: −${optState.laborCutPct}% labor hours!`, 'green');
     }
   });
 

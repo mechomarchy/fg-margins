@@ -9,20 +9,20 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="The Calculator" />
-  <link rel="manifest" href="./manifest.json?v=10" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=10" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=10" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=10" />
+  <link rel="manifest" href="./manifest.json?v=11" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=11" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=11" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=11" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=10" />
+  <link rel="stylesheet" href="./styles.css?v=11" />
 </head>
 <body>
   <div class="app-shell">
     <!-- Unified Sticky Top Navigation Bar -->
-    <header class="topbar">
-      <div class="topbar-left">
+    <header class="topbar" id="appTopbar">
+      <div class="topbar-brand">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">%</span>
           <div class="brand-text">
@@ -30,7 +30,9 @@
             <span class="brand-sub" id="snapshotMeta">Loading snapshot…</span>
           </div>
         </div>
+      </div>
 
+      <div class="topbar-center">
         <nav class="nav-tabs" id="navTabs" role="tablist" aria-label="Workbench views">
           <button type="button" class="nav-tab active" data-tab="margins" role="tab" aria-selected="true">
             Margins
@@ -656,6 +658,6 @@
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=10"></script>
+  <script type="module" src="./app.js?v=11"></script>
 </body>
 </html>
