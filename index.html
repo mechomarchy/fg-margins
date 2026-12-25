@@ -9,14 +9,14 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="The Calculator" />
-  <link rel="manifest" href="./manifest.json?v=11" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=11" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=11" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=11" />
+  <link rel="manifest" href="./manifest.json?v=12" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=12" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=12" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=12" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=11" />
+  <link rel="stylesheet" href="./styles.css?v=12" />
 </head>
 <body>
   <div class="app-shell">
@@ -610,21 +610,25 @@
   </div>
 
   <!-- ====================================================================
-       MODAL: FORECASTING & PLANNING DEEP-DIVE (STRESS TEST, SPREAD, CUSTOMERS, COMPARE)
+       MODAL: FORECASTING & PLANNING INTERACTIVE TEST LAB
        ==================================================================== -->
   <div class="modal-backdrop" id="planningModal" hidden>
     <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="planningModalTitle">
       <div class="modal-header">
         <div>
-          <h2 id="planningModalTitle">Forecasting &amp; Planning Analysis</h2>
+          <h2 id="planningModalTitle">Forecasting &amp; Planning Test Lab</h2>
           <p class="muted" id="planningModalSub"></p>
         </div>
-        <button type="button" class="icon-close" data-close-modal="planningModal">&times;</button>
+        <div class="pl-modal-head-actions">
+          <button type="button" class="sim-toggle-btn on" id="btnModalSimToggle" data-toggle-sim="1" hidden title="Toggle simulation ON/OFF to compare against baseline without resetting">Sim: ON</button>
+          <button type="button" class="btn-danger-soft topbar-sim-reset" id="btnModalSimReset" hidden title="Reset all simulations back to baseline">Reset</button>
+          <button type="button" class="icon-close" data-close-modal="planningModal" aria-label="Close test lab">&times;</button>
+        </div>
       </div>
       <div class="modal-body" id="planningModalBody"></div>
       <div class="modal-footer">
-        <span class="muted" id="planningModalFootNote" style="font-size:11.5px;font-weight:600">Read-only projection — live Wherefour prices are never altered</span>
-        <button type="button" class="btn-primary" data-close-modal="planningModal">Close</button>
+        <span class="muted" id="planningModalFootNote" style="font-size:11.5px;font-weight:600">Interactive sandbox &mdash; live Wherefour prices &amp; costs are never altered</span>
+        <button type="button" class="btn-primary" data-close-modal="planningModal">Done</button>
       </div>
     </div>
   </div>
@@ -658,6 +662,6 @@
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=11"></script>
+  <script type="module" src="./app.js?v=12"></script>
 </body>
 </html>

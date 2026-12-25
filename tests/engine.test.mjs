@@ -9,6 +9,7 @@ import {
   resolveFgForAccount,
   priceForMargin,
   minPriceForMargin,
+  minPriceForProfitPerHr,
   marginPct,
   DEFAULT_FORECAST_ASSUMPTIONS,
   mergeSalesOrders,
@@ -20,13 +21,18 @@ import {
   computeOptimalPriceForItem,
   computeForecastPlan,
   generatePricePlaybook,
+  doesPlanRowMatchAccount,
   applyCustomPlanningRule,
+  previewCustomPlanningRule,
   applyCustomRulesStack,
   optimizeLaborVsProfit,
   findMaxWorkCutKeepingProfit,
   optimizeProfitAggressiveness,
   optimizeMenuPruning,
   optimizeFairLeveling,
+  optimizeMarginFloorDial,
+  solveStrategyDial,
+  solveGoalSeekPlan,
   computeLaborProfitFrontier,
   LABOR_BAKERY_ID,
   LABOR_PACKAGING_ID,
@@ -928,5 +934,105 @@ const emptyProfits = computeProfitsModel(planCat, planMod, [], { period: '12m' }
 const previewPlan = computeForecastPlan(planCat, planMod, emptyProfits, {});
 assert.equal(previewPlan.isCatalogPreview, true);
 assert.equal(previewPlan.rows.length, 4, 'Catalog preview mode must include all active priced FGs');
+
+// L. New v12 Workbench Capabilities: Profit/Hr Floor Rule, Account-Scoped Rules, Top-N Drags, Live Rule Preview,
+//    Unified 3-Mode Strategy Dial (Margin | Profit | Fairness), and Goal-Seek Solver
+assert.equal(minPriceForProfitPerHr(8.9, 0, 35), null, 'Zero-labor SKU must return null for $/hr floor');
+const pphPrice = minPriceForProfitPerHr(8.9, 0.133333, 35);
+assert.ok(((pphPrice - 8.9) / 0.133333) + 1e-9 >= 35, 'minPriceForProfitPerHr must guarantee >= target $/hr');
+
+// Rule: FOR profit_hr_below $35/hr -> Raise to $35/hr (uncapped)
+const pphRuleRes = applyCustomPlanningRule(
+  { target: 'profit_hr_below', targetValue: 35, action: 'floor_profit_hr', value: 35 },
+  basePlan.rows,
+  {},
+  {},
+  { maxHikePct: 0, maxMarginPct: 0 }
+);
+const pphAfterPlan = computeForecastPlan(planCat, planMod, baseProfits, {
+  whatIfPriceDeltas: pphRuleRes.priceDeltas,
+  assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS, maxMarginPct: 0 },
+});
+for (const r of pphAfterPlan.rows) {
+  if (r.baseLaborHours > 0) {
+    assert.ok((r.simProfitPerLaborHr || 0) >= 34.99, `SKU #${r.fgId} must reach >= $35/hr after floor_profit_hr rule (got ${r.simProfitPerLaborHr})`);
+  }
+}
+
+// Account-scoped rule & Top-N Drags targeting
+const multiAcctOrders = [
+  ...planOrders,
+  { id: 2009, no: 'SO2009', dt: '2026-12-05', st: 'complete', cid: 888, cn: 'Sysco', lines: [{ i: 301, q: 50, p: 5.25 }] },
+];
+const maProfits = computeProfitsModel(planCat, planMod, multiAcctOrders, { period: '12m', nowDate: '2026-12-21T12:00:00Z' });
+const maPlan = computeForecastPlan(planCat, planMod, maProfits, { assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS } });
+assert.equal(doesPlanRowMatchAccount(maPlan.rows.find((r) => r.fgId === 301), 'sysco'), true);
+assert.equal(doesPlanRowMatchAccount(maPlan.rows.find((r) => r.fgId === 302), 'sysco'), false);
+
+const syscoScopedRule = applyCustomPlanningRule(
+  { accountScope: 'sysco', target: 'margin_below', targetValue: 40, action: 'floor_margin', value: 40 },
+  maPlan.rows,
+  {},
+  {},
+  { maxHikePct: 0, maxMarginPct: 45 }
+);
+assert.ok(syscoScopedRule.priceDeltas[301] > 0, 'Sysco-scoped rule must lift Sysco under-floor SKU #301');
+assert.equal(syscoScopedRule.priceDeltas[302], undefined, 'Sysco-scoped rule must NOT touch US-Foods-only SKU #302');
+
+const top1DragRule = applyCustomPlanningRule(
+  { target: 'top_drags', targetValue: 1, action: 'floor_margin', value: 40 },
+  basePlan.rows,
+  {},
+  {},
+  { floorMargin: 40, maxHikePct: 0, maxMarginPct: 45 }
+);
+assert.equal(top1DragRule.touched, 1, 'top_drags=1 must touch strictly the single highest-priority drag');
+assert.ok(top1DragRule.priceDeltas[302] > 0, 'Money-losing SKU #302 must rank #1 drag');
+
+const draftPreview = previewCustomPlanningRule(
+  { target: 'margin_below', targetValue: 40, action: 'floor_margin', value: 40 },
+  basePlan.rows,
+  {},
+  {},
+  { floorMargin: 40, elasticity: 0.5, maxMarginPct: 45 }
+);
+assert.equal(draftPreview.matchedCount, 2, 'Live rule preview must count matching under-40% SKUs');
+assert.ok(draftPreview.estProfitDelta > 100, 'Live rule preview must project positive profit gain');
+
+// Unified 3-mode Strategy Dial (Margin | Profit | Fairness)
+const dialMargin100 = solveStrategyDial(basePlan.rows, { mode: 'margin', dialPct: 100, floorMargin: 40, maxMarginPct: 45, maxHikePct: 0 });
+const dialMarginPlan = computeForecastPlan(planCat, planMod, baseProfits, {
+  floorMargin: 40,
+  whatIfPriceDeltas: dialMargin100.priceDeltas,
+  assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS },
+});
+assert.equal(dialMarginPlan.summary.redSkus, 0, 'Margin Dial at 100% must lift every red SKU to >= 40% floor');
+assert.equal(dialMargin100.priceDeltas[300], undefined, 'Margin Dial must leave >40% SKUs untouched');
+
+const dialProfit50 = solveStrategyDial(basePlan.rows, { mode: 'profit', dialPct: 50, floorMargin: 40, maxMarginPct: 45, elasticity: 0.5 });
+assert.ok(dialProfit50.changedCount > 0);
+assert.equal(dialProfit50.priceDeltas[303], undefined, 'Profit Dial must never raise >45% items');
+
+// Inverted ceiling safety: even if ceilingMargin (40) < floorMargin (45), Fairness Dial clamps ceiling >= floor!
+const dialFairInverted = solveStrategyDial(basePlan.rows, { mode: 'fairness', dialPct: 100, floorMargin: 45, ceilingMargin: 40, protectProfit: true, elasticity: 0.5 });
+assert.ok(dialFairInverted.label.includes('45%–45%'), 'Fairness Dial must clamp ceiling >= floor so range never inverts');
+
+// Goal-Seek Solver: offset an ingredient cost hike back to >= original baseline profit
+const shockModel = computeModel(planCat, { whatIfCosts: { 101: 4.0, [LABOR_BAKERY_ID]: 27.0 } });
+const shockProfits = computeProfitsModel(planCat, shockModel, planOrders, { period: '12m', nowDate: '2026-12-21T12:00:00Z' });
+const shockBasePlan = computeForecastPlan(planCat, shockModel, shockProfits, {
+  whatIfCosts: { 101: 4.0, [LABOR_BAKERY_ID]: 27.0 },
+  assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS },
+});
+assert.ok(shockBasePlan.summary.profit < basePlan.summary.baseProfit, 'Cost shock must reduce profit before goal-seek');
+const goalRestore = solveGoalSeekPlan(shockBasePlan.rows, {
+  goalType: 'profit',
+  targetValue: basePlan.summary.baseProfit,
+  floorMargin: 40,
+  maxMarginPct: 55,
+  elasticity: 0.5,
+});
+assert.equal(goalRestore.achievable, true, 'Goal-Seek must solve a gentle price plan that offsets the cost shock');
+assert.ok(goalRestore.achievedProfit >= basePlan.summary.baseProfit - 0.5, 'Goal-Seek achievedProfit must meet target');
 
 console.log('ALL SYNTHETIC ENGINE UNIT TESTS PASSED 100%!');

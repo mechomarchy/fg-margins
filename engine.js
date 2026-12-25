@@ -180,6 +180,23 @@ export function minPriceForMargin(cost, targetMarginPct) {
 }
 
 /**
+ * Penny-exact minimum selling price that guarantees `((price - cost) / laborHrsPerCase) >= targetProfitPerHr`.
+ * Returns null when `laborHrsPerCase <= 0` or inputs are non-finite.
+ */
+export function minPriceForProfitPerHr(cost, laborHrsPerCase, targetProfitPerHr) {
+  const c = Number(cost);
+  const h = Number(laborHrsPerCase);
+  const t = Number(targetProfitPerHr);
+  if (!Number.isFinite(c) || c < 0 || !Number.isFinite(h) || h <= 1e-9 || !Number.isFinite(t) || t < 0) {
+    return null;
+  }
+  const p = roundTo(c + t * h, 2);
+  if (p == null) return null;
+  const pph = (p - c) / h;
+  return pph + 1e-9 < t ? roundTo(p + 0.01, 2) : p;
+}
+
+/**
  * Penny-exact maximum selling price whose margin stays <= maxMarginPct.
  */
 export function maxPriceForMargin(cost, maxMarginPct) {
@@ -3336,7 +3353,7 @@ export function computeForecastPlan(catalog, model, profitsModel, options = {}) 
       const pDelta = useCurrentSim ? (Number(activePriceDeltas[item.fgId]) || 0) : 0;
       const sPrice = Math.abs(pDelta) >= 0.0001 ? Math.max(0, bPrice + pDelta) : bPrice;
       const ov = useCurrentSim && !ignoreOverrides ? (activeItemOverrides[item.fgId] || null) : null;
-      const manualCases = useCurrentSim && !pausedSet.has(item.fgId) && whatIfProductSims[item.fgId]?.simCases != null
+      const manualCases = simEnabled && useCurrentSim && !pausedSet.has(item.fgId) && whatIfProductSims[item.fgId]?.simCases != null
         ? Math.max(0, Number(whatIfProductSims[item.fgId].simCases))
         : null;
 
@@ -4118,7 +4135,36 @@ export function generatePricePlaybook(playbookId, planRows, params = {}) {
 }
 
 /**
- * Apply a user-built Custom Rule ("Target -> Action -> Value") layered cleanly
+ * Check whether a forecast planning row belongs to a targeted customer account.
+ */
+export function doesPlanRowMatchAccount(row, accountScope, params = {}) {
+  if (!accountScope || accountScope === 'all') return true;
+  if (!row) return false;
+  if (Array.isArray(row.accountBreakdown) && row.accountBreakdown.length > 0) {
+    return row.accountBreakdown.some(
+      (ab) => ab.accountId === accountScope && ((ab.baseCases ?? ab.cases ?? 0) > 0 || (ab.baseRevenue ?? ab.revenue ?? 0) > 0)
+    );
+  }
+  const catList = params.accountCatalogs?.[accountScope];
+  if (Array.isArray(catList) && catList.length > 0) {
+    return catList.includes(row.fgId);
+  }
+  if (Array.isArray(row.fg?.customAccounts) && row.fg.customAccounts.some((ca) => ca.accountId === accountScope)) {
+    return true;
+  }
+  const defId = params.defaultAccountId || DEFAULT_ACCOUNT_ID;
+  return accountScope === defId;
+}
+
+function resolveRowLaborHrsPerCase(r) {
+  if (!r) return 0;
+  if (r.simLaborHours > 0 && r.simCases > 0) return r.simLaborHours / r.simCases;
+  if (r.baseLaborHours > 0 && r.baseCases > 0) return r.baseLaborHours / r.baseCases;
+  return Number(r.fg?.totalLaborHrs) || 0;
+}
+
+/**
+ * Apply a user-built Custom Rule ("Account Scope -> Target -> Action -> Value") layered cleanly
  * onto current price deltas and item overrides.
  */
 export function applyCustomPlanningRule(rule, planRows, currentPriceDeltas = {}, currentItemOverrides = {}, params = {}) {
@@ -4129,6 +4175,7 @@ export function applyCustomPlanningRule(rule, planRows, currentPriceDeltas = {},
   const maxHikePct = params.maxHikePct != null && Number(params.maxHikePct) > 0 ? Number(params.maxHikePct) : 0;
   const maxMarginPct = params.maxMarginPct != null && Number(params.maxMarginPct) > 0 && Number(params.maxMarginPct) < 95 ? Number(params.maxMarginPct) : 0;
   const selectedIds = new Set((rule.selectedIds || params.selectedIds || []).map(Number));
+  const accountScope = rule.accountScope || 'all';
 
   const priceDeltas = { ...currentPriceDeltas };
   const itemOverrides = structuredClone(currentItemOverrides || {});
@@ -4143,13 +4190,18 @@ export function applyCustomPlanningRule(rule, planRows, currentPriceDeltas = {},
     const curMargin = marginPct(curPrice, r.simCost);
     const curDropped = itemOverrides[r.fgId]?.mode === 'drop';
     const curUnitProf = curPrice - r.simCost;
-    const labPerCase = r.baseCases > 0 ? r.baseLaborHours / r.baseCases : 0;
-    const curProfitPerHr = labPerCase > 0 ? curUnitProf / labPerCase : r.baseProfitPerLaborHr;
-    return { curPrice, curMargin, curDropped, curUnitProf, curProfitPerHr };
+    const labPerCase = resolveRowLaborHrsPerCase(r);
+    const curProfitPerHr = labPerCase > 1e-9 ? curUnitProf / labPerCase : r.baseProfitPerLaborHr;
+    return { curPrice, curMargin, curDropped, curUnitProf, curProfitPerHr, labPerCase };
   };
 
   const allowDropped = rule.target === 'selected' || rule.action === 'reset';
-  const eligible = allowDropped ? rows : rows.filter((r) => itemOverrides[r.fgId]?.mode !== 'drop');
+  const accountFiltered = accountScope !== 'all'
+    ? rows.filter((r) => doesPlanRowMatchAccount(r, accountScope, params))
+    : rows;
+  const eligible = allowDropped
+    ? accountFiltered
+    : accountFiltered.filter((r) => itemOverrides[r.fgId]?.mode !== 'drop');
 
   let targets = [];
   switch (rule.target) {
@@ -4184,6 +4236,17 @@ export function applyCustomPlanningRule(rule, planRows, currentPriceDeltas = {},
         const st = getRunningState(r);
         return st.curUnitProf < 0 || (st.curProfitPerHr != null && st.curProfitPerHr < thresh);
       });
+      break;
+    }
+    case 'top_drags': {
+      const limit = Math.max(1, Math.min(200, Math.round(Number.isFinite(tVal) && tVal > 0 ? tVal : 5)));
+      targets = eligible
+        .filter((r) => {
+          const st = getRunningState(r);
+          return st.curUnitProf < -0.005 || (st.curMargin != null && st.curMargin < redTh);
+        })
+        .sort((a, b) => (b.priorityScore || 0) - (a.priorityScore || 0))
+        .slice(0, limit);
       break;
     }
     // Legacy targets kept for backward compatibility with saved plans & tests
@@ -4257,7 +4320,7 @@ export function applyCustomPlanningRule(rule, planRows, currentPriceDeltas = {},
       if (!Object.keys(itemOverrides[r.fgId]).length) delete itemOverrides[r.fgId];
     }
 
-    const { curPrice } = getRunningState(r);
+    const { curPrice, labPerCase } = getRunningState(r);
     let nextPrice = curPrice;
     let isUpwardRule = false;
     if (rule.action === 'pct_up' && Number.isFinite(val)) {
@@ -4278,6 +4341,11 @@ export function applyCustomPlanningRule(rule, planRows, currentPriceDeltas = {},
       isUpwardRule = val > 0;
     } else if (rule.action === 'floor_margin' && Number.isFinite(val) && val > 0 && val < 95) {
       const floorP = minPriceForMargin(r.simCost, val);
+      if (!floorP || floorP <= curPrice) continue;
+      nextPrice = floorP;
+      isUpwardRule = true;
+    } else if (rule.action === 'floor_profit_hr' && Number.isFinite(val) && val >= 0) {
+      const floorP = minPriceForProfitPerHr(r.simCost, labPerCase, val);
       if (!floorP || floorP <= curPrice) continue;
       nextPrice = floorP;
       isUpwardRule = true;
@@ -4311,6 +4379,15 @@ export function applyCustomPlanningRule(rule, planRows, currentPriceDeltas = {},
     if ((rule.action === 'floor_margin' && floorUncapped) || rule.action === 'target_margin') {
       const m = marginPct(r.basePrice + delta, r.simCost);
       if (m != null && m < val) delta = roundTo(delta + 0.01, 2);
+    } else if (rule.action === 'floor_profit_hr' && labPerCase > 1e-9) {
+      const pph = (r.basePrice + delta - r.simCost) / labPerCase;
+      if (pph + 1e-6 < val) {
+        const bumped = roundTo(delta + 0.01, 2);
+        const bumpedM = marginPct(r.basePrice + bumped, r.simCost);
+        if (maxHikePct === 0 && (effectiveMaxMargin === 0 || bumpedM == null || bumpedM <= effectiveMaxMargin)) {
+          delta = bumped;
+        }
+      }
     } else if (rule.action === 'cap_margin') {
       const m = marginPct(r.basePrice + delta, r.simCost);
       if (m != null && m > val && r.basePrice + delta - 0.01 > r.simCost) delta = roundTo(delta - 0.01, 2);
@@ -4324,6 +4401,57 @@ export function applyCustomPlanningRule(rule, planRows, currentPriceDeltas = {},
   }
 
   return { priceDeltas, itemOverrides, touched };
+}
+
+/**
+ * Preview a draft rule's matched SKU count and incremental profit/revenue effect
+ * on top of the current active plan state without mutating state.
+ */
+export function previewCustomPlanningRule(rule, planRows = [], currentPriceDeltas = {}, currentItemOverrides = {}, params = {}) {
+  const rows = Array.isArray(planRows) ? planRows : [];
+  if (!rule || !rows.length) {
+    return { matchedCount: 0, changedCount: 0, estProfitDelta: 0, estRevenueDelta: 0 };
+  }
+  const elasticity = Math.max(0, Number(params.elasticity ?? DEFAULT_FORECAST_ASSUMPTIONS.elasticity) || 0);
+  const applyToCuts = Boolean(params.applyToCuts);
+
+  const evalTotals = (deltas, overrides) => {
+    let rev = 0;
+    let prof = 0;
+    for (const r of rows) {
+      const bCases = r.baseCases || 0;
+      const bPrice = r.basePrice || 0;
+      const cost = r.simCost ?? r.baseCost ?? 0;
+      if (bCases <= 0) continue;
+      const d = Number(deltas[r.fgId]) || 0;
+      const p = Math.abs(d) >= 0.0001 ? Math.max(0, bPrice + d) : bPrice;
+      const ov = overrides[r.fgId] || null;
+      const proj = projectElasticityVolume(bCases, bPrice, p, elasticity, { applyToCuts, override: ov });
+      const q = proj.projectedCases;
+      rev += q * p;
+      prof += q * (p - cost);
+    }
+    return { rev, prof };
+  };
+
+  const before = evalTotals(currentPriceDeltas, currentItemOverrides);
+  const res = applyCustomPlanningRule(rule, rows, currentPriceDeltas, currentItemOverrides, params);
+  const after = evalTotals(res.priceDeltas, res.itemOverrides);
+  let changedCount = 0;
+  for (const r of rows) {
+    const prevD = Number(currentPriceDeltas[r.fgId]) || 0;
+    const nextD = Number(res.priceDeltas[r.fgId]) || 0;
+    const prevDrop = currentItemOverrides[r.fgId]?.mode === 'drop';
+    const nextDrop = res.itemOverrides[r.fgId]?.mode === 'drop';
+    if (Math.abs(nextD - prevD) >= 0.005 || prevDrop !== nextDrop) changedCount++;
+  }
+
+  return {
+    matchedCount: res.touched,
+    changedCount,
+    estProfitDelta: roundTo(after.prof - before.prof, 2),
+    estRevenueDelta: roundTo(after.rev - before.rev, 2),
+  };
 }
 
 /**
@@ -4754,7 +4882,8 @@ export function optimizeFairLeveling(planRows, params = {}) {
   const rows = Array.isArray(planRows) ? planRows : [];
   const levelPct = Math.max(0, Math.min(100, Number(params.levelPct) || 0));
   const floorMargin = params.floorMargin != null && Number(params.floorMargin) > 0 ? Number(params.floorMargin) : DEFAULT_SETTINGS.redThreshold;
-  const ceilingMargin = params.ceilingMargin != null && Number(params.ceilingMargin) > 0 ? Number(params.ceilingMargin) : 65;
+  const rawCeiling = params.ceilingMargin != null && Number(params.ceilingMargin) > 0 ? Number(params.ceilingMargin) : 65;
+  const ceilingMargin = Math.max(floorMargin, rawCeiling);
   const protectProfit = params.protectProfit !== false;
   const elasticity = Math.max(0, Number(params.elasticity ?? DEFAULT_FORECAST_ASSUMPTIONS.elasticity) || 0);
   const applyToCuts = Boolean(params.applyToCuts);
@@ -4762,7 +4891,7 @@ export function optimizeFairLeveling(planRows, params = {}) {
 
   const priceDeltas = {};
   if (levelPct <= 0) {
-    return { priceDeltas, itemOverrides: {}, label: 'Level Margins (0%)', changedCount: 0 };
+    return { priceDeltas, itemOverrides: {}, label: 'Fairness Dial (0%)', changedCount: 0 };
   }
 
   const t = levelPct / 100;
@@ -4770,8 +4899,10 @@ export function optimizeFairLeveling(planRows, params = {}) {
 
   // Step 1: Move under-floor items t% of the way to floorMargin
   for (const r of rows) {
-    if (r.basePrice <= 0 || r.baseMargin == null || r.baseMargin >= floorMargin) continue;
+    if (r.basePrice <= 0) continue;
     const cost = r.simCost ?? r.baseCost ?? 0;
+    const curBaseM = marginPct(r.basePrice, cost);
+    if (curBaseM == null || curBaseM >= floorMargin) continue;
     const floorP = minPriceForMargin(cost, floorMargin);
     if (!floorP || floorP <= r.basePrice) continue;
     let targetP = r.basePrice + (floorP - r.basePrice) * t;
@@ -4785,7 +4916,7 @@ export function optimizeFairLeveling(planRows, params = {}) {
       priceDeltas[r.fgId] = delta;
       const effP = r.basePrice + delta;
       const q = projectElasticityVolume(r.baseCases, r.basePrice, effP, elasticity, { applyToCuts }).projectedCases;
-      floorGain += q * (effP - cost) - (r.baseProfit || 0);
+      floorGain += q * (effP - cost) - ((r.baseCases || 0) * (r.basePrice - cost));
     }
   }
 
@@ -4793,8 +4924,10 @@ export function optimizeFairLeveling(planRows, params = {}) {
   const trimPlans = [];
   let totalTrimCost = 0;
   for (const r of rows) {
-    if (r.basePrice <= 0 || r.baseMargin == null || r.baseMargin <= ceilingMargin) continue;
+    if (r.basePrice <= 0) continue;
     const cost = r.simCost ?? r.baseCost ?? 0;
+    const curBaseM = marginPct(r.basePrice, cost);
+    if (curBaseM == null || curBaseM <= ceilingMargin) continue;
     const ceilP = priceForMargin(cost, ceilingMargin);
     if (!ceilP || ceilP >= r.basePrice) continue;
     const targetP = Math.max(cost * 1.1, r.basePrice - (r.basePrice - ceilP) * t);
@@ -4802,7 +4935,8 @@ export function optimizeFairLeveling(planRows, params = {}) {
     if (delta >= -0.01) continue;
     const effP = r.basePrice + delta;
     const q = projectElasticityVolume(r.baseCases, r.basePrice, effP, elasticity, { applyToCuts }).projectedCases;
-    const profCost = Math.max(0, (r.baseProfit || 0) - q * (effP - cost));
+    const baseAtSimCost = (r.baseCases || 0) * (r.basePrice - cost);
+    const profCost = Math.max(0, baseAtSimCost - q * (effP - cost));
     trimPlans.push({ r, delta, profCost });
     totalTrimCost += profCost;
   }
@@ -4818,9 +4952,235 @@ export function optimizeFairLeveling(planRows, params = {}) {
   return {
     priceDeltas,
     itemOverrides: {},
-    label: `Level Margins ${levelPct}% (${floorMargin}%–${ceilingMargin}%${protectProfit ? ', Profit Protected' : ''})`,
+    label: `Fairness Dial ${levelPct}% (${floorMargin}%–${ceilingMargin}%${protectProfit ? ', Profit Protected' : ''})`,
     changedCount: Object.keys(priceDeltas).length,
     trimScale: roundTo(trimScale, 2),
+  };
+}
+
+/**
+ * Smooth 0% -> 100% Margin Floor Dial:
+ * Interpolates every under-floor item smoothly from current baseline price (0%)
+ * to its exact Min Margin floor price (100%), respecting Max Hike & Max Margin caps.
+ */
+export function optimizeMarginFloorDial(planRows, params = {}) {
+  const rows = Array.isArray(planRows) ? planRows : [];
+  const dialPct = Math.max(0, Math.min(100, Number(params.dialPct ?? params.levelPct ?? 0)));
+  const floorMargin = params.floorMargin != null && Number(params.floorMargin) > 0 ? Number(params.floorMargin) : DEFAULT_SETTINGS.redThreshold;
+  const maxHikePct = params.maxHikePct != null && Number(params.maxHikePct) > 0 ? Number(params.maxHikePct) : 0;
+  const maxMarginPct = params.maxMarginPct != null && Number(params.maxMarginPct) > 0 && Number(params.maxMarginPct) < 95 ? Number(params.maxMarginPct) : 0;
+
+  const priceDeltas = {};
+  if (dialPct <= 0) {
+    return { priceDeltas, itemOverrides: {}, label: 'Margin Dial (0%)', changedCount: 0 };
+  }
+
+  const t = dialPct / 100;
+  for (const r of rows) {
+    if (r.basePrice <= 0) continue;
+    const cost = r.simCost ?? r.baseCost ?? 0;
+    const curM = marginPct(r.basePrice, cost);
+    if (curM == null || curM >= floorMargin) continue;
+    const floorP = minPriceForMargin(cost, floorMargin);
+    if (!floorP || floorP <= r.basePrice) continue;
+    const rawTarget = r.basePrice + (floorP - r.basePrice) * t;
+    const cappedTarget = capUpperPrice(r.basePrice, rawTarget, cost, { maxHikePct, maxMarginPct });
+    let delta = roundTo(cappedTarget - r.basePrice, 2);
+
+    const uncappedFloor = maxHikePct === 0 && (maxMarginPct === 0 || floorMargin <= maxMarginPct);
+    if (dialPct >= 100 && uncappedFloor) {
+      const m = marginPct(r.basePrice + delta, cost);
+      if (m != null && m < floorMargin) delta = roundTo(delta + 0.01, 2);
+    }
+    if (maxMarginPct > 0 && delta > 0) {
+      const m = marginPct(r.basePrice + delta, cost);
+      if (m != null && m > maxMarginPct && r.basePrice + delta - 0.01 >= r.basePrice) {
+        delta = roundTo(delta - 0.01, 2);
+      }
+    }
+    if (Math.abs(delta) >= 0.01) {
+      priceDeltas[r.fgId] = delta;
+    }
+  }
+
+  const label = dialPct >= 100
+    ? `Raise Floor to ${floorMargin}%`
+    : dialPct === 50
+      ? `Halfway to ${floorMargin}% Floor`
+      : `Margin Dial ${dialPct}% (toward ${floorMargin}%)`;
+
+  return {
+    priceDeltas,
+    itemOverrides: {},
+    label,
+    changedCount: Object.keys(priceDeltas).length,
+  };
+}
+
+/**
+ * Unified 3-Mode Strategy Dial (`mode`: 'margin' | 'profit' | 'fairness'),
+ * optionally scoped to a specific customer `accountScope`.
+ */
+export function solveStrategyDial(planRows, params = {}) {
+  const rows = Array.isArray(planRows) ? planRows : [];
+  const mode = params.mode === 'profit' || params.mode === 'fairness' ? params.mode : 'margin';
+  const dialPct = Math.max(0, Math.min(100, Number(params.dialPct) || 0));
+  const accountScope = params.accountScope || 'all';
+  const scopedRows = accountScope !== 'all'
+    ? rows.filter((r) => doesPlanRowMatchAccount(r, accountScope, params))
+    : rows;
+
+  let res;
+  if (mode === 'profit') {
+    res = optimizeProfitAggressiveness(scopedRows, {
+      ...params,
+      aggressivenessPct: dialPct,
+      scope: params.profitScope === 'all' ? 'all' : 'red',
+    });
+  } else if (mode === 'fairness') {
+    res = optimizeFairLeveling(scopedRows, {
+      ...params,
+      levelPct: dialPct,
+      protectProfit: params.protectProfit !== false,
+    });
+  } else {
+    res = optimizeMarginFloorDial(scopedRows, {
+      ...params,
+      dialPct,
+    });
+  }
+
+  if (accountScope !== 'all' && params.accountLabel && dialPct > 0) {
+    res = { ...res, label: `${params.accountLabel}: ${res.label}` };
+  }
+  return res;
+}
+
+/**
+ * Interactive Goal-Seek Solver for the Analysis Test Lab:
+ * Finds the gentlest price plan (fixing under-floor items first, then gentle across-the-board
+ * lift only if required) to hit a target total Gross Profit or target Real Blended Margin
+ * under active cost shocks, elasticity, and optional caps.
+ */
+export function solveGoalSeekPlan(planRows, params = {}) {
+  const rows = Array.isArray(planRows) ? planRows : [];
+  const goalType = params.goalType === 'margin' ? 'margin' : 'profit';
+  const targetValue = Number(params.targetValue) || 0;
+  const floorMargin = params.floorMargin != null && Number(params.floorMargin) > 0 ? Number(params.floorMargin) : DEFAULT_SETTINGS.redThreshold;
+  const elasticity = Math.max(0, Number(params.elasticity ?? DEFAULT_FORECAST_ASSUMPTIONS.elasticity) || 0);
+  const applyToCuts = Boolean(params.applyToCuts);
+  const maxHikePct = params.maxHikePct != null && Number(params.maxHikePct) > 0 ? Number(params.maxHikePct) : 0;
+  const maxMarginPct = params.maxMarginPct != null && Number(params.maxMarginPct) > 0 && Number(params.maxMarginPct) < 95 ? Number(params.maxMarginPct) : 0;
+
+  // Build candidate deltas along smooth aggressiveness u in [0, 2]:
+  //   u in [0, 1]: lift under-floor items 0%..100% toward floorMargin
+  //   u in (1, 2]: lift floor up toward max(floorMargin, 62%) + up to +25% uniform lift
+  const buildCandidateAtU = (u) => {
+    const deltas = {};
+    if (u <= 1) {
+      return optimizeMarginFloorDial(rows, {
+        dialPct: roundTo(u * 100, 2),
+        floorMargin,
+        maxHikePct,
+        maxMarginPct,
+      }).priceDeltas;
+    }
+    const extra = u - 1; // 0..1
+    const effFloor = floorMargin + (Math.max(floorMargin, 62) - floorMargin) * extra;
+    const uniformPct = 25 * extra;
+    for (const r of rows) {
+      if (r.basePrice <= 0) continue;
+      const cost = r.simCost ?? r.baseCost ?? 0;
+      const floorP = minPriceForMargin(cost, effFloor) || r.basePrice;
+      const pctP = r.basePrice * (1 + uniformPct / 100);
+      const rawTarget = Math.max(r.basePrice, floorP, pctP);
+      const capped = capUpperPrice(r.basePrice, rawTarget, cost, { maxHikePct, maxMarginPct });
+      const d = roundTo(capped - r.basePrice, 2);
+      if (Math.abs(d) >= 0.01) deltas[r.fgId] = d;
+    }
+    return deltas;
+  };
+
+  const evalCandidate = (deltas) => {
+    let rev = 0;
+    let prof = 0;
+    for (const r of rows) {
+      const bCases = r.baseCases || 0;
+      const bPrice = r.basePrice || 0;
+      const cost = r.simCost ?? r.baseCost ?? 0;
+      if (bCases <= 0) continue;
+      const d = Number(deltas[r.fgId]) || 0;
+      const p = Math.abs(d) >= 0.0001 ? Math.max(0, bPrice + d) : bPrice;
+      const proj = projectElasticityVolume(bCases, bPrice, p, elasticity, { applyToCuts, override: r.itemOverride || null });
+      const q = proj.projectedCases;
+      rev += q * p;
+      prof += q * (p - cost);
+    }
+    const margin = rev > 0 ? (prof / rev) * 100 : 0;
+    return { rev, prof, margin };
+  };
+
+  const metricOf = (ev) => (goalType === 'margin' ? ev.margin : ev.prof);
+
+  let bestU = 0;
+  let bestDeltas = {};
+  let bestEval = evalCandidate({});
+  let hitLo = null;
+  let hitHi = null;
+  let prevU = 0;
+
+  const steps = 80;
+  for (let i = 0; i <= steps; i++) {
+    const u = (i / steps) * 2;
+    const d = buildCandidateAtU(u);
+    const ev = evalCandidate(d);
+    if (metricOf(ev) > metricOf(bestEval)) {
+      bestU = u;
+      bestDeltas = d;
+      bestEval = ev;
+    }
+    if (metricOf(ev) + 1e-6 >= targetValue) {
+      hitLo = prevU;
+      hitHi = u;
+      bestU = u;
+      bestDeltas = d;
+      bestEval = ev;
+      break;
+    }
+    prevU = u;
+  }
+
+  let achievable = false;
+  if (hitHi != null) {
+    achievable = true;
+    let lo = hitLo;
+    let hi = hitHi;
+    for (let iter = 0; iter < 18; iter++) {
+      const mid = (lo + hi) / 2;
+      const d = buildCandidateAtU(mid);
+      const ev = evalCandidate(d);
+      if (metricOf(ev) + 1e-6 >= targetValue) {
+        hi = mid;
+        bestU = mid;
+        bestDeltas = d;
+        bestEval = ev;
+      } else {
+        lo = mid;
+      }
+    }
+  }
+
+  return {
+    achievable,
+    u: roundTo(bestU, 3),
+    priceDeltas: bestDeltas,
+    changedCount: Object.keys(bestDeltas).length,
+    achievedProfit: roundTo(bestEval.prof, 2),
+    achievedMargin: roundTo(bestEval.margin, 2),
+    achievedRevenue: roundTo(bestEval.rev, 2),
+    label: goalType === 'margin'
+      ? `Goal Seek: ${roundTo(bestEval.margin, 1)}% Real Margin`
+      : `Goal Seek: $${Math.round(bestEval.prof).toLocaleString('en-US')} Gross Profit`,
   };
 }
 
