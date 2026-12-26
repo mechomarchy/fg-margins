@@ -34,10 +34,24 @@ import {
   solveStrategyDial,
   solveGoalSeekPlan,
   computeLaborProfitFrontier,
+  computeMultiAccountDispersion,
+  selectDispersionRows,
+  buildMultiAccountFixDeltas,
   LABOR_BAKERY_ID,
   LABOR_PACKAGING_ID,
   KNOWN_502_ITEM_ID,
 } from '../engine.js';
+import {
+  buildMultiAccountDispersionSvg,
+  buildMiniDispersionBarSvg,
+  buildPriceFixChecklistText,
+} from '../dispersion-chart.js';
+import {
+  buildExploreSkus,
+  summarizeExploreCohort,
+  buildExploreScatterSvg,
+  buildExploreTooltipHtml,
+} from '../explore-studio.js';
 
 // Clean synthetic 3-level BOM fixture (no proprietary bakery recipes or pricing)
 const syntheticRaw = {
@@ -1034,5 +1048,169 @@ const goalRestore = solveGoalSeekPlan(shockBasePlan.rows, {
 });
 assert.equal(goalRestore.achievable, true, 'Goal-Seek must solve a gentle price plan that offsets the cost shock');
 assert.ok(goalRestore.achievedProfit >= basePlan.summary.baseProfit - 0.5, 'Goal-Seek achievedProfit must meet target');
+
+// =========================================================================
+// MULTI-ACCOUNT PRICE DISPERSION & PER-ACCOUNT SIMULATION TESTS
+// =========================================================================
+{
+  const dispAccounts = [
+    { id: 'usf', name: 'US Foods', shortName: 'USF', isDefault: true, color: '#1d4ed8' },
+    { id: 'sysco', name: 'Sysco', shortName: 'Sysco', isDefault: false, color: '#0891b2' },
+    { id: 'pfg', name: 'PFG', shortName: 'PFG', isDefault: false, color: '#7e22ce' },
+    { id: 'secret', name: 'Secret Admin Acct', shortName: 'Secret', isDefault: false, color: '#334155' },
+  ];
+  // SKU 300: NO custom Price Tier, but sold to BOTH USF ($30) and PFG ($22) in salesOrders!
+  // SKU 301: Custom Price Tier on Sysco ($17) AND Secret ($14), catalog-shared with USF ($20)
+  // SKU 302: Only USF (single account) -> must NOT be flagged as multi-account
+  const dispOrders = [
+    { id: 901, dt: '2026-11-10', st: 'complete', cn: 'US Foods', lines: [{ i: 300, q: 100, p: 30.0 }] },
+    { id: 902, dt: '2026-11-12', st: 'complete', cn: 'PFG', lines: [{ i: 300, q: 50, p: 22.0 }] },
+    { id: 903, dt: '2026-11-15', st: 'complete', cn: 'Sysco', lines: [{ i: 301, q: 40, p: 17.0 }] },
+    { id: 904, dt: '2026-11-18', st: 'complete', cn: 'US Foods', lines: [{ i: 301, q: 60, p: 20.0 }] },
+    { id: 905, dt: '2026-11-20', st: 'complete', cn: 'Secret Admin Acct', lines: [{ i: 301, q: 30, p: 14.0 }] },
+    { id: 906, dt: '2026-11-22', st: 'complete', cn: 'US Foods', lines: [{ i: 302, q: 25, p: 10.0 }] },
+  ];
+  const dispModel = computeModel(planCat, {
+    accounts: dispAccounts,
+    accountPrices: { 301: { sysco: 17.0, secret: 14.0 } },
+    accountCatalogs: { usf: [300, 301, 302], pfg: [300], sysco: [301], secret: [301] },
+  });
+  const dispProfitsView = computeProfitsModel(planCat, dispModel, dispOrders, {
+    period: '12m',
+    hiddenAccountIds: ['secret'],
+    nowDate: '2026-12-21T12:00:00Z',
+  });
+  const dispView = computeMultiAccountDispersion(planCat, dispModel, dispProfitsView, {
+    hiddenAccountIds: ['secret'],
+    salesOrders: dispOrders,
+  });
+
+  // 1) SKU 300 must be detected as multi-account with $8.00 spread even with NO custom Price Tier!
+  const d300 = dispView.byFgId.get(300);
+  assert.ok(d300 && d300.isMultiAccount, 'SKU 300 sold to USF + PFG at different billed prices must be detected as multi-account');
+  assert.equal(d300.tierCount, 2);
+  assert.equal(d300.spreadUsd, 8.0);
+  assert.equal(d300.hasPriceGap, true);
+  assert.equal(d300.alignToHighestProfitLift, 400, 'Raising 50 PFG cases by +$8/cs must project +$400 profit lift');
+
+  // 2) Hidden account ('secret') must NEVER leak into View-mode dispersion!
+  const d301 = dispView.byFgId.get(301);
+  assert.ok(d301 && d301.isMultiAccount);
+  assert.equal(d301.tiers.some((t) => t.accountId === 'secret'), false, 'Hidden admin account must be excluded in View mode');
+  assert.equal(d301.spreadUsd, 3.0);
+
+  // 3) Single-account SKU 302 must NOT be marked multi-account
+  const d302 = dispView.byFgId.get(302);
+  assert.equal(d302.isMultiAccount, false);
+
+  // 4) 1-Click Align to Highest generates per-account delta ONLY for the lower-priced account (PFG +$8, Sysco +$3)
+  const gapRows = selectDispersionRows(dispView, { filterMode: 'gaps', sortMode: 'spread_pts' });
+  assert.equal(gapRows.length, 2);
+  const fix = buildMultiAccountFixDeltas(gapRows, 'align_highest', { redThreshold: 40 });
+  assert.equal(fix.patch[300]?.pfg, 8.0, 'PFG on SKU 300 should get +$8.00 per-account delta');
+  assert.equal(fix.patch[300]?.usf, undefined, 'US Foods (already top price) must stay untouched');
+  assert.equal(fix.patch[301]?.sysco, 3.0, 'Sysco on SKU 301 should get +$3.00 per-account delta');
+
+  // 5) Applying per-account deltas collapses spread to $0 and increases real profit by exact +$520 ($400 + $120)!
+  const fixedModel = computeModel(planCat, {
+    accounts: dispAccounts,
+    accountPrices: { 301: { sysco: 17.0, secret: 14.0 } },
+    accountCatalogs: { usf: [300, 301, 302], pfg: [300], sysco: [301], secret: [301] },
+    whatIfAccountPriceDeltas: fix.patch,
+  });
+  const fixedProfits = computeProfitsModel(planCat, fixedModel, dispOrders, {
+    period: '12m',
+    hiddenAccountIds: ['secret'],
+    whatIfAccountPriceDeltas: fix.patch,
+    nowDate: '2026-12-21T12:00:00Z',
+  });
+  assert.equal(Math.round(fixedProfits.whatIfProfitDelta), 520, 'Per-account alignment must add exact +$520 gross profit');
+
+  const fixedDisp = computeMultiAccountDispersion(planCat, fixedModel, fixedProfits, {
+    hiddenAccountIds: ['secret'],
+    whatIfAccountPriceDeltas: fix.patch,
+    salesOrders: dispOrders,
+  });
+  assert.equal(fixedDisp.byFgId.get(300).spreadUsd, 0, 'Aligned SKU 300 must now have $0.00 spread');
+  assert.equal(fixedDisp.byFgId.get(301).spreadUsd, 0, 'Aligned SKU 301 must now have $0.00 spread');
+
+  // 6) Product Sandbox reflects per-account delta accurately
+  const sb300 = computeProductSandbox(
+    planCat,
+    fixedModel,
+    300,
+    { accountPriceDeltas: fix.patch[300], dispersionTiers: d300.tiers },
+    fixedProfits.productById.get(300)
+  );
+  assert.equal(sb300.isDirty, true);
+  assert.equal(sb300.accountEntries.find((a) => a.accountId === 'pfg')?.simPrice, 30.0);
+  assert.equal(sb300.accountEntries.find((a) => a.accountId === 'usf')?.simPrice, 30.0);
+
+  // 7) Dispersion SVG & checklist renderers produce valid output with zero NaN coordinates
+  assert.ok(Number.isFinite(d300.minMargin) && Number.isFinite(d300.maxMargin), 'Dispersion items must expose minMargin & maxMargin');
+  assert.ok(Number.isFinite(d300.baseMinMargin) && Number.isFinite(d300.baseMaxMargin), 'Dispersion items must expose baseMinMargin & baseMaxMargin');
+  const chartSvg = buildMultiAccountDispersionSvg(gapRows, { width: 880, metric: 'margin', redThreshold: 40 });
+  assert.ok(chartSvg.includes('<svg') && chartSvg.includes('40% Floor') && chartSvg.includes('disp-tier-dot'));
+  assert.equal(chartSvg.includes('NaN'), false, 'Dispersion SVG must NEVER contain NaN coordinates');
+  const miniSvg = buildMiniDispersionBarSvg(d300, { redThreshold: 40 });
+  assert.ok(miniSvg.includes('<svg') && miniSvg.includes('disp-mini-svg'));
+  assert.equal(miniSvg.includes('NaN'), false, 'Mini dispersion SVG must NEVER contain NaN coordinates');
+  const checklist = buildPriceFixChecklistText(gapRows, { redThreshold: 40 });
+  assert.ok(checklist.includes('PFG') && checklist.includes('Sysco'));
+
+  // 8) Explore Studio inside Forecasting & Planning Test Lab
+  const simPlanForExplore = computeForecastPlan(planCat, planMod, baseProfits, {
+    floorMargin: 40,
+    whatIfPriceDeltas: { 301: 4.5, 302: 5.0 },
+    assumptions: { ...DEFAULT_FORECAST_ASSUMPTIONS },
+  });
+  const exSkus = buildExploreSkus(planMod, simPlanForExplore, dispView, {
+    simEnabled: true,
+    floorMargin: 40,
+    yellowMargin: 45,
+  });
+  assert.ok(exSkus.length >= 3, 'Explore Studio must build SKU vector from planModel');
+  const exSummary = summarizeExploreCohort(exSkus, exSkus);
+  assert.equal(exSummary.skuCount, exSkus.length);
+  assert.ok(exSummary.simulatedCount >= 2, 'Explore cohort summary must track simulated SKUs');
+
+  // Vol vs. Margin (Log X + Min Floor + Max Cap + Ghost Vectors)
+  const scatterRes = buildExploreScatterSvg({
+    width: 1180,
+    height: 390,
+    allSkus: exSkus,
+    xMetric: 'cases',
+    yMetric: 'margin',
+    sizeMetric: 'revenue',
+    colorBy: 'band',
+    xLog: true,
+    showGhostVectors: true,
+    redThreshold: 40,
+    yellowThreshold: 45,
+    maxMarginCap: 50,
+  });
+  assert.ok(scatterRes.svg.includes('ex-scatter-svg') && scatterRes.svg.includes('40% Min Floor') && scatterRes.svg.includes('50% Max Cap'));
+  assert.equal(scatterRes.svg.includes('NaN'), false, 'Explore scatter SVG must never emit NaN coordinates');
+  assert.equal(scatterRes.pointPositions.length, exSkus.length);
+
+  // Cost vs. Price Iso-Margin curves
+  const isoRes = buildExploreScatterSvg({
+    width: 1180,
+    height: 390,
+    allSkus: exSkus,
+    xMetric: 'cost',
+    yMetric: 'price',
+    sizeMetric: 'revenue',
+    colorBy: 'band',
+    xLog: false,
+    showIsoCurves: true,
+    redThreshold: 40,
+    yellowThreshold: 45,
+    maxMarginCap: 50,
+  });
+  assert.ok(isoRes.svg.includes('40% Floor') && !isoRes.svg.includes('NaN'), 'Iso-margin curves must render cleanly without NaN');
+  const exTip = buildExploreTooltipHtml(exSkus[0], 40);
+  assert.ok(exTip.includes('pg-tip-title') && exTip.includes('pg-tip-mix'));
+}
 
 console.log('ALL SYNTHETIC ENGINE UNIT TESTS PASSED 100%!');

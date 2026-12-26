@@ -9,14 +9,14 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="The Calculator" />
-  <link rel="manifest" href="./manifest.json?v=12" />
-  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=12" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=12" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=12" />
+  <link rel="manifest" href="./manifest.json?v=15" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=15" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=15" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png?v=15" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=12" />
+  <link rel="stylesheet" href="./styles.css?v=15" />
 </head>
 <body>
   <div class="app-shell">
@@ -160,7 +160,7 @@
             <button type="button" class="kpi-card kpi-cyan" data-kpi-action="multi">
               <span class="kpi-label">Multi-Account Prices</span>
               <span class="kpi-value" id="kpiAccountCount">—</span>
-              <span class="kpi-sub">Same std cost · own margin</span>
+              <span class="kpi-sub" id="kpiAccountSub">Same std cost · own margin</span>
             </button>
             <button type="button" class="kpi-card kpi-indigo" data-kpi-action="audit" data-admin-only="1" hidden>
               <span class="kpi-label">Stale Std Costs</span>
@@ -634,6 +634,30 @@
   </div>
 
   <!-- ====================================================================
+       INDEPENDENT FULL-VIEWPORT EXPLORE STUDIO WINDOW (ZERO-SCROLL COCKPIT)
+       ==================================================================== -->
+  <div class="modal-backdrop explore-backdrop" id="exploreModal" hidden>
+    <div class="explore-window" role="dialog" aria-modal="true" aria-labelledby="exploreModalTitle">
+      <header class="ex-win-topbar">
+        <div class="ex-win-brand">
+          <div>
+            <h2 id="exploreModalTitle">Explore Studio</h2>
+            <span class="muted" id="exploreModalSub"></span>
+          </div>
+          <div class="ex-win-kpis" id="exploreModalKpis"></div>
+        </div>
+        <div class="pl-modal-head-actions">
+          <button type="button" class="sim-toggle-btn on" id="btnExploreSimToggle" data-toggle-sim="1" hidden title="Toggle simulation ON/OFF to compare against baseline without resetting">Sim: ON</button>
+          <button type="button" class="btn-danger-soft topbar-sim-reset" id="btnExploreSimReset" hidden title="Reset all simulations back to baseline">Reset</button>
+          <button type="button" class="btn-sm btn-primary" data-close-modal="exploreModal">Done</button>
+          <button type="button" class="icon-close" data-close-modal="exploreModal" aria-label="Close Explore Studio">&times;</button>
+        </div>
+      </header>
+      <div class="ex-win-body" id="exploreModalBody"></div>
+    </div>
+  </div>
+
+  <!-- ====================================================================
        MODAL: PIN UNLOCK (EDIT MODE)
        ==================================================================== -->
   <div class="modal-backdrop" id="pinModal" hidden>
@@ -659,9 +683,12 @@
   <!-- Floating Metric Explanation Tooltip (hover or tap any ? help badge) -->
   <div class="metric-tip" id="metricTip" hidden role="tooltip" aria-hidden="true"></div>
 
+  <!-- Floating Multi-Account Price Dispersion Tooltip (hover on dumbbell chart) -->
+  <div class="disp-tooltip" id="dispTooltip" hidden role="tooltip" aria-hidden="true"></div>
+
   <!-- Toast Notification -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=12"></script>
+  <script type="module" src="./app.js?v=15"></script>
 </body>
 </html>

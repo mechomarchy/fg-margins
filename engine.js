@@ -691,6 +691,7 @@ export function mergeQuickRefresh(existingCatalog, quickRaw) {
 export function computeModel(catalog, options = {}) {
   const whatIfCosts = options.whatIfCosts || {};
   const whatIfPriceDeltas = options.whatIfPriceDeltas || {};
+  const whatIfAccountPriceDeltas = options.whatIfAccountPriceDeltas || {};
   const whatIfProductSims = options.whatIfProductSims || {};
   const stagedChanges = options.stagedChanges || {};
   const accounts = (options.accounts && options.accounts.length) ? options.accounts : DEFAULT_ACCOUNTS;
@@ -809,8 +810,12 @@ export function computeModel(catalog, options = {}) {
   // Bottom-up rollup
   const rollup = new Map();
   const hasCostWhatIf = Object.keys(whatIfCosts).length > 0;
+  const hasAccountPriceWhatIf = Object.values(whatIfAccountPriceDeltas).some(
+    (m) => m && Object.values(m).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005)
+  );
   const hasWhatIf =
     hasCostWhatIf ||
+    hasAccountPriceWhatIf ||
     Object.keys(whatIfPriceDeltas).length > 0 ||
     Object.keys(whatIfProductSims).length > 0;
   const leafUsagePerUnit = new Map();
@@ -1054,12 +1059,17 @@ export function computeModel(catalog, options = {}) {
     const basePrice = Number(it.basePrice) || 0;
     const baseEffectivePrice = staged.basePrice != null ? Number(staged.basePrice) : basePrice;
     const priceDelta = Number.isFinite(Number(whatIfPriceDeltas[id])) ? Number(whatIfPriceDeltas[id]) : 0;
-    const hasPriceDelta = Math.abs(priceDelta) >= 0.005;
+    const rawItemAccDeltas = whatIfAccountPriceDeltas[id] || {};
+    const defaultAccDelta = Number.isFinite(Number(rawItemAccDeltas[defaultAccount.id]))
+      ? Number(rawItemAccDeltas[defaultAccount.id])
+      : 0;
+    const totalDefaultDelta = priceDelta + defaultAccDelta;
+    const hasPriceDelta = Math.abs(totalDefaultDelta) >= 0.005;
     const effectivePrice =
       baseEffectivePrice > 0
-        ? Math.max(0, baseEffectivePrice + priceDelta)
+        ? Math.max(0, baseEffectivePrice + totalDefaultDelta)
         : hasPriceDelta
-          ? Math.max(0, priceDelta)
+          ? Math.max(0, totalDefaultDelta)
           : 0;
     const trueCost = r.hasBom ? r.cascadedUnit : stored;
     const practicalSyncCost = r.hasBom ? r.cascadedUnit502Frozen : stored;
@@ -1180,7 +1190,8 @@ export function computeModel(catalog, options = {}) {
       const acc = accountById.get(accId);
       const basePVal = Number(accPriceRaw);
       if (!acc || !Number.isFinite(basePVal) || basePVal <= 0) continue;
-      const pVal = Math.max(0, basePVal + priceDelta);
+      const accSpecificDelta = Number.isFinite(Number(rawItemAccDeltas[accId])) ? Number(rawItemAccDeltas[accId]) : 0;
+      const pVal = Math.max(0, basePVal + priceDelta + accSpecificDelta);
       const accMargin = marginPct(pVal, activeCost);
       const accMarginTrue = marginPct(basePVal, trueCost);
       const accProfit = pVal - activeCost;
@@ -1193,6 +1204,7 @@ export function computeModel(catalog, options = {}) {
         isDefault: false,
         basePrice: basePVal,
         price: pVal,
+        accountPriceDelta: accSpecificDelta,
         cost: activeCost,
         trueCost,
         margin: accMargin,
@@ -1253,6 +1265,8 @@ export function computeModel(catalog, options = {}) {
       basePrice,
       baseEffectivePrice,
       whatIfPriceDelta: priceDelta,
+      whatIfAccountPriceDeltas: rawItemAccDeltas,
+      hasAccountPriceSim: Object.values(rawItemAccDeltas).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005),
       hasProductSim: Boolean(prodSim),
       stagedPrice: staged.basePrice != null ? Number(staged.basePrice) : null,
       effectivePrice,
@@ -1473,6 +1487,23 @@ export function resolveFgForAccount(fg, accountId, settings = DEFAULT_SETTINGS) 
       profit: match.profit,
       band: match.band,
       vsDefault: match.vsDefault,
+    };
+  }
+  const accDelta = Number(fg.whatIfAccountPriceDeltas?.[accountId]) || 0;
+  if (Math.abs(accDelta) >= 0.005) {
+    const baseP = fg.baseEffectivePrice ?? fg.effectivePrice ?? 0;
+    const simP = Math.max(0, baseP + (Number(fg.whatIfPriceDelta) || 0) + accDelta);
+    const c = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
+    const m = marginPct(simP, c);
+    return {
+      price: simP,
+      basePrice: baseP,
+      isCustom: false,
+      isFallback: true,
+      margin: m,
+      profit: simP > 0 ? simP - c : null,
+      band: classifyMarginBand(m, simP, settings),
+      vsDefault: 0,
     };
   }
   return {
@@ -1989,9 +2020,14 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
   const hiddenAccountSet = new Set(options.hiddenAccountIds || []);
   const whatIfCosts = options.whatIfCosts || {};
   const whatIfPriceDeltas = options.whatIfPriceDeltas || {};
+  const whatIfAccountPriceDeltas = options.whatIfAccountPriceDeltas || {};
   const whatIfProductSims = options.whatIfProductSims || {};
   const forecastAssumptions = options.forecastAssumptions || null;
-  const hasPriceWhatIf = Object.values(whatIfPriceDeltas).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005);
+  const hasGlobalPriceWhatIf = Object.values(whatIfPriceDeltas).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005);
+  const hasAcctPriceWhatIf = Object.values(whatIfAccountPriceDeltas).some(
+    (m) => m && Object.values(m).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005)
+  );
+  const hasPriceWhatIf = hasGlobalPriceWhatIf || hasAcctPriceWhatIf;
   const hasDropOverride = Boolean(
     forecastAssumptions?.itemOverrides &&
     Object.values(forecastAssumptions.itemOverrides).some((ov) => ov && ov.mode === 'drop')
@@ -2063,7 +2099,7 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
         fallbackPriceLines++;
       }
 
-      const priceDelta = Number(whatIfPriceDeltas[fg.id]) || 0;
+      const priceDelta = (Number(whatIfPriceDeltas[fg.id]) || 0) + (Number(whatIfAccountPriceDeltas[fg.id]?.[acc.id]) || 0);
       const simUnitPrice = Math.max(0, baseUnitPrice + priceDelta);
 
       const unitCost = fg.whatIfUnit ?? fg.cascadedUnit ?? 0;
@@ -2381,13 +2417,14 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     for (const pa of prodAgg.values()) {
       if (manuallyOverriddenVolumeIds.has(pa.fgId)) continue;
       const ov = itemOverrides[pa.fgId] || null;
-      const priceDelta = Number(whatIfPriceDeltas[pa.fgId]) || 0;
-      const hasPriceChange = Math.abs(priceDelta) >= 0.005;
-      if (!hasPriceChange && (!ov || ov.mode !== 'drop')) continue;
-
       const baseCases = pa.baseCasesSold ?? pa.casesSold;
       const baseAvgPrice = baseCases > 0 ? pa.baseRevenue / baseCases : (pa.fg.baseEffectivePrice ?? pa.fg.effectivePrice ?? 0);
-      const simAvgPrice = Math.max(0, baseAvgPrice + priceDelta);
+      const currentSimAvgPrice = pa.casesSold > 0 ? pa.revenue / pa.casesSold : Math.max(0, baseAvgPrice + (Number(whatIfPriceDeltas[pa.fgId]) || 0));
+      const effectiveAvgPriceDelta = currentSimAvgPrice - baseAvgPrice;
+      const hasPriceChange = Math.abs(effectiveAvgPriceDelta) >= 0.005;
+      if (!hasPriceChange && (!ov || ov.mode !== 'drop')) continue;
+
+      const simAvgPrice = Math.max(0, currentSimAvgPrice);
       const proj = projectElasticityVolume(baseCases, baseAvgPrice, simAvgPrice, globalE, {
         applyToCuts,
         override: ov,
@@ -2439,8 +2476,8 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
     const baseCases = pa.baseCasesSold ?? pa.casesSold;
     const baseAvgBilledPrice =
       baseCases > 0 ? pa.baseRevenue / baseCases : (pa.fg.baseEffectivePrice ?? pa.fg.effectivePrice ?? 0);
-    const priceDelta = Number(whatIfPriceDeltas[pa.fgId]) || 0;
-    const avgBilledPrice = pa.casesSold > 0 ? pa.revenue / pa.casesSold : Math.max(0, baseAvgBilledPrice + priceDelta);
+    const avgBilledPrice = pa.casesSold > 0 ? pa.revenue / pa.casesSold : Math.max(0, baseAvgBilledPrice + (Number(whatIfPriceDeltas[pa.fgId]) || 0));
+    const priceDelta = roundTo(avgBilledPrice - baseAvgBilledPrice, 2) ?? 0;
     const unitCost = pa.fg.whatIfUnit;
     const margin = pa.casesSold > 0
       ? (pa.revenue > 0 ? (pa.profit / pa.revenue) * 100 : null)
@@ -2498,7 +2535,10 @@ export function computeProfitsModel(catalog, model, salesOrders = [], options = 
       .map((ab) => ({
         ...ab,
         margin: ab.revenue > 0 ? (ab.profit / ab.revenue) * 100 : null,
+        baseMargin: ab.baseRevenue > 0 ? (ab.baseProfit / ab.baseRevenue) * 100 : null,
         avgPrice: ab.cases > 0 ? ab.revenue / ab.cases : 0,
+        baseAvgPrice: ab.baseCases > 0 ? ab.baseRevenue / ab.baseCases : 0,
+        priceDelta: (Number(whatIfPriceDeltas[pa.fgId]) || 0) + (Number(whatIfAccountPriceDeltas[pa.fgId]?.[ab.accountId]) || 0),
       }))
       .sort((a, b) => b.profit - a.profit);
 
@@ -3038,31 +3078,51 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
 
   // Selling Price simulation across all customer accounts (anchored to true un-simulated basePrice)
   const priceDelta = Number.isFinite(Number(sim.priceDelta)) ? Number(sim.priceDelta) : 0;
-  const priceOverridden = Math.abs(priceDelta) >= 0.005;
+  const accountPriceDeltas = sim.accountPriceDeltas || {};
+  const hasAnyAccountPriceOverride = Object.values(accountPriceDeltas).some(
+    (v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005
+  );
+  const defaultAccountId = model?.defaultAccount?.id || DEFAULT_ACCOUNT_ID;
+  const primaryAccDelta = Number.isFinite(Number(accountPriceDeltas[defaultAccountId]))
+    ? Number(accountPriceDeltas[defaultAccountId])
+    : 0;
+  const totalPrimaryDelta = priceDelta + primaryAccDelta;
+  const priceOverridden = Math.abs(totalPrimaryDelta) >= 0.005 || hasAnyAccountPriceOverride;
 
   const basePrimaryPrice = fg.baseEffectivePrice ?? fg.effectivePrice ?? 0;
-  const simPrimaryPrice = Math.max(0, basePrimaryPrice + priceDelta);
+  const simPrimaryPrice = Math.max(0, basePrimaryPrice + totalPrimaryDelta);
   const basePrimaryProfit = basePrimaryPrice > 0 ? basePrimaryPrice - baseCost : null;
   const simPrimaryProfit = simPrimaryPrice > 0 ? simPrimaryPrice - simCost : null;
   const basePrimaryMargin = marginPct(basePrimaryPrice, baseCost);
   const simPrimaryMargin = marginPct(simPrimaryPrice, simCost);
 
-  const accountEntries = fg.accountEntries.map((ae) => {
+  // Merge all known accounts for this FG (dispersion tiers if passed, else fg.accountEntries + salesRow.accountBreakdown)
+  const sourceEntries = Array.isArray(sim.dispersionTiers) && sim.dispersionTiers.length > 0
+    ? sim.dispersionTiers
+    : fg.accountEntries;
+
+  const accountEntries = sourceEntries.map((ae) => {
     const bp = ae.basePrice ?? ae.price ?? 0;
-    const sp = bp > 0 ? Math.max(0, bp + priceDelta) : (priceOverridden && ae.isDefault ? simPrimaryPrice : 0);
+    const accDelta = Number.isFinite(Number(accountPriceDeltas[ae.accountId])) ? Number(accountPriceDeltas[ae.accountId]) : 0;
+    const totDelta = priceDelta + accDelta;
+    const sp = bp > 0 ? Math.max(0, bp + totDelta) : (priceOverridden && ae.isDefault ? simPrimaryPrice : 0);
     const bProfit = bp > 0 ? bp - baseCost : null;
     const sProfit = sp > 0 ? sp - simCost : null;
     const bMargin = marginPct(bp, baseCost);
     const sMargin = marginPct(sp, simCost);
     return {
       ...ae,
+      color: ae.color || ae.accountColor || '#334155',
       price: bp,
       profit: bProfit,
       margin: bMargin,
+      accountPriceDelta: accDelta,
+      totalPriceDelta: totDelta,
       simPrice: sp,
       simProfit: sProfit,
       simMargin: sMargin,
       simBand: classifyMarginBand(sMargin, sp, settings),
+      vsDefault: ae.isDefault ? 0 : (basePrimaryPrice > 0 && bp > 0 ? roundTo(bp - basePrimaryPrice, 2) : ae.vsDefault),
     };
   });
 
@@ -3097,7 +3157,10 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
       : salesRow?.avgBilledPrice > 0
         ? salesRow.avgBilledPrice
         : basePrimaryPrice;
-  const simAvgPrice = Math.max(0, baseAvgPrice + priceDelta);
+  const simAvgPrice =
+    salesRow && salesRow.casesSold > 0 && hasAnyAccountPriceOverride
+      ? salesRow.avgBilledPrice
+      : Math.max(0, baseAvgPrice + totalPrimaryDelta);
   const basePeriodRevenue =
     salesRow?.baseRevenue != null
       ? salesRow.baseRevenue
@@ -3114,6 +3177,7 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
 
   const isDirty = Boolean(
     priceOverridden ||
+    hasAnyAccountPriceOverride ||
     yieldOverridden ||
     bakeryHrsBatchOverridden ||
     pkgHrsBatchOverridden ||
@@ -3125,6 +3189,8 @@ export function computeProductSandbox(catalog, model, fgId, sim = {}, salesRow =
   return {
     fg,
     isDirty,
+    hasAnyAccountPriceOverride,
+    accountPriceDeltas,
     baseCost,
     simCost,
     costDelta,
@@ -5209,4 +5275,487 @@ export function computeLaborProfitFrontier(planRows, params = {}) {
     });
   }
   return { baseLabor, baseProfit, points };
+}
+
+/* ==========================================================================
+   MULTI-ACCOUNT PRICE DISPERSION ENGINE
+   Unifies Wherefour Price Tiers, Customer Catalogs, and Actual Billed Sales
+   Orders across all visible accounts so every shared product and price/margin
+   discrepancy surfaces consistently on Margins, Profits, Planning & Drawer.
+   ========================================================================== */
+
+export function computeMultiAccountDispersion(catalog, model, profitsModel, options = {}) {
+  const settings = { ...DEFAULT_SETTINGS, ...(options.settings || {}) };
+  const redThreshold = Number(options.redThreshold ?? settings.redThreshold) || 40;
+  const hiddenSet = new Set(options.hiddenAccountIds || []);
+  const simEnabled = options.simEnabled !== false;
+  const whatIfPriceDeltas = options.whatIfPriceDeltas || {};
+  const whatIfAccountPriceDeltas = options.whatIfAccountPriceDeltas || {};
+  const pausedSet = new Set(
+    options.pausedFgIds instanceof Set
+      ? [...options.pausedFgIds].map(Number)
+      : Array.isArray(options.pausedFgIds)
+        ? options.pausedFgIds.map(Number)
+        : []
+  );
+  const salesOrders = Array.isArray(options.salesOrders) ? options.salesOrders : [];
+
+  const allAccounts = Array.isArray(model?.accounts) && model.accounts.length ? model.accounts : DEFAULT_ACCOUNTS;
+  const visibleAccounts = allAccounts.filter((a) => !hiddenSet.has(a.id));
+  const defaultAccount = visibleAccounts.find((a) => a.isDefault) || visibleAccounts[0] || DEFAULT_ACCOUNTS[0];
+  const lockedCatSet = new Set(Array.isArray(settings.lockedCatalogAccountIds) ? settings.lockedCatalogAccountIds : []);
+
+  // Build catalog membership map per visible account
+  const catalogSetByAcc = new Map();
+  for (const acc of visibleAccounts) {
+    const set = new Set((model?.accountCatalogs?.[acc.id] || []).map(Number).filter(Number.isFinite));
+    if (!acc.isDefault && !lockedCatSet.has(acc.id)) {
+      for (const fg of model?.fgRows || []) {
+        if (fg.customAccounts?.some((ca) => ca.accountId === acc.id)) {
+          set.add(fg.id);
+        }
+      }
+    }
+    catalogSetByAcc.set(acc.id, set);
+  }
+
+  // Also scan all synced salesOrders (all-time) to catch billed price & account membership
+  // even when the active Profits window is short (e.g., 30D) or unfiltered.
+  const allTimeSalesByFgAcc = new Map();
+  for (const rawOrd of salesOrders) {
+    const ord = normalizeSalesOrder(rawOrd);
+    if (!ord || ord.st === 'canceled' || !ord.lines.length) continue;
+    const acc = resolveOrderAccount(ord, allAccounts, defaultAccount);
+    if (hiddenSet.has(acc.id)) continue;
+    for (const ln of ord.lines) {
+      if (!(ln.q > 0)) continue;
+      let fMap = allTimeSalesByFgAcc.get(ln.i);
+      if (!fMap) {
+        fMap = new Map();
+        allTimeSalesByFgAcc.set(ln.i, fMap);
+      }
+      let entry = fMap.get(acc.id);
+      if (!entry) {
+        entry = {
+          account: acc,
+          cases: 0,
+          pricedCases: 0,
+          pricedRevenue: 0,
+        };
+        fMap.set(acc.id, entry);
+      }
+      entry.cases += ln.q;
+      if (ln.p != null && Number.isFinite(ln.p) && ln.p > 0) {
+        entry.pricedCases += ln.q;
+        entry.pricedRevenue += ln.q * ln.p;
+      }
+    }
+  }
+
+  const pmRowById = new Map((profitsModel?.productRows || []).map((r) => [r.fgId, r]));
+  const byFgId = new Map();
+  const allItems = [];
+
+  for (const fg of model?.fgRows || []) {
+    if (!fg || fg.isIgnored || !fg.bomId || fg.bucket === 'NO_ACTIVE_BOM_FG') continue;
+    const baseCost = Number(fg.cascadedUnit) || 0;
+    const simCost = simEnabled ? (Number(fg.whatIfUnit ?? baseCost) || 0) : baseCost;
+    const baseDefaultPrice = Number(fg.baseEffectivePrice ?? fg.effectivePrice) || 0;
+    if (!(baseDefaultPrice > 0) && !(fg.customAccounts?.length > 0)) continue;
+
+    const pmRow = pmRowById.get(fg.id) || null;
+    const windowBreakdown = Array.isArray(pmRow?.accountBreakdown)
+      ? pmRow.accountBreakdown.filter((ab) => ab && !hiddenSet.has(ab.accountId))
+      : [];
+    const windowByAcc = new Map(windowBreakdown.map((ab) => [ab.accountId, ab]));
+    const allTimeMap = allTimeSalesByFgAcc.get(fg.id) || new Map();
+
+    // Candidate accounts: all visible configured accounts + any ad-hoc sales accounts
+    const candidateAccounts = [...visibleAccounts];
+    const seenIds = new Set(candidateAccounts.map((a) => a.id));
+    for (const ab of windowBreakdown) {
+      if (!seenIds.has(ab.accountId)) {
+        seenIds.add(ab.accountId);
+        candidateAccounts.push({
+          id: ab.accountId,
+          name: ab.accountName,
+          shortName: ab.accountShort || ab.accountName,
+          color: ab.accountColor || '#64748b',
+          isDefault: false,
+          isAdHoc: true,
+        });
+      }
+    }
+    for (const [aid, at] of allTimeMap.entries()) {
+      if (!seenIds.has(aid) && at.account) {
+        seenIds.add(aid);
+        candidateAccounts.push(at.account);
+      }
+    }
+
+    const globalDelta = simEnabled && !pausedSet.has(fg.id) ? (Number(whatIfPriceDeltas[fg.id]) || 0) : 0;
+    const itemAccDeltas = simEnabled && !pausedSet.has(fg.id) ? (whatIfAccountPriceDeltas[fg.id] || {}) : {};
+
+    // First evaluate all non-default accounts
+    const nonDefaultTiers = [];
+    let anyNonDefaultBilledDiffersFromDefault = false;
+    let anyNonDefaultCustomTier = false;
+
+    for (const acc of candidateAccounts) {
+      if (acc.isDefault) continue;
+      const winAb = windowByAcc.get(acc.id) || null;
+      const allTimeAb = allTimeMap.get(acc.id) || null;
+      const inCat = catalogSetByAcc.get(acc.id)?.has(fg.id) || false;
+      const customEntry = fg.customAccounts?.find((ca) => ca.accountId === acc.id) || null;
+      const isBought = Boolean((winAb && winAb.baseCases > 0) || (allTimeAb && allTimeAb.cases > 0) || inCat || customEntry);
+      if (!isBought) continue;
+
+      const resolved = resolveFgForAccount(fg, acc.id, settings);
+      const catalogPrice = resolved.basePrice ?? resolved.price ?? baseDefaultPrice;
+      const hasWindowBilled = Boolean(winAb && winAb.baseCases > 0 && winAb.baseRevenue > 0);
+      const hasAllTimeBilled = Boolean(allTimeAb && allTimeAb.pricedCases > 0 && allTimeAb.pricedRevenue > 0);
+      const basePrice = hasWindowBilled
+        ? winAb.baseRevenue / winAb.baseCases
+        : hasAllTimeBilled
+          ? allTimeAb.pricedRevenue / allTimeAb.pricedCases
+          : catalogPrice;
+      if (!(basePrice > 0)) continue;
+
+      if (customEntry) anyNonDefaultCustomTier = true;
+      if (baseDefaultPrice > 0 && Math.abs(basePrice - baseDefaultPrice) >= 0.05) {
+        anyNonDefaultBilledDiffersFromDefault = true;
+      }
+
+      const accDelta = Number(itemAccDeltas[acc.id]) || 0;
+      const totalDelta = globalDelta + accDelta;
+      const simPrice = Math.max(0, basePrice + totalDelta);
+      const baseMargin = marginPct(basePrice, baseCost);
+      const simMargin = marginPct(simPrice, simCost);
+      const cases = winAb ? roundTo(winAb.cases, 2) : 0;
+      const baseCases = winAb ? roundTo(winAb.baseCases, 2) : 0;
+      const revenue = winAb ? roundTo(winAb.revenue, 2) : 0;
+      const profit = winAb ? roundTo(winAb.profit, 2) : 0;
+      const priceSource = hasWindowBilled
+        ? 'billed'
+        : hasAllTimeBilled
+          ? 'billed_hist'
+          : customEntry
+            ? 'tier'
+            : 'catalog';
+
+      nonDefaultTiers.push({
+        accountId: acc.id,
+        accountName: acc.name,
+        accountShort: acc.shortName || acc.name,
+        accountColor: acc.color || '#334155',
+        color: acc.color || '#334155',
+        isDefault: false,
+        isCustomTier: Boolean(customEntry),
+        inCatalog: inCat,
+        hasWindowSales: Boolean(winAb && winAb.baseCases > 0),
+        hasAnySales: Boolean((winAb && winAb.baseCases > 0) || (allTimeAb && allTimeAb.cases > 0)),
+        priceSource,
+        catalogPrice: roundTo(catalogPrice, 2),
+        basePrice: roundTo(basePrice, 2),
+        simPrice: roundTo(simPrice, 2),
+        accountPriceDelta: roundTo(accDelta, 2),
+        totalPriceDelta: roundTo(totalDelta, 2),
+        baseMargin: baseMargin != null ? roundTo(baseMargin, 2) : null,
+        simMargin: simMargin != null ? roundTo(simMargin, 2) : null,
+        baseProfit: roundTo(basePrice - baseCost, 2),
+        simProfit: roundTo(simPrice - simCost, 2),
+        simBand: classifyMarginBand(simMargin, simPrice, settings),
+        billedVsCatalog: (hasWindowBilled || hasAllTimeBilled) && catalogPrice > 0 ? roundTo(basePrice - catalogPrice, 2) : 0,
+        cases,
+        baseCases,
+        allTimeCases: allTimeAb ? roundTo(allTimeAb.cases, 2) : 0,
+        revenue,
+        profit,
+        vsDefault: baseDefaultPrice > 0 ? roundTo(basePrice - baseDefaultPrice, 2) : null,
+      });
+    }
+
+    // Evaluate default account (US Foods)
+    const defWinAb = windowByAcc.get(defaultAccount.id) || null;
+    const defAllTimeAb = allTimeMap.get(defaultAccount.id) || null;
+    const defInCat = catalogSetByAcc.get(defaultAccount.id)?.has(fg.id) || false;
+    const defHasSales = Boolean((defWinAb && defWinAb.baseCases > 0) || (defAllTimeAb && defAllTimeAb.cases > 0));
+    const includeDefault =
+      baseDefaultPrice > 0 && (
+        defHasSales ||
+        defInCat ||
+        anyNonDefaultCustomTier ||
+        anyNonDefaultBilledDiffersFromDefault ||
+        nonDefaultTiers.length === 0
+      );
+
+    const tiers = [];
+    if (includeDefault) {
+      const hasWindowBilled = Boolean(defWinAb && defWinAb.baseCases > 0 && defWinAb.baseRevenue > 0);
+      const hasAllTimeBilled = Boolean(defAllTimeAb && defAllTimeAb.pricedCases > 0 && defAllTimeAb.pricedRevenue > 0);
+      const defBasePrice = hasWindowBilled
+        ? defWinAb.baseRevenue / defWinAb.baseCases
+        : hasAllTimeBilled
+          ? defAllTimeAb.pricedRevenue / defAllTimeAb.pricedCases
+          : baseDefaultPrice;
+      const defAccDelta = Number(itemAccDeltas[defaultAccount.id]) || 0;
+      const defTotDelta = globalDelta + defAccDelta;
+      const defSimPrice = Math.max(0, defBasePrice + defTotDelta);
+      const defBaseMargin = marginPct(defBasePrice, baseCost);
+      const defSimMargin = marginPct(defSimPrice, simCost);
+      const defPriceSource = hasWindowBilled
+        ? 'billed'
+        : hasAllTimeBilled
+          ? 'billed_hist'
+          : defInCat
+            ? 'catalog'
+            : 'list';
+
+      tiers.push({
+        accountId: defaultAccount.id,
+        accountName: defaultAccount.name,
+        accountShort: defaultAccount.shortName || defaultAccount.name,
+        accountColor: defaultAccount.color || '#1d4ed8',
+        color: defaultAccount.color || '#1d4ed8',
+        isDefault: true,
+        isCustomTier: false,
+        inCatalog: defInCat,
+        hasWindowSales: Boolean(defWinAb && defWinAb.baseCases > 0),
+        hasAnySales: defHasSales,
+        priceSource: defPriceSource,
+        catalogPrice: roundTo(baseDefaultPrice, 2),
+        basePrice: roundTo(defBasePrice, 2),
+        simPrice: roundTo(defSimPrice, 2),
+        accountPriceDelta: roundTo(defAccDelta, 2),
+        totalPriceDelta: roundTo(defTotDelta, 2),
+        baseMargin: defBaseMargin != null ? roundTo(defBaseMargin, 2) : null,
+        simMargin: defSimMargin != null ? roundTo(defSimMargin, 2) : null,
+        baseProfit: roundTo(defBasePrice - baseCost, 2),
+        simProfit: roundTo(defSimPrice - simCost, 2),
+        simBand: classifyMarginBand(defSimMargin, defSimPrice, settings),
+        billedVsCatalog: (hasWindowBilled || hasAllTimeBilled) && baseDefaultPrice > 0 ? roundTo(defBasePrice - baseDefaultPrice, 2) : 0,
+        cases: defWinAb ? roundTo(defWinAb.cases, 2) : 0,
+        baseCases: defWinAb ? roundTo(defWinAb.baseCases, 2) : 0,
+        allTimeCases: defAllTimeAb ? roundTo(defAllTimeAb.cases, 2) : 0,
+        revenue: defWinAb ? roundTo(defWinAb.revenue, 2) : 0,
+        profit: defWinAb ? roundTo(defWinAb.profit, 2) : 0,
+        vsDefault: 0,
+      });
+    }
+
+    tiers.push(...nonDefaultTiers);
+    if (!tiers.length) continue;
+
+    // Sort tiers ascending by simMargin (worst/lowest first for clear visual reading)
+    tiers.sort((a, b) => (a.simMargin ?? 999) - (b.simMargin ?? 999) || a.simPrice - b.simPrice);
+
+    const prices = tiers.map((t) => t.simPrice);
+    const basePrices = tiers.map((t) => t.basePrice);
+    const margins = tiers.map((t) => t.simMargin).filter((v) => v != null && Number.isFinite(v));
+    const baseMargins = tiers.map((t) => t.baseMargin).filter((v) => v != null && Number.isFinite(v));
+
+    const minPrice = Math.min(...prices);
+    const maxPrice = Math.max(...prices);
+    const baseMinPrice = Math.min(...basePrices);
+    const baseMaxPrice = Math.max(...basePrices);
+    const minMargin = margins.length ? Math.min(...margins) : 0;
+    const maxMargin = margins.length ? Math.max(...margins) : 0;
+    const baseMinMargin = baseMargins.length ? Math.min(...baseMargins) : minMargin;
+    const baseMaxMargin = baseMargins.length ? Math.max(...baseMargins) : maxMargin;
+
+    const spreadUsd = tiers.length >= 2 ? roundTo(maxPrice - minPrice, 2) : 0;
+    const spreadPts = tiers.length >= 2 ? roundTo(maxMargin - minMargin, 2) : 0;
+    const baseSpreadUsd = tiers.length >= 2 ? roundTo(baseMaxPrice - baseMinPrice, 2) : 0;
+    const baseSpreadPts = tiers.length >= 2 ? roundTo(baseMaxMargin - baseMinMargin, 2) : 0;
+    const hasPriceGap = tiers.length >= 2 && (spreadUsd >= 0.05 || spreadPts >= 0.2);
+    const hadBasePriceGap = tiers.length >= 2 && (baseSpreadUsd >= 0.05 || baseSpreadPts >= 0.2);
+    const hasBelowFloor = tiers.some((t) => t.simMargin != null && t.simMargin < redThreshold);
+    const hasBilledDrift = tiers.some((t) => Math.abs(t.billedVsCatalog || 0) >= 0.25);
+
+    const lowestTier = tiers[0];
+    const highestTier = tiers[tiers.length - 1];
+    const floorPrice = minPriceForMargin(simCost, redThreshold);
+
+    // Annotate each tier with exact gap vs highest account & opportunity dollars
+    let alignToHighestProfitLift = 0;
+    let liftFloorProfitLift = 0;
+    for (const t of tiers) {
+      t.vsHighestUsd = roundTo(t.simPrice - highestTier.simPrice, 2);
+      t.vsHighestPts = t.simMargin != null && highestTier.simMargin != null ? roundTo(t.simMargin - highestTier.simMargin, 2) : 0;
+      const effCases = t.cases > 0 ? t.cases : 0;
+      const gapToTop = Math.max(0, highestTier.simPrice - t.simPrice);
+      t.alignToHighestLift = roundTo(gapToTop * effCases, 2);
+      alignToHighestProfitLift += gapToTop * effCases;
+      if (floorPrice != null && t.simPrice < floorPrice) {
+        const gapToFloor = floorPrice - t.simPrice;
+        t.liftFloorLift = roundTo(gapToFloor * effCases, 2);
+        liftFloorProfitLift += gapToFloor * effCases;
+      } else {
+        t.liftFloorLift = 0;
+      }
+    }
+
+    const simCases = pmRow ? roundTo(pmRow.casesSold, 2) : 0;
+    const simRevenue = pmRow ? roundTo(pmRow.revenue, 2) : 0;
+    const simProfit = pmRow ? roundTo(pmRow.profit, 2) : 0;
+    const windowAccountCount = tiers.filter((t) => t.hasWindowSales).length;
+
+    const item = {
+      fgId: fg.id,
+      fg,
+      name: fg.name,
+      sku: fg.sku || '',
+      uom: fg.uom || 'cs',
+      baseCost: roundTo(baseCost, 4),
+      simCost: roundTo(simCost, 4),
+      simCases,
+      simRevenue,
+      simProfit,
+      tiers,
+      tierCount: tiers.length,
+      windowAccountCount,
+      isMultiAccount: tiers.length >= 2,
+      minPrice: roundTo(minPrice, 2),
+      maxPrice: roundTo(maxPrice, 2),
+      baseMinPrice: roundTo(baseMinPrice, 2),
+      baseMaxPrice: roundTo(baseMaxPrice, 2),
+      minMargin: roundTo(minMargin, 2),
+      maxMargin: roundTo(maxMargin, 2),
+      baseMinMargin: roundTo(baseMinMargin, 2),
+      baseMaxMargin: roundTo(baseMaxMargin, 2),
+      spreadUsd,
+      spreadPts,
+      baseSpreadUsd,
+      baseSpreadPts,
+      hasPriceGap,
+      hadBasePriceGap,
+      hasBelowFloor,
+      hasBilledDrift,
+      lowestTier,
+      highestTier,
+      floorPrice,
+      alignToHighestProfitLift: roundTo(alignToHighestProfitLift, 2),
+      liftFloorProfitLift: roundTo(liftFloorProfitLift, 2),
+      hasAccountPriceSim: Object.values(itemAccDeltas).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005),
+    };
+
+    byFgId.set(fg.id, item);
+    allItems.push(item);
+  }
+
+  const multiRows = allItems.filter((x) => x.isMultiAccount);
+  const discrepancyRows = multiRows.filter((x) => x.hasPriceGap || x.hadBasePriceGap);
+  const activeGapRows = multiRows.filter((x) => x.hasPriceGap);
+  const belowFloorRows = multiRows.filter((x) => x.hasBelowFloor);
+
+  const summary = {
+    multiCount: multiRows.length,
+    discrepancyCount: activeGapRows.length,
+    baseDiscrepancyCount: discrepancyRows.length,
+    belowFloorCount: belowFloorRows.length,
+    maxSpreadPts: activeGapRows.length ? roundTo(Math.max(...activeGapRows.map((x) => x.spreadPts)), 1) : 0,
+    maxSpreadUsd: activeGapRows.length ? roundTo(Math.max(...activeGapRows.map((x) => x.spreadUsd)), 2) : 0,
+    totalAlignToHighestLift: roundTo(multiRows.reduce((s, x) => s + (x.alignToHighestProfitLift || 0), 0), 2),
+    totalLiftFloorLift: roundTo(multiRows.reduce((s, x) => s + (x.liftFloorProfitLift || 0), 0), 2),
+    affectedCases: roundTo(activeGapRows.reduce((s, x) => s + (x.simCases || 0), 0), 1),
+    affectedRevenue: roundTo(activeGapRows.reduce((s, x) => s + (x.simRevenue || 0), 0), 2),
+  };
+
+  return {
+    visibleAccounts,
+    defaultAccount,
+    redThreshold,
+    byFgId,
+    allItems,
+    multiRows,
+    discrepancyRows,
+    activeGapRows,
+    belowFloorRows,
+    summary,
+  };
+}
+
+/**
+ * Filter & sort dispersion rows for the interactive Multi-Account Price Dispersion
+ * chart and card/table lists.
+ */
+export function selectDispersionRows(dispersion, options = {}) {
+  const filterMode = options.filterMode || 'gaps'; // 'gaps' | 'shared' | 'below_floor' | 'all'
+  const sortMode = options.sortMode || 'spread_pts'; // 'spread_pts' | 'spread_usd' | 'lowest_margin' | 'lift' | 'volume' | 'name'
+  const search = String(options.search || '').trim().toLowerCase();
+  const salesOnly = Boolean(options.salesOnly);
+
+  let rows = (dispersion?.allItems || []).filter((item) => {
+    if (salesOnly && !(item.simCases > 0)) return false;
+    if (filterMode === 'gaps') return item.isMultiAccount && (item.hasPriceGap || item.hadBasePriceGap);
+    if (filterMode === 'shared') return item.isMultiAccount;
+    if (filterMode === 'below_floor') return item.isMultiAccount && item.hasBelowFloor;
+    return true;
+  });
+
+  if (search) {
+    rows = rows.filter((r) =>
+      r.name.toLowerCase().includes(search) ||
+      r.sku.toLowerCase().includes(search) ||
+      r.tiers.some((t) => t.accountName.toLowerCase().includes(search) || t.accountShort.toLowerCase().includes(search))
+    );
+  }
+
+  rows.sort((a, b) => {
+    if (sortMode === 'spread_usd') return b.spreadUsd - a.spreadUsd || b.spreadPts - a.spreadPts || b.simCases - a.simCases;
+    if (sortMode === 'lowest_margin') return a.minMargin - b.minMargin || b.spreadPts - a.spreadPts;
+    if (sortMode === 'lift') return b.alignToHighestProfitLift - a.alignToHighestProfitLift || b.spreadPts - a.spreadPts;
+    if (sortMode === 'volume') return b.simCases - a.simCases || b.spreadPts - a.spreadPts;
+    if (sortMode === 'name') return a.name.localeCompare(b.name);
+    return b.spreadPts - a.spreadPts || b.spreadUsd - a.spreadUsd || b.simCases - a.simCases;
+  });
+
+  return rows;
+}
+
+/**
+ * Compute per-account price delta patches to correct multi-account price dispersion
+ * (pure sandbox simulation — never mutates Wherefour).
+ * mode: 'align_highest' | 'lift_floor' | 'align_default'
+ */
+export function buildMultiAccountFixDeltas(items, mode = 'align_highest', options = {}) {
+  const redThreshold = Number(options.redThreshold) || 40;
+  const globalPriceDeltas = options.whatIfPriceDeltas || {};
+  const patch = {}; // { [fgId]: { [accountId]: delta } }
+  let updatedAccounts = 0;
+  let updatedSkus = 0;
+
+  for (const item of items || []) {
+    if (!item || !item.tiers || item.tiers.length < 2) continue;
+    const gDelta = Number(globalPriceDeltas[item.fgId]) || 0;
+    const highestTarget = item.highestTier?.simPrice ?? item.maxPrice;
+    const defaultTier = item.tiers.find((t) => t.isDefault);
+    const defaultTarget = defaultTier ? defaultTier.simPrice : item.fg?.baseEffectivePrice ?? highestTarget;
+    const floorTarget = minPriceForMargin(item.simCost, redThreshold);
+
+    const perAcc = {};
+    for (const t of item.tiers) {
+      let targetPrice = null;
+      if (mode === 'align_highest') {
+        if (highestTarget > t.simPrice + 0.004) targetPrice = highestTarget;
+      } else if (mode === 'lift_floor') {
+        if (floorTarget != null && floorTarget > t.simPrice + 0.004) targetPrice = floorTarget;
+      } else if (mode === 'align_default') {
+        if (!t.isDefault && defaultTarget > 0 && Math.abs(defaultTarget - t.simPrice) >= 0.005) targetPrice = defaultTarget;
+      }
+      if (targetPrice != null) {
+        const neededAccDelta = roundTo(targetPrice - t.basePrice - gDelta, 2);
+        if (Math.abs(neededAccDelta) >= 0.005) {
+          perAcc[t.accountId] = neededAccDelta;
+          updatedAccounts++;
+        }
+      }
+    }
+    if (Object.keys(perAcc).length > 0) {
+      patch[item.fgId] = perAcc;
+      updatedSkus++;
+    }
+  }
+
+  return { patch, updatedSkus, updatedAccounts };
 }

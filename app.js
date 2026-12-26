@@ -19,6 +19,8 @@ import {
   priceForMargin,
   minPriceForMargin,
   minPriceForProfitPerHr,
+  computeOptimalPriceForItem,
+  capUpperPrice,
   marginPct,
   roundTo,
   mergeSalesOrders,
@@ -32,7 +34,32 @@ import {
   applyCustomRulesStack,
   solveStrategyDial,
   solveGoalSeekPlan,
+  computeMultiAccountDispersion,
+  selectDispersionRows,
+  buildMultiAccountFixDeltas,
 } from './engine.js';
+
+import {
+  buildMultiAccountDispersionSvg,
+  buildMiniDispersionBarSvg,
+  buildDispersionTooltipHtml,
+  buildPriceFixChecklistText,
+  priceSourceLabel,
+} from './dispersion-chart.js';
+
+import {
+  COST_BUCKET_META,
+  METRIC_META as EXPLORE_METRIC_META,
+  EXPLORE_METRIC_OPTIONS,
+  EXPLORE_PRESETS,
+  fmtMetricVal as fmtExploreVal,
+  pointInPolygon as explorePointInPolygon,
+  buildExploreSkus,
+  summarizeExploreCohort,
+  buildExploreScatterSvg,
+  buildExploreTooltipHtml,
+  exportExploreSvgToPng,
+} from './explore-studio.js';
 
 import {
   createEmptyState,
@@ -54,12 +81,22 @@ let prefs = loadLocalPrefs();
 let model = null;      // Derived computeModel(state.catalog, ...)
 let profitsModel = null; // Derived computeProfitsModel(state.catalog, model, state.salesOrders, ...)
 let planModel = null;  // Derived computeForecastPlan(state.catalog, model, profitsModel, ...)
+let dispersionModel = null; // Derived computeMultiAccountDispersion(state.catalog, model, profitsModel, ...)
 let whatIfCosts = {};  // Ephemeral global simulation overrides: { [invId]: number }
 let whatIfPriceDeltas = {}; // Ephemeral global price overrides: { [fgId]: deltaPerCase }
+let whatIfAccountPriceDeltas = {}; // Ephemeral per-account price overrides: { [fgId]: { [accountId]: deltaPerCase } }
 let whatIfProductSims = {}; // Ephemeral global per-FG recipe/yield/labor/volume overrides: { [fgId]: { batchYield, bakeryHrsBatch, pkgHrsBatch, lineOverrides, simCases } }
 let forecastAssumptions = structuredClone(DEFAULT_FORECAST_ASSUMPTIONS); // Global "Assume That" volume sensitivity & per-SKU stop/elasticity overrides
 let simEnabled = true; // Global ON/OFF toggle so user can A/B compare Baseline vs Simulation without resetting
 let openDrawerFgId = null;
+let drawerHighlightAccountId = null;
+let expandedMultiAcctKeys = new Set();
+let dispUi = {
+  metric: 'margin',        // 'margin' | 'price'
+  filterMode: 'gaps',      // 'gaps' | 'shared' | 'below_floor'
+  sortMode: 'spread_pts',  // 'spread_pts' | 'spread_usd' | 'lowest_margin' | 'lift' | 'volume' | 'name'
+  showAll: false,
+};
 let selectedWhereUsedId = null;
 let auditWipFilter = 'drifted';
 let auditFgFilter = 'drifted';
@@ -75,6 +112,29 @@ let showPlanningGuide = false;
 let planningSelectedIds = new Set();
 let planningModalTab = 'stress'; // 'stress' | 'spread' | 'customers' | 'compare'
 let planningHistMetric = 'rev';  // 'rev' | 'skus'
+let labExploreState = {
+  presetId: 'vol_margin',
+  xMetric: 'cases',
+  yMetric: 'margin',
+  sizeMetric: 'revenue',
+  colorBy: 'band',
+  xLog: true,
+  yLog: false,
+  clampOutliers: true,
+  brushMode: 'box', // 'box' | 'lasso'
+  showIsoCurves: true,
+  showGhostVectors: true,
+  showLabels: true,
+  quickCohort: '', // '' | 'under_floor' | 'losers' | 'high_vol_thin' | 'multi_gap' | 'changed'
+  search: '',
+  brushedFgIds: null,
+  selectedFgId: null,
+};
+let lastExploreRenderMeta = null;
+let lastExploreSkusById = new Map();
+let lastExploreCanvasSize = { w: 0, h: 0 };
+let exploreResizeObserver = null;
+let exploreResizeRaf = 0;
 let activePlaybookId = '';
 let activePlaybookLabel = '';
 let optState = {
@@ -391,10 +451,17 @@ function getActiveMaxMargin() {
   return getPlanningCeilingMargin();
 }
 
+function hasSavedAccountPriceSims() {
+  return Object.values(whatIfAccountPriceDeltas).some(
+    (m) => m && Object.values(m).some((v) => Number.isFinite(Number(v)) && Math.abs(Number(v)) >= 0.005)
+  );
+}
+
 function hasSavedSimulations() {
   return (
     Object.keys(whatIfCosts).length > 0 ||
     Object.keys(whatIfPriceDeltas).length > 0 ||
+    hasSavedAccountPriceSims() ||
     Object.keys(whatIfProductSims).length > 0 ||
     Object.keys(forecastAssumptions.itemOverrides || {}).length > 0 ||
     customRules.some((r) => r.applied)
@@ -410,6 +477,7 @@ function isProfitProductAffectedNow(r) {
     Math.abs((r.unitCost ?? 0) - (r.baseUnitCost ?? 0)) >= 0.005 ||
     Math.abs((r.casesSold ?? 0) - (r.baseCasesSold ?? 0)) >= 0.05 ||
     Object.prototype.hasOwnProperty.call(whatIfPriceDeltas, r.fgId) ||
+    Boolean(whatIfAccountPriceDeltas[r.fgId] && Object.keys(whatIfAccountPriceDeltas[r.fgId]).length > 0) ||
     Object.prototype.hasOwnProperty.call(whatIfProductSims, r.fgId) ||
     Object.prototype.hasOwnProperty.call(forecastAssumptions.itemOverrides || {}, r.fgId)
   );
@@ -425,6 +493,7 @@ function recompute() {
   // Strictly read-only toward Wherefour: allows ephemeral global simulation overrides, never staged Wherefour writes
   const activeCosts = {};
   const activePriceDeltas = {};
+  const activeAccountPriceDeltas = {};
   const activeProductSims = {};
   const activeItemOverrides = {};
   if (simEnabled) {
@@ -433,6 +502,11 @@ function recompute() {
     }
     for (const [k, v] of Object.entries(whatIfPriceDeltas)) {
       if (!pausedSimFgIds.has(Number(k))) activePriceDeltas[k] = v;
+    }
+    for (const [k, accMap] of Object.entries(whatIfAccountPriceDeltas)) {
+      if (!pausedSimFgIds.has(Number(k)) && accMap && Object.keys(accMap).length > 0) {
+        activeAccountPriceDeltas[k] = { ...accMap };
+      }
     }
     for (const [k, v] of Object.entries(whatIfProductSims)) {
       if (!pausedSimFgIds.has(Number(k))) activeProductSims[k] = v;
@@ -446,6 +520,7 @@ function recompute() {
   model = computeModel(state.catalog, {
     whatIfCosts: activeCosts,
     whatIfPriceDeltas: activePriceDeltas,
+    whatIfAccountPriceDeltas: activeAccountPriceDeltas,
     whatIfProductSims: activeProductSims,
     stagedChanges: {},
     accounts: state.accounts,
@@ -461,9 +536,36 @@ function recompute() {
     accountView: prefs.accountView || 'all',
     hiddenAccountIds: hiddenAcctIds,
     whatIfPriceDeltas: activePriceDeltas,
+    whatIfAccountPriceDeltas: activeAccountPriceDeltas,
     whatIfProductSims: activeProductSims,
     forecastAssumptions: activeForecast,
     settings: state.settings,
+  });
+  // Always compute full-account sales breakdown for dispersion so viewing a single account pill
+  // still knows what OTHER accounts buy each product!
+  const allAccountsProfitsForDisp =
+    (prefs.accountView || 'all') === 'all'
+      ? profitsModel
+      : computeProfitsModel(state.catalog, model, state.salesOrders || [], {
+          period: prefs.profitPeriod || '12m',
+          includeOpen: Boolean(prefs.profitIncludeOpen),
+          accountView: 'all',
+          hiddenAccountIds: hiddenAcctIds,
+          whatIfPriceDeltas: activePriceDeltas,
+          whatIfAccountPriceDeltas: activeAccountPriceDeltas,
+          whatIfProductSims: activeProductSims,
+          forecastAssumptions: activeForecast,
+          settings: state.settings,
+        });
+  dispersionModel = computeMultiAccountDispersion(state.catalog, model, allAccountsProfitsForDisp, {
+    settings: state.settings,
+    redThreshold: state.settings.redThreshold,
+    hiddenAccountIds: hiddenAcctIds,
+    simEnabled,
+    whatIfPriceDeltas: activePriceDeltas,
+    whatIfAccountPriceDeltas: activeAccountPriceDeltas,
+    pausedFgIds: pausedSimFgIds,
+    salesOrders: state.salesOrders || [],
   });
   planModel = computeForecastPlan(state.catalog, model, profitsModel, {
     settings: state.settings,
@@ -502,6 +604,7 @@ function toggleSimulationEnabled() {
 function resetAllSimulations() {
   whatIfCosts = {};
   whatIfPriceDeltas = {};
+  whatIfAccountPriceDeltas = {};
   whatIfProductSims = {};
   forecastAssumptions.itemOverrides = {};
   pausedSimFgIds = new Set();
@@ -556,6 +659,59 @@ function setGlobalPriceDelta(fgId, delta) {
   simEnabled = true;
   recompute();
   renderAll();
+}
+
+function setAccountPriceDelta(fgId, accountId, delta) {
+  const id = Number(fgId);
+  const aid = String(accountId || '');
+  if (!Number.isFinite(id) || !aid) return;
+  const clean = roundTo(Number(delta) || 0, 2);
+  if (!whatIfAccountPriceDeltas[id]) whatIfAccountPriceDeltas[id] = {};
+  if (Math.abs(clean) < 0.005) {
+    delete whatIfAccountPriceDeltas[id][aid];
+    if (Object.keys(whatIfAccountPriceDeltas[id]).length === 0) delete whatIfAccountPriceDeltas[id];
+  } else {
+    whatIfAccountPriceDeltas[id][aid] = clean;
+  }
+  simEnabled = true;
+  recompute();
+  renderAll();
+}
+
+function setAccountTargetPrice(fgId, accountId, targetPrice) {
+  const id = Number(fgId);
+  const item = dispersionModel?.byFgId?.get(id);
+  const tier = item?.tiers?.find((t) => t.accountId === accountId);
+  if (!tier || !Number.isFinite(targetPrice)) return;
+  const cleanPrice = Math.max(0, roundTo(targetPrice, 2));
+  const gDelta = Number(whatIfPriceDeltas[id]) || 0;
+  setAccountPriceDelta(id, accountId, cleanPrice - tier.basePrice - gDelta);
+}
+
+function applyMultiAccountFix(items, mode = 'align_highest', label = '') {
+  const { patch, updatedSkus, updatedAccounts } = buildMultiAccountFixDeltas(items, mode, {
+    redThreshold: state.settings.redThreshold,
+    whatIfPriceDeltas,
+  });
+  if (updatedAccounts === 0) {
+    toast(
+      mode === 'lift_floor'
+        ? `No multi-account tiers are currently under ${state.settings.redThreshold}%.`
+        : 'All accounts in this list are already aligned at the top price!',
+      ''
+    );
+    return;
+  }
+  for (const [fgIdStr, accMap] of Object.entries(patch)) {
+    const fid = Number(fgIdStr);
+    whatIfAccountPriceDeltas[fid] = { ...(whatIfAccountPriceDeltas[fid] || {}), ...accMap };
+  }
+  simEnabled = true;
+  recompute();
+  renderAll();
+  const profDelta = profitsModel?.hasFilteredSales ? profitsModel.whatIfProfitDelta : 0;
+  const profStr = Math.abs(profDelta) >= 1 ? ` · Profit ${fmtSignedUsd(profDelta, 0)}` : '';
+  toast(`${label || 'Multi-account sim applied'}: ${updatedAccounts} account ${updatedAccounts === 1 ? 'price' : 'prices'} across ${updatedSkus} ${updatedSkus === 1 ? 'product' : 'products'}${profStr}`, 'green');
 }
 
 function updateGlobalProductSim(fgId, updater) {
@@ -692,7 +848,7 @@ async function init() {
 
   // Register offline PWA service worker (skip on localhost dev)
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('./sw.js?v=12').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=15').catch(() => {});
   }
 }
 
@@ -784,6 +940,10 @@ function renderAll() {
   }
   if (!document.getElementById('planningModal')?.hidden) {
     renderPlanningModal();
+  }
+  if (!document.getElementById('exploreModal')?.hidden) {
+    if (document.getElementById('exCanvasMount')) refreshExploreModalLive();
+    else renderExploreModal();
   }
 }
 
@@ -912,6 +1072,8 @@ function renderSimBanner() {
   const topbarSimToggle = document.getElementById('btnTopbarSimToggle');
   const modalSimToggle = document.getElementById('btnModalSimToggle');
   const modalSimReset = document.getElementById('btnModalSimReset');
+  const exploreSimToggle = document.getElementById('btnExploreSimToggle');
+  const exploreSimReset = document.getElementById('btnExploreSimReset');
   const topbar = document.querySelector('.topbar');
   const hasSaved = hasSavedSimulations();
 
@@ -929,6 +1091,15 @@ function renderSimBanner() {
   }
   if (modalSimReset) {
     modalSimReset.hidden = !hasSaved;
+  }
+  if (exploreSimToggle) {
+    exploreSimToggle.hidden = !hasSaved;
+    exploreSimToggle.textContent = simEnabled ? 'Sim: ON' : 'Sim: OFF';
+    exploreSimToggle.classList.toggle('on', simEnabled);
+    exploreSimToggle.classList.toggle('off', !simEnabled);
+  }
+  if (exploreSimReset) {
+    exploreSimReset.hidden = !hasSaved;
   }
   topbar?.classList.toggle('sim-active', hasSaved && simEnabled);
 }
@@ -1031,10 +1202,23 @@ function renderKpis() {
     ? 'All clean WIPs & FGs synced!'
     : `${k.staleWipCleanCount} WIP + ${k.staleFgCleanCount} FG · ${k.redFlagFgCount} red flags`;
 
-  const visibleMultiAcctCount = model.accountMarginRows.filter(
-    (ar) => !ar.isDefaultAccount && !ar.fg.isIgnored && isAccountVisibleInCurrentMode(ar.accountId)
-  ).length;
+  const dispSum = dispersionModel?.summary;
+  const visibleMultiAcctCount = dispSum
+    ? dispSum.multiCount
+    : model.accountMarginRows.filter(
+        (ar) => !ar.isDefaultAccount && !ar.fg.isIgnored && isAccountVisibleInCurrentMode(ar.accountId)
+      ).length;
   document.getElementById('kpiAccountCount').textContent = String(visibleMultiAcctCount);
+  const kpiAcctSub = document.getElementById('kpiAccountSub');
+  if (kpiAcctSub && dispSum) {
+    if (dispSum.discrepancyCount > 0) {
+      kpiAcctSub.textContent = `${dispSum.discrepancyCount} w/ price gap · up to Δ ${dispSum.maxSpreadPts.toFixed(1)} pt`;
+    } else if (dispSum.multiCount > 0) {
+      kpiAcctSub.textContent = `${dispSum.multiCount} shared · all priced evenly`;
+    } else {
+      kpiAcctSub.textContent = 'Same std cost · own margin';
+    }
+  }
 
   // Active highlight on whichever KPI card matches the current tab/filter
   document.querySelectorAll('#kpiStrip .kpi-card').forEach((card) => {
@@ -1265,6 +1449,253 @@ function hideCostPopover() {
   activePopoverFgId = null;
 }
 
+/* ---------- Multi-Account Price Dispersion UI Builders & Tooltip ---------- */
+
+function showDispTooltip(fgId, accountId, clientX, clientY) {
+  const tip = document.getElementById('dispTooltip');
+  const item = dispersionModel?.byFgId?.get(Number(fgId));
+  if (!tip || !item) return;
+  tip.innerHTML = buildDispersionTooltipHtml(item, accountId || null, state.settings);
+  tip.hidden = false;
+  tip.setAttribute('aria-hidden', 'false');
+  const pad = 14;
+  const rect = tip.getBoundingClientRect();
+  let left = clientX + 14;
+  let top = clientY + 14;
+  if (left + rect.width > window.innerWidth - pad) left = Math.max(pad, clientX - rect.width - 14);
+  if (top + rect.height > window.innerHeight - pad) top = Math.max(pad, clientY - rect.height - 14);
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+function hideDispTooltip() {
+  const tip = document.getElementById('dispTooltip');
+  if (!tip) return;
+  tip.hidden = true;
+  tip.setAttribute('aria-hidden', 'true');
+}
+
+function buildMultiAccountBadgeHtml(fgId, expandKey = null) {
+  const item = dispersionModel?.byFgId?.get(Number(fgId));
+  if (!item || !item.isMultiAccount) return '';
+  const key = expandKey || `fg:${item.fgId}`;
+  const isOpen = expandedMultiAcctKeys.has(key);
+  const summaryTip = item.tiers
+    .map((t) => `${t.accountShort}: ${fmtUsd(t.simPrice)} (${t.simMargin != null ? fmtPct(t.simMargin, 1) : '—'})`)
+    .join(' · ');
+  const chevron = `<span class="ma-chev" aria-hidden="true">${isOpen ? '▴' : '▾'}</span>`;
+  if (item.hasPriceGap) {
+    return `<button type="button" class="ma-badge ma-btn ma-red${isOpen ? ' is-open' : ''}" data-toggle-ma="${esc(key)}" aria-expanded="${isOpen}" title="Click to ${isOpen ? 'hide' : 'show'} all ${item.tierCount} accounts &amp; prices (${esc(summaryTip)}) · Gap: Δ ${fmtUsd(item.spreadUsd)} / ${item.spreadPts.toFixed(1)} pt">${item.tierCount} accts · Δ ${item.spreadPts.toFixed(1)} pt ${chevron}</button>`;
+  }
+  return `<button type="button" class="ma-badge ma-btn ma-blue${isOpen ? ' is-open' : ''}" data-toggle-ma="${esc(key)}" aria-expanded="${isOpen}" title="Click to ${isOpen ? 'hide' : 'show'} all ${item.tierCount} accounts &amp; prices — all at ${fmtUsd(item.maxPrice)} (${esc(summaryTip)})">${item.tierCount} accts ${chevron}</button>`;
+}
+
+function buildMultiAccountMiniChipsHtml(fgId, expandKey = null, activeAccountId = null) {
+  const item = dispersionModel?.byFgId?.get(Number(fgId));
+  if (!item || !item.isMultiAccount) return '';
+  const key = expandKey || `fg:${item.fgId}`;
+  const isOpen = expandedMultiAcctKeys.has(key);
+  const redTh = state.settings.redThreshold;
+  return `<div class="acct-chip-row ma-expand-tray" data-ma-tray="${esc(key)}"${isOpen ? '' : ' hidden'}>${item.tiers.map((t) => {
+    const lowCls = t.simMargin != null && t.simMargin < redTh ? ' ma-chip-low' : '';
+    const curCls = activeAccountId && t.accountId === activeAccountId ? ' ma-chip-current' : '';
+    const casesStr = t.cases > 0 ? ` · ${fmtQty(t.cases)}cs` : '';
+    const tip = `${t.accountName} (${priceSourceLabel(t.priceSource)}): ${fmtUsd(t.simPrice)}/cs → ${fmtPct(t.simMargin, 1)} margin${t.cases > 0 ? ` · ${fmtQty(t.cases)} cases` : ''}${t.vsHighestUsd < -0.04 ? ` · ${fmtSignedUsd(t.vsHighestUsd)} vs ${item.highestTier.accountShort}` : ''} · Click to inspect & adjust`;
+    return `<button type="button" class="acct-mini ma-chip-btn${lowCls}${curCls}" data-open-ma-acct="${item.fgId}:${esc(t.accountId)}" style="border-left:3px solid ${esc(t.accountColor)}" title="${esc(tip)}">${esc(t.accountShort)} ${fmtUsd(t.simPrice)} · <strong>${fmtPct(t.simMargin, 0)}</strong>${casesStr}</button>`;
+  }).join('')}</div>`;
+}
+
+function buildDispersionWorkspaceHtml(context = 'margins', rows = []) {
+  const disp = dispersionModel;
+  if (!disp) return '';
+  const redTh = state.settings.redThreshold;
+  const yelTh = state.settings.yellowThreshold;
+  const allMulti = disp.multiRows || [];
+  const gapsAll = allMulti.filter((r) => r.hasPriceGap || r.hadBasePriceGap);
+  const belowFloorAll = allMulti.filter((r) => r.hasBelowFloor);
+  const shownGaps = rows.filter((r) => r.hasPriceGap);
+  const shownBelowFloor = rows.filter((r) => r.hasBelowFloor);
+  const totalLift = rows.reduce((s, r) => s + (r.alignToHighestProfitLift || 0), 0);
+  const floorLift = rows.reduce((s, r) => s + (r.liftFloorProfitLift || 0), 0);
+  const hasAnySales = rows.some((r) => r.simCases > 0);
+  const chartLimit = dispUi.showAll ? Math.max(rows.length, 24) : 24;
+  const chartWidth = Math.min(1120, Math.max(660, (document.getElementById('marginsScrollViewport')?.clientWidth || document.getElementById('profitsBody')?.clientWidth || 980) - 36));
+
+  const svgHtml = buildMultiAccountDispersionSvg(rows, {
+    width: chartWidth,
+    metric: dispUi.metric,
+    redThreshold: redTh,
+    yellowThreshold: yelTh,
+    limit: chartLimit,
+    selectedFgId: openDrawerFgId,
+    showLiftCol: hasAnySales,
+  });
+
+  const visibleAccounts = disp.visibleAccounts || [];
+
+  const cardsHtml = rows.length
+    ? rows.map((item) => {
+        const fg = item.fg;
+        const simCls = item.hasAccountPriceSim ? ' mg-sim-active' : '';
+        const gapPill = item.hasPriceGap
+          ? `<span class="ma-badge ${item.hasBelowFloor ? 'ma-red' : 'ma-amber'}">Gap Δ ${fmtUsd(item.spreadUsd)} · ${item.spreadPts.toFixed(1)} pt</span>`
+          : `<span class="ma-badge ma-even">Aligned (Δ $0.00)</span>`;
+        const oppBadge = item.alignToHighestProfitLift >= 1
+          ? `<span class="disp-opp-pill" title="Estimated profit gain over current sales window if lower-priced accounts are raised to ${fmtUsd(item.maxPrice)}">+${fmtCompactUsd(item.alignToHighestProfitLift)} if aligned</span>`
+          : '';
+        return `
+          <div class="multi-group-card disp-item-card${simCls}" data-fg-id="${item.fgId}">
+            <div class="mg-head">
+              <div class="mg-head-left">
+                <span class="mg-title">${esc(item.name)}</span>
+                ${item.sku ? `<span class="sku-tag">${esc(item.sku)}</span>` : ''}
+                <span class="count-chip">${item.tierCount} accounts</span>
+                ${gapPill}
+                ${oppBadge}
+              </div>
+              <div class="mg-head-right" data-stop-drawer="1">
+                <span class="mg-cost-tag">Shared Cost: <strong>${fmtUsd(item.simCost)}</strong> / ${esc(item.uom)}</span>
+                ${item.hasPriceGap ? `<button type="button" class="btn-xs disp-fix-btn" data-disp-fix-one="${item.fgId}:align_highest" title="Simulate raising lower-priced accounts to match ${esc(item.highestTier.accountShort)} (${fmtUsd(item.maxPrice)})">Align &rarr; ${fmtUsd(item.maxPrice)}</button>` : ''}
+                ${item.hasBelowFloor && item.floorPrice ? `<button type="button" class="btn-xs disp-fix-btn disp-fix-red" data-disp-fix-one="${item.fgId}:lift_floor" title="Simulate lifting under-${redTh}% accounts to ${fmtUsd(item.floorPrice)}">Lift &lt;${redTh}%</button>` : ''}
+                <button type="button" class="btn-xs" data-inspect-id="${item.fgId}" title="Open full BOM &amp; multi-account inspector">Inspect &amp; BOM</button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="mg-table disp-card-table">
+                <thead>
+                  <tr>
+                    <th>Account &amp; Source</th>
+                    ${hasAnySales ? '<th class="ctr">Cases</th>' : ''}
+                    <th class="ctr">Price (Test Sim)</th>
+                    <th class="ctr">vs Highest</th>
+                    <th class="ctr">Margin</th>
+                    <th class="ctr">Profit / cs</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${item.tiers.map((t) => {
+                    const isModified = Math.abs(t.totalPriceDelta || 0) >= 0.005;
+                    const driftNote = Math.abs(t.billedVsCatalog || 0) >= 0.25
+                      ? `<span class="sub-val amber" title="Actual billed avg differs from Wherefour catalog/tier price (${fmtUsd(t.catalogPrice)})">${fmtSignedUsd(t.billedVsCatalog)} vs list ${fmtUsd(t.catalogPrice)}</span>`
+                      : '';
+                    const simSub = isModified
+                      ? `<span class="sub-val amber">was ${fmtUsd(t.basePrice)} (${fmtSignedUsd(t.totalPriceDelta)})</span>`
+                      : '';
+                    const mSub = isModified && t.baseMargin != null && Math.abs((t.simMargin ?? 0) - t.baseMargin) >= 0.1
+                      ? `<span class="sub-val">was ${fmtPct(t.baseMargin, 1)}</span>`
+                      : '';
+                    return `
+                      <tr class="${isModified ? 'row-sim-affected' : ''}">
+                        <td>
+                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                            <span class="acct-badge">
+                              <span class="acct-dot" style="background:${esc(t.accountColor)}"></span>
+                              ${esc(t.accountName)}
+                            </span>
+                            <span class="src-tag src-${esc(t.priceSource)}">${esc(priceSourceLabel(t.priceSource))}</span>
+                          </div>
+                          ${driftNote}
+                        </td>
+                        ${hasAnySales ? `<td class="ctr num"><strong>${t.cases > 0 ? fmtQty(t.cases) : '—'}</strong>${t.cases > 0 ? `<span class="sub-val">${fmtCompactUsd(t.revenue)}</span>` : '<span class="sub-val">0 in window</span>'}</td>` : ''}
+                        <td class="ctr" data-stop-drawer="1">
+                          <div class="pl-price-ctrl disp-price-ctrl">
+                            <button type="button" class="btn-lstep" data-acct-pstep="${item.fgId}:${esc(t.accountId)}:-1" title="Subtract $1/cs for ${esc(t.accountName)}">&minus;$1</button>
+                            <input type="number" step="0.01" min="0" class="inline-input lever-in ${isModified ? 'modified' : ''}" data-acct-price="${item.fgId}:${esc(t.accountId)}" value="${t.simPrice.toFixed(2)}" aria-label="Simulated price for ${esc(item.name)} on ${esc(t.accountName)}" />
+                            <button type="button" class="btn-lstep" data-acct-pstep="${item.fgId}:${esc(t.accountId)}:1" title="Add $1/cs for ${esc(t.accountName)}">+$1</button>
+                          </div>
+                          ${simSub}
+                        </td>
+                        <td class="ctr">
+                          ${t.vsHighestUsd < -0.04
+                            ? `<span class="sub-val up" style="display:inline;font-size:12px;font-weight:800">${fmtSignedUsd(t.vsHighestUsd)}</span><span class="sub-val up">${t.vsHighestPts.toFixed(1)} pt${t.alignToHighestLift >= 1 ? ` · +${fmtCompactUsd(t.alignToHighestLift)}` : ''}</span>`
+                            : `<span class="sub-val down" style="display:inline;font-size:11.5px;font-weight:700">Top price</span>`}
+                        </td>
+                        <td class="ctr">
+                          <span class="margin-pill mp-${t.simBand}">${fmtPct(t.simMargin, 1)}</span>
+                          ${mSub}
+                        </td>
+                        <td class="ctr num">
+                          <strong>${t.simProfit != null ? fmtSignedUsd(t.simProfit) : '—'}</strong>
+                          ${t.cases > 0 ? `<span class="sub-val">${fmtSignedUsd(t.profit, 0)} tot</span>` : ''}
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }).join('')
+    : '<div class="table-card" style="padding:28px;text-align:center"><span class="muted">No multi-account items match this filter or search.</span></div>';
+
+  return `
+    <div class="disp-workspace" data-disp-ctx="${esc(context)}">
+      <section class="disp-chart-card">
+        <div class="disp-chart-head">
+          <div class="disp-chart-title-wrap">
+            <h3>Multi-Account Price Dispersion ${helpDotHtml('multiAccountDispersion')}</h3>
+            <span class="muted" style="font-size:12px">
+              <strong>${shownGaps.length}</strong> with price gaps ·
+              <strong style="color:${shownBelowFloor.length > 0 ? 'var(--red)' : 'var(--green)'}">${shownBelowFloor.length}</strong> under ${redTh}% floor
+              ${totalLift >= 1 ? ` · Aligning lower accounts adds <strong style="color:var(--green)">+${fmtCompactUsd(totalLift)}</strong> profit` : ''}
+            </span>
+          </div>
+          <div class="disp-chart-actions" data-stop-drawer="1">
+            ${shownGaps.length > 0 ? `<button type="button" class="btn-sm btn-primary" data-disp-bulk-fix="align_highest" data-disp-ctx="${esc(context)}" title="Test raising every lower-priced account in this view to match each item's highest account price (read-only sandbox)">Test: Align All to Highest${totalLift >= 1 ? ` (+${fmtCompactUsd(totalLift)})` : ''}</button>` : ''}
+            ${shownBelowFloor.length > 0 ? `<button type="button" class="btn-sm btn-outline" data-disp-bulk-fix="lift_floor" data-disp-ctx="${esc(context)}" title="Test lifting only accounts below ${redTh}% up to the ${redTh}% margin floor">Test: Lift &lt;${redTh}% Tiers${floorLift >= 1 ? ` (+${fmtCompactUsd(floorLift)})` : ''}</button>` : ''}
+            <button type="button" class="btn-sm btn-outline" data-disp-copy-plan="${esc(context)}" title="Copy a Wherefour price-update action checklist to clipboard">Copy Fix List</button>
+          </div>
+        </div>
+
+        <div class="disp-controls-bar" data-stop-drawer="1">
+          <div class="disp-ctrl-left">
+            <div class="disp-seg" role="group" aria-label="Dispersion chart axis">
+              <button type="button" class="disp-seg-btn ${dispUi.metric === 'margin' ? 'active' : ''}" data-disp-metric="margin">Margin % Spread</button>
+              <button type="button" class="disp-seg-btn ${dispUi.metric === 'price' ? 'active' : ''}" data-disp-metric="price">Price $/cs Spread</button>
+            </div>
+            <div class="filter-pills">
+              <button type="button" class="fpill ${dispUi.filterMode === 'gaps' ? 'active' : ''}" data-disp-filter="gaps">Price Gaps (${gapsAll.length})</button>
+              <button type="button" class="fpill ${dispUi.filterMode === 'shared' ? 'active' : ''}" data-disp-filter="shared">All Multi-Account (${allMulti.length})</button>
+              <button type="button" class="fpill fpill-red ${dispUi.filterMode === 'below_floor' ? 'active' : ''}" data-disp-filter="below_floor">Any Tier &lt;${redTh}% (${belowFloorAll.length})</button>
+            </div>
+          </div>
+
+          <div class="disp-ctrl-right">
+            <label class="disp-sort-lbl">
+              Sort
+              <select class="select-sm" data-disp-sort="1" aria-label="Sort multi-account dispersion">
+                <option value="spread_pts" ${dispUi.sortMode === 'spread_pts' ? 'selected' : ''}>Widest Margin Gap</option>
+                <option value="spread_usd" ${dispUi.sortMode === 'spread_usd' ? 'selected' : ''}>Widest $ Spread</option>
+                <option value="lowest_margin" ${dispUi.sortMode === 'lowest_margin' ? 'selected' : ''}>Lowest Tier Margin</option>
+                ${hasAnySales ? `<option value="lift" ${dispUi.sortMode === 'lift' ? 'selected' : ''}>Highest Profit Upside</option>` : ''}
+                ${hasAnySales ? `<option value="volume" ${dispUi.sortMode === 'volume' ? 'selected' : ''}>Highest Case Volume</option>` : ''}
+                <option value="name" ${dispUi.sortMode === 'name' ? 'selected' : ''}>Product Name</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="disp-chart-mount">${svgHtml}</div>
+
+        <div class="disp-legend-bar">
+          <div class="disp-legend-accts">
+            ${visibleAccounts.map((a) => `<span><i class="acct-dot" style="background:${esc(a.color || '#334155')}"></i>${esc(accountDisplayLabel(a))}</span>`).join('')}
+          </div>
+          <div class="disp-legend-right">
+            <span>Showing ${Math.min(rows.length, chartLimit)} of ${rows.length} products · Click any dot or row to inspect</span>
+            ${rows.length > 24 ? `<button type="button" class="btn-xs" data-disp-toggle-all="1">${dispUi.showAll ? 'Show Top 24' : `Show All (${rows.length})`}</button>` : ''}
+          </div>
+        </div>
+      </section>
+
+      <div class="disp-cards-stack">
+        ${cardsHtml}
+      </div>
+    </div>
+  `;
+}
+
 function renderMarginsTab() {
   renderAccountBar();
 
@@ -1371,7 +1802,7 @@ function renderMarginsTab() {
   else if (mf === 'low') rows = rows.filter((r) => r.margin != null && r.margin < state.settings.redThreshold);
   else if (mf === 'watch') rows = rows.filter((r) => r.margin != null && r.margin >= state.settings.redThreshold && r.margin < state.settings.yellowThreshold);
   else if (mf === 'healthy') rows = rows.filter((r) => r.margin != null && r.margin >= state.settings.yellowThreshold);
-  else if (mf === 'multi') rows = rows.filter((r) => r.fg.customAccounts.some((ca) => isAccountVisibleInCurrentMode(ca.accountId)));
+  else if (mf === 'multi') rows = rows.filter((r) => Boolean(dispersionModel?.byFgId?.get(r.fg.id)?.isMultiAccount));
   else if (mf === 'stale') rows = rows.filter((r) => r.fg.isStale);
   else if (mf === 'wodrift') rows = rows.filter((r) => r.fg.woDiffPct != null && Math.abs(r.fg.woDiffPct) >= 15);
   else if (mf === 'redflag') rows = rows.filter((r) => r.fg.bucket === 'RED_FLAG_REVIEW_FG' || r.fg.flags.includes('NO_LABOR'));
@@ -1427,6 +1858,7 @@ function renderMarginsTab() {
       Math.abs(f.whatIfPriceDelta || 0) >= 0.005 ||
       f.hasProductSim ||
       Object.prototype.hasOwnProperty.call(whatIfPriceDeltas, f.id) ||
+      Boolean(whatIfAccountPriceDeltas[f.id] && Object.keys(whatIfAccountPriceDeltas[f.id]).length > 0) ||
       Object.prototype.hasOwnProperty.call(whatIfProductSims, f.id) ||
       Object.prototype.hasOwnProperty.call(forecastAssumptions.itemOverrides || {}, f.id) ||
       cachedAffectedProfitFgIds.has(f.id)
@@ -1483,87 +1915,28 @@ function renderMarginsTab() {
   //   1) Multi-Account filter -> grouped by Product card
   //   2) All other All Accounts views -> grouped by Customer card in account order
   const hasCatalog = Object.keys(state.catalog.items).length > 0;
-  const useGroupedMultiView = mf === 'multi' && isAllMode && hasCatalog;
+  const useGroupedMultiView = mf === 'multi' && hasCatalog;
   const useGroupedAcctView = !useGroupedMultiView && isAllMode && hasCatalog;
   if (tableCard) tableCard.hidden = useGroupedMultiView || useGroupedAcctView;
   if (multiList) multiList.hidden = !(useGroupedMultiView || useGroupedAcctView);
 
   if (useGroupedMultiView) {
     if (inactiveSec) inactiveSec.hidden = true;
-    const byFg = new Map();
-    for (const r of mainRows) {
-      if (!byFg.has(r.fg.id)) byFg.set(r.fg.id, { fg: r.fg, entries: [] });
-      byFg.get(r.fg.id).entries.push(r);
-    }
-    const groups = [...byFg.values()];
-    for (const g of groups) {
-      // Keep default account first, then follow the configured customer order
-      g.entries.sort((a, b) => {
-        const oa = acctOrderMap.get(a.accountId) ?? 999;
-        const ob = acctOrderMap.get(b.accountId) ?? 999;
-        if (oa !== ob) return oa - ob;
-        return (a.margin ?? 9999) - (b.margin ?? 9999);
-      });
-      g.minMargin = Math.min(...g.entries.map((e) => e.margin ?? 9999));
-    }
-    groups.sort((a, b) => {
-      if (prefs.sortBy === 'name') return a.fg.name.localeCompare(b.fg.name) * dir;
-      if (prefs.sortBy === 'cost') return ((a.fg.whatIfUnit || 0) - (b.fg.whatIfUnit || 0)) * dir;
-      return (a.minMargin - b.minMargin) * dir;
+    const dispRows = selectDispersionRows(dispersionModel, {
+      filterMode: dispUi.filterMode,
+      sortMode: dispUi.sortMode,
+      search: q,
+      salesOnly: false,
     });
-
+    const scopedRows = !isAllMode
+      ? dispRows.filter((item) => item.tiers.some((t) => t.accountId === prefs.accountView))
+      : dispRows;
+    const gapsCnt = scopedRows.filter((r) => r.hasPriceGap).length;
     document.getElementById('marginsCountNote').textContent =
-      `Showing ${groups.length} multi-account products (${mainRows.length} account-price rows) · Click any card for full recipe`;
-
-    if (!groups.length) {
-      multiList.innerHTML = '<div class="table-card" style="padding:28px;text-align:center" class="muted">No multi-account products match your search.</div>';
-      return;
-    }
-
-    multiList.innerHTML = groups.map(({ fg, entries }) => `
-      <div class="multi-group-card" data-fg-id="${fg.id}">
-        <div class="mg-head">
-          <div class="mg-head-left">
-            <span class="mg-title">${esc(fg.name)}</span>
-            ${fg.sku ? `<span class="sku-tag">${esc(fg.sku)}</span>` : ''}
-            <span class="count-chip">${entries.length} accounts</span>
-          </div>
-          <div class="mg-head-right">
-            <span class="mg-cost-tag">Shared Cost: <strong>${fmtUsd(fg.whatIfUnit)}</strong> / ${esc(fg.uom || 'unit')}</span>
-            ${buildMixBarHtml(fg)}
-          </div>
-        </div>
-        <div class="table-scroll">
-          <table class="mg-table">
-            <thead>
-              <tr>
-                <th>Account</th>
-                <th class="ctr">Price</th>
-                <th class="ctr">vs US Foods</th>
-                <th class="ctr">Margin</th>
-                <th class="ctr">Profit</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${entries.map((r) => `
-                <tr>
-                  <td>
-                    <span class="acct-badge">
-                      <span class="acct-dot" style="background:${esc(r.accountColor)}"></span>
-                      ${esc(r.accountName)}
-                    </span>
-                  </td>
-                  <td class="ctr"><strong>${r.price > 0 ? fmtUsd(r.price) : '—'}</strong></td>
-                  <td class="ctr">${r.isDefaultAccount ? '<span class="muted">Base price</span>' : `<span class="${r.vsDefault > 0 ? 'sub-val down' : 'sub-val up'}" style="display:inline;font-size:12px">${fmtSignedUsd(r.vsDefault)}</span>`}</td>
-                  <td class="ctr"><span class="margin-pill mp-${r.band}">${fmtPct(r.margin)}</span></td>
-                  <td class="ctr"><strong>${r.profit != null ? fmtSignedUsd(r.profit) : '—'}</strong></td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `).join('');
+      `Showing ${scopedRows.length} multi-account products` +
+      (gapsCnt > 0 ? ` (${gapsCnt} with price/margin gaps)` : ' (all priced evenly)') +
+      ' · Adjust any account price inline or click any dot/card to inspect BOM';
+    multiList.innerHTML = buildDispersionWorkspaceHtml('margins', scopedRows);
     return;
   }
 
@@ -1603,9 +1976,12 @@ function renderMarginsTab() {
       openDrawerFgId === f.id ? 'row-selected' : '',
     ].filter(Boolean).join(' ');
 
-    // Badges on product name (technical BOM / audit flags appear only in Admin Mode)
+    // Badges on product name (clickable multi-account button always visible; technical BOM flags Admin only)
+    const maKey = `m:${r.rowKey}`;
     const badges = [];
     if (f.sku) badges.push(`<span class="sku-tag">${esc(f.sku)}</span>`);
+    const maBadge = buildMultiAccountBadgeHtml(f.id, maKey);
+    if (maBadge) badges.push(maBadge);
     if (prefs.editUnlocked) {
       if (f.bucket === 'RED_FLAG_REVIEW_FG') badges.push(`<span class="flag-pill fp-red" title="${esc(f.flags.join(', '))}">BOM Flag</span>`);
       else if (f.bucket === 'NO_ACTIVE_BOM_FG') badges.push(`<span class="flag-pill fp-gray">No BOM</span>`);
@@ -1615,14 +1991,8 @@ function renderMarginsTab() {
       }
     }
 
-    // Inline mini-chips for OTHER visible custom account margins when viewing US Foods
-    let acctChips = '';
-    const visCustom = f.customAccounts.filter((ca) => isAccountVisibleInCurrentMode(ca.accountId));
-    if (prefs.accountView === defId && visCustom.length > 0) {
-      acctChips = `<div class="acct-chip-row">${visCustom.map((ca) =>
-        `<span class="acct-mini" style="border-left:3px solid ${esc(ca.color)}" title="${esc(ca.accountName)}: ${fmtUsd(ca.price)} → ${fmtPct(ca.margin)} margin (${fmtSignedUsd(ca.vsDefault)} vs USF)">${esc(ca.shortName)} ${fmtUsd(ca.price)} · <strong>${fmtPct(ca.margin)}</strong></span>`
-      ).join('')}</div>`;
-    }
+    // Collapsible tray of ALL visible accounts carrying/buying this item (toggled by clicking the N accts button!)
+    const acctChips = buildMultiAccountMiniChipsHtml(f.id, maKey, r.accountId);
 
     // Price subtitle
     let priceSub = '';
@@ -1827,6 +2197,11 @@ function renderMarginsTab() {
    ========================================================================== */
 
 const METRIC_TIPS = {
+  multiAccountDispersion: {
+    title: 'Multi-Account Price Dispersion',
+    body: 'Shows every Finished Good carried or ordered by 2+ customer accounts — combining actual billed Wherefour Sales Orders, Wherefour Price Tiers, and customer catalogs against the exact same shared BOM cost.',
+    ex: 'Longer bars mean wider price and margin gaps between accounts. Adjust any account price inline or use 1-click Align to Highest / Lift Under-Floor to test closing the gap (read-only sandbox; Wherefour is never changed).',
+  },
   realMargin: {
     title: 'Real Blended Margin vs. Catalog Avg',
     body: 'Weighted by actual sales dollars: Total Gross Profit ÷ Total Revenue. High-volume sellers have a much bigger impact here than slow movers.',
@@ -2389,7 +2764,23 @@ function renderProfitsTab() {
     </tr>
   `;
 
-  if (subView === 'customers') {
+  if (subView === 'multi') {
+    const dispRows = selectDispersionRows(dispersionModel, {
+      filterMode: dispUi.filterMode,
+      sortMode: dispUi.sortMode,
+      search: q,
+      salesOnly: false,
+    });
+    const scopedRows = prefs.accountView && prefs.accountView !== 'all'
+      ? dispRows.filter((item) => item.tiers.some((t) => t.accountId === prefs.accountView))
+      : dispRows;
+    const gapsCnt = scopedRows.filter((r) => r.hasPriceGap).length;
+    countNote =
+      `Showing ${scopedRows.length} multi-account products` +
+      (gapsCnt > 0 ? ` (${gapsCnt} with price/margin gaps)` : ' (all priced evenly)') +
+      ' · Adjust any account price inline or click a dot/card to inspect';
+    tableHtml = `<div class="disp-scroll-viewport" id="profitsTableCard">${buildDispersionWorkspaceHtml('profits', scopedRows)}</div>`;
+  } else if (subView === 'customers') {
     let custs = pm.customerRows.slice();
     if (q) {
       custs = custs.filter((c) =>
@@ -2566,8 +2957,13 @@ function renderProfitsTab() {
       const isRowPaused = pausedSimFgIds.has(r.fgId) || !simEnabled;
       const hasDirectSkuSim =
         Object.prototype.hasOwnProperty.call(whatIfPriceDeltas, r.fgId) ||
+        Boolean(whatIfAccountPriceDeltas[r.fgId] && Object.keys(whatIfAccountPriceDeltas[r.fgId]).length > 0) ||
         Object.prototype.hasOwnProperty.call(whatIfProductSims, r.fgId) ||
         Object.prototype.hasOwnProperty.call(forecastAssumptions.itemOverrides || {}, r.fgId);
+      const dispItem = dispersionModel?.byFgId?.get(r.fgId) || null;
+      const maKey = `p:${r.fgId}`;
+      const maBadgeHtml = buildMultiAccountBadgeHtml(r.fgId, maKey);
+      const maChipsHtml = buildMultiAccountMiniChipsHtml(r.fgId, maKey, prefs.accountView !== 'all' ? prefs.accountView : null);
       const shareW = Math.min(100, (Math.abs(r.profitSharePct || 0) / maxAbsShare) * 100);
       const dragCls = r.marginDragPts < -0.1 ? 'up' : r.marginDragPts > 0.1 ? 'down' : '';
       const unitCostDelta = (r.unitCost ?? 0) - (r.baseUnitCost ?? 0);
@@ -2575,11 +2971,13 @@ function renderProfitsTab() {
       const simRowCls = affected ? (isRowPaused ? 'row-sim-paused' : 'row-sim-affected') : '';
       const priceDiffNote = r.isPriceOverridden
         ? `<span class="sub-val amber">sim ${fmtSignedUsd(r.priceDelta, 2)}/cs (was ${fmtUsd(r.baseAvgBilledPrice)})</span>`
-        : pm.hasAnyWhatIf && Math.abs(unitCostDelta) >= 0.005
-          ? `<span class="sub-val amber">cost ${fmtUsd(r.unitCost)} (${fmtSignedUsd(unitCostDelta, 2)})</span>`
-          : r.priceVsCatalog != null && Math.abs(r.priceVsCatalog) >= 0.25
-            ? `<span class="sub-val">${fmtSignedUsd(r.priceVsCatalog)} vs list</span>`
-            : `<span class="sub-val">cost ${fmtUsd(r.unitCost)}</span>`;
+        : dispItem?.hasPriceGap
+          ? `<span class="sub-val ${dispItem.hasBelowFloor ? 'up' : 'amber'}" title="Different prices across ${dispItem.tierCount} accounts">${fmtUsd(dispItem.minPrice)}–${fmtUsd(dispItem.maxPrice)} (${dispItem.tierCount} accts)</span>`
+          : pm.hasAnyWhatIf && Math.abs(unitCostDelta) >= 0.005
+            ? `<span class="sub-val amber">cost ${fmtUsd(r.unitCost)} (${fmtSignedUsd(unitCostDelta, 2)})</span>`
+            : r.priceVsCatalog != null && Math.abs(r.priceVsCatalog) >= 0.25
+              ? `<span class="sub-val">${fmtSignedUsd(r.priceVsCatalog)} vs list</span>`
+              : `<span class="sub-val">cost ${fmtUsd(r.unitCost)}</span>`;
       const casesSubNote = pm.hasAnyWhatIf && Math.abs(casesDelta) >= 0.05
         ? `<span class="sub-val amber">sim ${casesDelta > 0 ? '+' : ''}${fmtQty(casesDelta)} (was ${fmtQty(r.baseCasesSold)})</span>`
         : `<span class="sub-val">${r.orderCount} ${r.orderCount === 1 ? 'order' : 'orders'}</span>`;
@@ -2591,7 +2989,9 @@ function renderProfitsTab() {
                 <div class="prod-name" title="${esc(r.name)}">
                   <span class="pl-prod-title">${esc(r.name)}</span>
                   ${r.sku ? `<span class="sku-tag">${esc(r.sku)}</span>` : ''}
+                  ${maBadgeHtml}
                 </div>
+                ${maChipsHtml}
                 <div class="profit-share-bar" title="${fmtPct(r.profitSharePct, 1)} share of positive gross profit">
                   <div class="profit-share-fill ${r.profit < 0 ? 'loss' : ''}" style="width:${shareW.toFixed(1)}%"></div>
                 </div>
@@ -2741,6 +3141,7 @@ function renderProfitsTab() {
         <button type="button" class="fpill ${subView === 'products' ? 'active' : ''}" data-psub="products">By Product (${pm.productRows.length})</button>
         <button type="button" class="fpill ${subView === 'customers' ? 'active' : ''}" data-psub="customers">By Customer (${pm.customerRows.length})</button>
         <button type="button" class="fpill fpill-red ${subView === 'drains' ? 'active' : ''}" data-psub="drains">Money Losers &amp; Drags</button>
+        <button type="button" class="fpill fpill-cyan ${subView === 'multi' ? 'active' : ''}" data-psub="multi">Multi-Account Spread (${dispersionModel?.summary?.discrepancyCount || dispersionModel?.summary?.multiCount || 0})</button>
       </div>
 
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;justify-content:flex-end">
@@ -3803,6 +4204,9 @@ function renderPlanningStudio() {
             <button type="button" class="btn-xs pl-head-btn ${showSavedPlansDrawer ? 'active' : ''}" id="btnToggleSavedPlans" aria-expanded="${String(showSavedPlansDrawer)}">
               Saved Plans (${savedList.length})
             </button>
+            <button type="button" class="btn-xs pl-head-btn pl-head-btn-accent" data-open-explore="1" title="Open full-screen Explore Studio scatter map">
+              Explore Map &#8599;
+            </button>
             <button type="button" class="btn-xs pl-head-btn pl-head-btn-accent" data-open-plmodal="stress" title="Open interactive Forecasting &amp; Planning Test Lab">
               Test Lab &#8599;
             </button>
@@ -4150,8 +4554,10 @@ function renderPlanningTable() {
               <div class="prod-name" title="${esc(r.name)}">
                 <span class="pl-prod-title ${isActiveStopped ? 'pl-struck' : ''}">${esc(r.name)}</span>
                 ${r.sku ? `<span class="sku-tag">${esc(r.sku)}</span>` : ''}
+                ${buildMultiAccountBadgeHtml(r.fgId, `pl:${r.fgId}`)}
                 ${isActiveStopped ? '<span class="flag-pill fp-red">STOPPED</span>' : ''}
               </div>
+              ${buildMultiAccountMiniChipsHtml(r.fgId, `pl:${r.fgId}`, prefs.accountView !== 'all' ? prefs.accountView : null)}
               <span class="sub-val">
                 Cost ${fmtUsd(r.simCost)}${Math.abs(r.costDelta || 0) >= 0.005 ? ` <span class="${r.costDelta < 0 ? 'down' : 'up'}">(${fmtSignedUsd(r.costDelta, 2)})</span>` : ''} · ${r.baseProfitPerLaborHr != null ? `${fmtUsd(r.baseProfitPerLaborHr, 0)}/hr` : '0 labor'}${r.marginDragPts < -0.1 ? ` · <span class="up">${r.marginDragPts.toFixed(2)} pt drag</span>` : ''}
               </span>
@@ -4334,7 +4740,7 @@ function solveActiveOptimizer(rows) {
   });
 }
 
-function runStrategyDial({ liveDrag = false, fromModal = false } = {}) {
+function runStrategyDial({ liveDrag = false, fromModal = false, fromExplore = false } = {}) {
   if (!planModel?.rows) return;
   const isOff = (Number(optState.dialPct) || 0) <= 0;
 
@@ -4376,10 +4782,14 @@ function runStrategyDial({ liveDrag = false, fromModal = false } = {}) {
     if (dialValEl) dialValEl.textContent = dialTxt;
     const modalDialValEl = document.getElementById('modalDialVal');
     if (modalDialValEl) modalDialValEl.textContent = dialTxt;
+    const exDialValEl = document.getElementById('exDialVal');
+    if (exDialValEl) exDialValEl.textContent = dialTxt;
     const mainSlider = document.getElementById('plStrategyDialSlider');
-    if (mainSlider && fromModal) mainSlider.value = String(optState.dialPct);
+    if (mainSlider && (fromModal || fromExplore)) mainSlider.value = String(optState.dialPct);
     const modalSlider = document.getElementById('modalDialSlider');
     if (modalSlider && !fromModal) modalSlider.value = String(optState.dialPct);
+    const exSlider = document.getElementById('exDialSlider');
+    if (exSlider && !fromExplore) exSlider.value = String(optState.dialPct);
 
     document.querySelectorAll('[data-dial-snap]').forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.dialSnap) === optState.dialPct);
@@ -4393,6 +4803,9 @@ function runStrategyDial({ liveDrag = false, fromModal = false } = {}) {
     renderPlanningTable();
     if (!document.getElementById('planningModal')?.hidden) {
       refreshPlanningModalLive({ keepShockSliders: false });
+    }
+    if (!document.getElementById('exploreModal')?.hidden) {
+      refreshExploreModalLive({ keepSliders: Boolean(fromExplore) });
     }
   } else {
     renderAll();
@@ -4908,7 +5321,7 @@ function buildMarginHistogramSvg(histogram, metric = 'rev') {
 }
 
 function openPlanningModal(tab = 'stress') {
-  planningModalTab = tab === 'frontier' ? 'stress' : tab;
+  planningModalTab = (tab === 'frontier' || tab === 'explore') ? 'stress' : tab;
   renderPlanningModal();
   document.getElementById('planningModal').hidden = false;
 }
@@ -5098,6 +5511,714 @@ function buildStressDynamicResultsHtml() {
       </div>
     </div>
   `;
+}
+
+function computeExploreFilteredCohort(allSkus, redTh) {
+  const q = labExploreState.search.trim().toLowerCase();
+  const brushSet = Array.isArray(labExploreState.brushedFgIds) && labExploreState.brushedFgIds.length
+    ? new Set(labExploreState.brushedFgIds.map(Number))
+    : null;
+  const qc = labExploreState.quickCohort;
+  const sortedCases = allSkus.map((s) => s.baseCases).filter((v) => v > 0).sort((a, b) => a - b);
+  const medianCases = sortedCases.length ? sortedCases[Math.floor(sortedCases.length / 2)] : 100;
+
+  const matched = allSkus.filter((s) => {
+    if (brushSet && !brushSet.has(s.fgId)) return false;
+    if (qc === 'under_floor' && !(s.simMargin < redTh)) return false;
+    if (qc === 'losers' && !(s.simMargin < 0 || s.simProfit < -0.01)) return false;
+    if (qc === 'high_vol_thin' && !(s.simCases >= medianCases && s.simMargin < redTh)) return false;
+    if (qc === 'multi_gap' && !s.hasPriceGap) return false;
+    if (qc === 'changed' && !s.isSimulated) return false;
+    if (q) {
+      const hit =
+        s.name.toLowerCase().includes(q) ||
+        s.sku.toLowerCase().includes(q) ||
+        s.topAccountName.toLowerCase().includes(q) ||
+        s.leafNamesLower.some((ln) => ln.includes(q));
+      if (!hit) return false;
+    }
+    return true;
+  });
+
+  const isFiltered = Boolean(brushSet || qc || q);
+  return {
+    matchedSkus: matched,
+    matchedIds: isFiltered ? new Set(matched.map((s) => s.fgId)) : null,
+    isFiltered,
+    brushCount: brushSet ? brushSet.size : 0,
+    summary: summarizeExploreCohort(matched, allSkus),
+  };
+}
+
+function buildExploreLegendStripHtml(colorBy, redTh, yelTh, clampedCount = 0) {
+  let items = '';
+  if (colorBy === 'customer') {
+    const visAccts = getVisiblePlanningAccounts();
+    items = visAccts.slice(0, 7).map((a) => `<span><i class="pg-leg-dot" style="background:${esc(a.color || '#2744b8')}"></i>${esc(accountDisplayLabel(a))}</span>`).join('');
+  } else if (colorBy === 'costBucket') {
+    items = Object.values(COST_BUCKET_META).slice(0, 4).map((b) => `<span><i class="pg-leg-dot" style="background:${b.color}"></i>${esc(b.label)}</span>`).join('');
+  } else if (colorBy === 'abc') {
+    items = `
+      <span><i class="pg-leg-dot" style="background:#157a3c"></i>Class A (Top 80% Profit)</span>
+      <span><i class="pg-leg-dot" style="background:#2744b8"></i>Class B (Next 15%)</span>
+      <span><i class="pg-leg-dot" style="background:#b45309"></i>Class C (Tail 5% &amp; Losers)</span>
+    `;
+  } else if (colorBy === 'sim') {
+    items = `
+      <span><i class="pg-leg-dot" style="background:#157a3c"></i>Planned Profit Gain</span>
+      <span><i class="pg-leg-dot" style="background:#c81e1e"></i>Planned Profit Hit</span>
+      <span><i class="pg-leg-dot" style="background:#94a3b8"></i>Unchanged</span>
+    `;
+  } else {
+    items = `
+      <span><i class="pg-leg-dot" style="background:#157a3c"></i>Healthy (&ge;${yelTh}%)</span>
+      <span><i class="pg-leg-dot" style="background:#b45309"></i>Watch (${redTh}&ndash;${yelTh}%)</span>
+      <span><i class="pg-leg-dot" style="background:#c81e1e"></i>Low (&lt;${redTh}%)</span>
+      <span><i class="pg-leg-dot" style="background:#7f1d1d"></i>Below Cost (&lt;0%)</span>
+    `;
+  }
+  const clampNote = clampedCount > 0 ? ` · ${clampedCount} extreme ${clampedCount === 1 ? 'outlier' : 'outliers'} pinned to -50% rail` : '';
+  return `
+    <div class="pg-pane-legend">
+      <div class="pg-leg-items">${items}</div>
+      <span>Drag on plot to brush cohort (Shift+Drag adds) · Click bubble to adjust inline${esc(clampNote)}</span>
+    </div>
+  `;
+}
+
+function buildExplorePlanningDockHtml(allSkus, cohort, redTh) {
+  const selId = labExploreState.selectedFgId;
+  const selectedSku = selId != null ? allSkus.find((s) => s.fgId === selId) : null;
+
+  if (selectedSku) {
+    const s = selectedSku;
+    const pr = s.planRow;
+    const isStopped = pr.savedOverride?.mode === 'drop';
+    const ovMode = pr.savedOverride?.mode || 'auto';
+    const ovE = pr.savedOverride?.elasticity;
+    const sensVal = ovMode === 'keep' ? 'keep' : ovE != null ? `e:${ovE}` : 'auto';
+    const floorPrice = s.priceToFloor;
+    const optPrice = s.optimalPrice;
+    return `
+      <div class="ex-plan-dock ex-plan-dock-sku">
+        <div class="ex-dock-sku-left">
+          <div class="ex-dock-sku-title">
+            <strong>${esc(s.name)}</strong>
+            ${s.sku ? `<span class="sku-tag">${esc(s.sku)}</span>` : ''}
+            <span class="flag-pill fp-indigo">Class ${esc(s.abcClass)}</span>
+            ${s.tierCount >= 2 ? `<span class="ma-badge ${s.hasPriceGap ? 'ma-red' : 'ma-blue'}">${s.tierCount} accts${s.hasPriceGap ? ` · Δ ${s.tierSpreadPts.toFixed(1)} pt` : ''}</span>` : ''}
+            ${isStopped ? '<span class="flag-pill fp-red">STOPPED</span>' : ''}
+          </div>
+          <div class="ex-dock-sku-stats num">
+            <span>Cost <strong>${fmtUsd(s.simCost)}</strong></span>
+            <span>&middot;</span>
+            <span>Cases <strong>${fmtQty(s.simCases)}</strong>${Math.abs(s.casesDelta) >= 0.5 ? ` (${s.volumeChangePct >= 0 ? '+' : ''}${s.volumeChangePct.toFixed(0)}%)` : ''}</span>
+            <span>&middot;</span>
+            <span>Rev <strong>${fmtCompactUsd(s.simRevenue)}</strong></span>
+            <span>&middot;</span>
+            <span>Profit <strong style="color:${s.simProfit < 0 ? 'var(--red)' : 'var(--green)'}">${fmtSignedUsd(s.simProfit, 0)}</strong>${Math.abs(s.profitDelta) >= 1 ? ` (${fmtSignedUsd(s.profitDelta, 0)})` : ''}</span>
+            <span>&middot;</span>
+            <span>$/Hr <strong>${s.simProfitPerHr != null ? `$${Math.round(s.simProfitPerHr)}/hr` : '—'}</strong></span>
+          </div>
+        </div>
+
+        <div class="ex-dock-sku-ctrls">
+          <div class="pl-price-ctrl">
+            <button type="button" class="btn-lstep" data-ex-sku-pstep="${s.fgId}:-1" ${isStopped ? 'disabled' : ''}>&minus;$1</button>
+            <span class="pwb-input-wrap has-prefix pl-tbl-input-wrap">
+              <span class="pwb-affix pwb-affix-left">$</span>
+              <input type="number" step="0.25" min="0" class="inline-input lever-in ${Math.abs(s.priceDelta) >= 0.01 ? 'modified' : ''}" data-ex-sku-price="${s.fgId}" value="${s.simPrice.toFixed(2)}" ${isStopped ? 'disabled' : ''} aria-label="Planned price for ${esc(s.name)}" />
+            </span>
+            <button type="button" class="btn-lstep" data-ex-sku-pstep="${s.fgId}:1" ${isStopped ? 'disabled' : ''}>+$1</button>
+          </div>
+
+          <div class="pl-price-ctrl">
+            <button type="button" class="btn-lstep" data-ex-sku-mstep="${s.fgId}:-1" ${isStopped ? 'disabled' : ''}>&minus;1%</button>
+            <span class="pwb-input-wrap has-suffix pl-tbl-input-wrap">
+              <input type="number" step="0.5" min="-50" max="95" class="inline-input lever-in pl-m-in mp-in-${s.simBand}" data-ex-sku-margin="${s.fgId}" value="${s.simMargin.toFixed(1)}" ${isStopped ? 'disabled' : ''} aria-label="Planned margin for ${esc(s.name)}" />
+              <span class="pwb-affix pwb-affix-right">%</span>
+            </span>
+            <button type="button" class="btn-lstep" data-ex-sku-mstep="${s.fgId}:1" ${isStopped ? 'disabled' : ''}>+1%</button>
+          </div>
+
+          ${s.simMargin < redTh && floorPrice != null && floorPrice > s.simPrice ? `
+            <button type="button" class="btn-xs btn-primary" data-ex-sku-setprice="${s.fgId}:${floorPrice.toFixed(2)}" title="Lift to ${redTh}% Min Floor (${fmtUsd(floorPrice)})">&rarr;${redTh}%</button>
+          ` : ''}
+          ${optPrice != null && Math.abs(optPrice - s.simPrice) >= 0.25 ? `
+            <button type="button" class="btn-xs btn-outline" data-ex-sku-setprice="${s.fgId}:${optPrice.toFixed(2)}" title="Set profit-maximizing price P* (${fmtUsd(optPrice)}) under active elasticity">P* ${fmtUsd(optPrice)}</button>
+          ` : ''}
+
+          <select class="select-xs pl-sens-sel" data-ex-sku-sens="${s.fgId}" ${isStopped ? 'disabled' : ''} title="Volume elasticity override for this item">
+            <option value="auto" ${sensVal === 'auto' ? 'selected' : ''}>Auto Vol</option>
+            <option value="keep" ${sensVal === 'keep' ? 'selected' : ''}>Hold 0%</option>
+            <option value="e:0.3" ${sensVal === 'e:0.3' ? 'selected' : ''}>Sticky (−3%)</option>
+            <option value="e:0.5" ${sensVal === 'e:0.5' ? 'selected' : ''}>Low (−5%)</option>
+            <option value="e:1" ${sensVal === 'e:1' ? 'selected' : ''}>1:1 (−10%)</option>
+            <option value="e:1.5" ${sensVal === 'e:1.5' ? 'selected' : ''}>High (−15%)</option>
+          </select>
+
+          <button type="button" class="btn-stop-sku ${isStopped ? 'stopped' : ''}" data-ex-sku-stop="${s.fgId}">${isStopped ? 'Restore' : 'Stop'}</button>
+          ${s.isSimulated ? `<button type="button" class="btn-xs" data-ex-sku-reset="${s.fgId}">Reset</button>` : ''}
+          <button type="button" class="btn-xs pl-head-btn-accent" data-ex-open-drawer="${s.fgId}" title="Open full BOM recipe &amp; multi-account pricing drawer">Recipe &amp; BOM &#8599;</button>
+          <button type="button" class="btn-lstep" id="btnExCloseSku" title="Back to cohort actions">&times;</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const cs = cohort.summary;
+  const scopeTitle = cohort.isFiltered
+    ? `Selected Cohort: ${cs.skuCount} of ${allSkus.length} SKUs (${cs.revSharePct}% rev)`
+    : `All ${cs.skuCount} Active SKUs`;
+
+  return `
+    <div class="ex-plan-dock">
+      <div class="ex-dock-cohort-stats num">
+        <strong style="color:var(--fg-primary)">${esc(scopeTitle)}</strong>
+        <span>Rev <strong>${fmtCompactUsd(cs.simRevenue)}</strong></span>
+        <span>Profit <strong style="color:${cs.simProfit < 0 ? 'var(--red)' : 'var(--green)'}">${fmtCompactUsd(cs.simProfit)}</strong>${Math.abs(cs.profitDelta) >= 1 ? ` <em class="${cs.profitDelta >= 0 ? 'pos' : 'neg'}">(${fmtSignedUsd(cs.profitDelta, 0)})</em>` : ''}</span>
+        <span>Margin <strong>${cs.simMargin != null ? `${cs.simMargin.toFixed(1)}%` : '—'}</strong></span>
+        <span>Labor <strong>${Math.round(cs.simLaborHours).toLocaleString('en-US')}h</strong>${cs.simProfitPerHr != null ? ` ($${cs.simProfitPerHr}/hr)` : ''}</span>
+        ${cs.redSkuCount > 0 ? `<span style="color:var(--red);font-weight:800">${cs.redSkuCount} under ${redTh}%</span>` : `<span style="color:var(--green);font-weight:800">0 under ${redTh}%</span>`}
+      </div>
+
+      <div class="ex-dock-cohort-actions">
+        <span class="ex-act-lbl">${cohort.isFiltered ? 'Cohort Actions:' : 'Portfolio Actions:'}</span>
+        ${cs.redSkuCount > 0 ? `<button type="button" class="btn-xs btn-primary" data-ex-cohort-act="lift_floor" title="Lift under-${redTh}% items in this selection to ${redTh}%">Lift &lt;${redTh}% &rarr; ${redTh}% (${cs.redSkuCount})</button>` : ''}
+        <button type="button" class="btn-xs btn-outline" data-ex-cohort-act="opt_profit" title="Set profit-maximizing price P* on items in this selection under active elasticity &amp; Max Cap">Optimize Profit (P*)</button>
+        <button type="button" class="btn-xs btn-outline" data-ex-cohort-act="add_1">+$1/cs</button>
+        <button type="button" class="btn-xs btn-outline" data-ex-cohort-act="pct_3">+3%</button>
+        <button type="button" class="btn-xs btn-outline" data-ex-cohort-act="pct_5">+5%</button>
+        <button type="button" class="btn-xs btn-outline" data-ex-cohort-act="pct_neg3">&minus;3%</button>
+        <button type="button" class="btn-xs btn-outline" data-ex-cohort-act="sens_sticky" title="Set selected items' elasticity to Sticky (−3% vol / +10% price)">Assume Sticky (−3%)</button>
+        <button type="button" class="btn-xs btn-outline" data-ex-cohort-act="sens_hold" title="Assume 0% volume loss on selected items">Hold Vol (0%)</button>
+        ${cs.losingSkuCount > 0 ? `<button type="button" class="btn-xs btn-outline" data-ex-cohort-act="stop_losers" title="Test stopping below-cost money losers in this selection">Stop &lt;0% (${cs.losingSkuCount})</button>` : ''}
+        ${cs.simulatedCount > 0 ? `<button type="button" class="btn-xs" data-ex-cohort-act="reset_cohort">Reset (${cs.simulatedCount})</button>` : ''}
+        ${cohort.isFiltered && cs.skuCount > 0 ? `<button type="button" class="btn-xs pl-use-checked-btn" data-ex-cohort-act="send_checked" title="Check these ${cs.skuCount} SKUs in the Forecasting &amp; Planning table &amp; Rule Builder">Check in Table (${cs.skuCount}) &#8599;</button>` : ''}
+      </div>
+    </div>
+  `;
+}
+
+function buildExploreTopKpisHtml() {
+  if (!planModel) return '';
+  const s = planModel.summary;
+  const redTh = getPlanningFloorMargin();
+  const profCls = s.profitDelta > 1 ? 'pos' : s.profitDelta < -1 ? 'neg' : '';
+  const mCls = s.marginDeltaPts > 0.05 ? 'pos' : s.marginDeltaPts < -0.05 ? 'neg' : '';
+  const redCls = s.redRevDeltaPts < -0.05 ? 'pos' : s.redRevDeltaPts > 0.05 ? 'neg' : '';
+  const pphSim = s.simProfitPerLaborHr != null ? fmtUsd(s.simProfitPerLaborHr, 0) + '/hr' : '—';
+  const pphDiff = s.simProfitPerLaborHr != null && s.baseProfitPerLaborHr != null
+    ? Math.round(s.simProfitPerLaborHr - s.baseProfitPerLaborHr)
+    : 0;
+  return `
+    <div class="ex-kpi-pill">
+      <span class="ex-kpi-lbl">Real Margin</span>
+      <strong class="ex-kpi-val num ${mCls}">${fmtPct(s.blendedMargin, 1)}</strong>
+      <small class="ex-kpi-sub num">${Math.abs(s.marginDeltaPts) >= 0.05 ? `${s.marginDeltaPts >= 0 ? '+' : ''}${s.marginDeltaPts.toFixed(1)} pt` : `Base ${fmtPct(s.baseMargin, 1)}`}</small>
+    </div>
+    <div class="ex-kpi-pill">
+      <span class="ex-kpi-lbl">Gross Profit</span>
+      <strong class="ex-kpi-val num ${profCls}">${fmtCompactUsd(s.profit, s.profit < 0)}</strong>
+      <small class="ex-kpi-sub num">${Math.abs(s.profitDelta) >= 1 ? fmtSignedUsd(s.profitDelta, 0) : `Base ${fmtCompactUsd(s.baseProfit, s.baseProfit < 0)}`}</small>
+    </div>
+    <div class="ex-kpi-pill">
+      <span class="ex-kpi-lbl">&lt;${redTh}% Red Rev</span>
+      <strong class="ex-kpi-val num ${redCls}">${s.redRevPct.toFixed(1)}%</strong>
+      <small class="ex-kpi-sub num">${s.redSkus} SKUs</small>
+    </div>
+    <div class="ex-kpi-pill">
+      <span class="ex-kpi-lbl">Profit / Hr</span>
+      <strong class="ex-kpi-val num ${pphDiff > 0 ? 'pos' : pphDiff < 0 ? 'neg' : ''}">${pphSim}</strong>
+      <small class="ex-kpi-sub num">${Math.abs(s.laborHoursDelta) >= 0.5 ? `${s.laborHoursDelta < 0 ? '−' : '+'}${Math.abs(Math.round(s.laborHoursDelta)).toLocaleString('en-US')}h` : `${Math.round(s.baseLaborHours).toLocaleString('en-US')}h`}</small>
+    </div>
+  `;
+}
+
+function buildExploreControlsBarHtml() {
+  const eVal = Number(forecastAssumptions.elasticity) || 0;
+  const volDropPer10 = Math.round(eVal * 10);
+  const redTh = getPlanningFloorMargin();
+  const ceilM = getPlanningCeilingMargin();
+  return `
+    <div class="pl-lab-controls-bar ex-win-controls-bar">
+      <div class="pl-lab-ctrl-group">
+        <div class="pl-lab-ctrl-top">
+          <span class="pl-wb-eyebrow">Assume That</span>
+          <span class="pl-e-badge num" id="exElasticityVal">${volDropPer10 === 0 ? '0% drop' : `−${volDropPer10}% / +10%`}</span>
+        </div>
+        <input type="range" id="exElasticitySlider" class="pl-range-slider" min="0" max="2.5" step="0.1" value="${eVal.toFixed(1)}" aria-label="Explore Studio volume sensitivity slider" />
+      </div>
+
+      <div class="pl-lab-ctrl-group pl-lab-ctrl-dial">
+        <div class="pl-lab-ctrl-top">
+          <div class="pl-dial-modes pl-dial-modes-sm" role="tablist" aria-label="Explore Studio strategy dial mode">
+            <button type="button" class="pl-mode-btn ${optState.mode === 'margin' ? 'active' : ''}" data-ex-dial-mode="margin">Margin</button>
+            <button type="button" class="pl-mode-btn ${optState.mode === 'profit' ? 'active' : ''}" data-ex-dial-mode="profit">Profit</button>
+            <button type="button" class="pl-mode-btn ${optState.mode === 'fairness' ? 'active' : ''}" data-ex-dial-mode="fairness">Fairness</button>
+          </div>
+          <span class="pl-dial-readout num" id="exDialVal">${formatStrategyDialReadout()}</span>
+        </div>
+        <input type="range" id="exDialSlider" class="pl-range-slider" min="0" max="100" step="1" value="${optState.dialPct}" aria-label="Explore Studio strategy dial slider" />
+      </div>
+
+      <div class="pl-lab-ctrl-bounds">
+        <label class="pl-lab-bound-item">
+          <span>Min</span>
+          <span class="pwb-input-wrap has-suffix">
+            <input type="number" id="exFloorInput" class="inline-input pl-gr-num" min="5" max="80" step="1" value="${redTh}" aria-label="Minimum margin percent" />
+            <span class="pwb-affix pwb-affix-right">%</span>
+          </span>
+        </label>
+        <div class="pl-lab-bound-item">
+          <span>Max</span>
+          <div class="pl-combo-ctrl">
+            <button type="button" class="pl-combo-tog ${prefs.planningMaxMarginEnabled !== false ? 'on' : 'off'}" id="btnExToggleMaxMargin">
+              ${prefs.planningMaxMarginEnabled === false ? 'OFF' : 'ON'}
+            </button>
+            <span class="pwb-input-wrap has-suffix" style="${prefs.planningMaxMarginEnabled === false ? 'opacity:0.45' : ''}">
+              <input type="number" id="exCeilingInput" class="inline-input pl-gr-num" min="20" max="90" step="1" value="${ceilM}" ${prefs.planningMaxMarginEnabled === false ? 'disabled' : ''} aria-label="Maximum margin percent" />
+              <span class="pwb-affix pwb-affix-right">%</span>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function buildExploreShelfHtml() {
+  const ex = labExploreState;
+  return `
+    <div class="pg-shelf ex-win-shelf">
+      <div class="pg-shelf-group">
+        ${EXPLORE_PRESETS.map((pr) => `
+          <button type="button" class="pg-preset-chip ${ex.presetId === pr.id ? 'active' : ''}" data-ex-preset="${pr.id}">${esc(pr.label)}</button>
+        `).join('')}
+      </div>
+      <div class="pg-shelf-group">
+        <label class="pg-ctrl-lbl">X <select class="pg-select" data-ex-enc="xMetric">${EXPLORE_METRIC_OPTIONS.map((m) => `<option value="${m}" ${ex.xMetric === m ? 'selected' : ''}>${esc(EXPLORE_METRIC_META[m].short)}</option>`).join('')}</select></label>
+        <label class="pg-ctrl-lbl">Y <select class="pg-select" data-ex-enc="yMetric">${EXPLORE_METRIC_OPTIONS.map((m) => `<option value="${m}" ${ex.yMetric === m ? 'selected' : ''}>${esc(EXPLORE_METRIC_META[m].short)}</option>`).join('')}</select></label>
+        <label class="pg-ctrl-lbl">Size <select class="pg-select" data-ex-enc="sizeMetric">${['revenue', 'cases', 'profit', 'laborHours', 'cost'].map((m) => `<option value="${m}" ${ex.sizeMetric === m ? 'selected' : ''}>${esc(EXPLORE_METRIC_META[m].short)}</option>`).join('')}</select></label>
+        <label class="pg-ctrl-lbl">Color
+          <select class="pg-select" data-ex-enc="colorBy">
+            <option value="band" ${ex.colorBy === 'band' ? 'selected' : ''}>Margin Band</option>
+            <option value="customer" ${ex.colorBy === 'customer' ? 'selected' : ''}>Top Customer</option>
+            <option value="costBucket" ${ex.colorBy === 'costBucket' ? 'selected' : ''}>Cost Driver</option>
+            <option value="abc" ${ex.colorBy === 'abc' ? 'selected' : ''}>ABC Class</option>
+            <option value="sim" ${ex.colorBy === 'sim' ? 'selected' : ''}>Sim Delta</option>
+          </select>
+        </label>
+        <button type="button" class="pg-preset-chip ${ex.xLog ? 'active' : ''}" data-ex-tog="xLog" title="Toggle logarithmic X scale">Log X</button>
+        <button type="button" class="pg-preset-chip ${!ex.clampOutliers ? 'active' : ''}" data-ex-tog="clampOutliers" title="Toggle -50% outlier rail vs full axis range">${ex.clampOutliers ? 'Outlier Rail: ON' : 'Full Y Range'}</button>
+        <button type="button" class="pg-preset-chip ${ex.brushMode === 'lasso' ? 'active' : ''}" data-ex-brush="${ex.brushMode === 'lasso' ? 'box' : 'lasso'}" title="Switch between 2D Box Brush and Freehand Lasso">Brush: ${ex.brushMode === 'lasso' ? 'Lasso' : 'Box'}</button>
+        <button type="button" class="pg-preset-chip ${ex.showGhostVectors ? 'active' : ''}" data-ex-tog="showGhostVectors" title="Show baseline ghost bubbles &amp; migration arrows when planning changes">Ghost Sim</button>
+        <button type="button" class="pg-preset-chip" id="btnExExportPng" title="Download crisp 2x HiDPI PNG chart snapshot">PNG</button>
+      </div>
+    </div>
+  `;
+}
+
+function buildExploreQuickPillsHtml(allSkus, cohort, redTh) {
+  const ex = labExploreState;
+  const quickPills = [
+    { id: 'under_floor', lbl: `Under ${redTh}% (${allSkus.filter((s) => s.simMargin < redTh).length})` },
+    { id: 'losers', lbl: `Below Cost (${allSkus.filter((s) => s.simMargin < 0 || s.simProfit < -0.01).length})` },
+    { id: 'high_vol_thin', lbl: 'High Vol + Thin' },
+    { id: 'multi_gap', lbl: `Multi-Acct Gaps (${allSkus.filter((s) => s.hasPriceGap).length})` },
+    { id: 'changed', lbl: `Planned (${allSkus.filter((s) => s.isSimulated).length})` },
+  ];
+  return `
+    <span class="ex-quick-lbl">Select:</span>
+    ${quickPills.map((qp) => `
+      <button type="button" class="pg-preset-chip ${ex.quickCohort === qp.id ? 'active' : ''}" data-ex-qcohort="${qp.id}">${esc(qp.lbl)}</button>
+    `).join('')}
+    ${cohort.brushCount > 0 ? `
+      <span class="pg-filter-chip">
+        <span>Brushed (${cohort.brushCount})</span>
+        <button type="button" id="btnExClearBrush" aria-label="Clear brushed selection">&times;</button>
+      </span>
+    ` : ''}
+    ${cohort.isFiltered || ex.selectedFgId != null ? `
+      <button type="button" class="btn-xs" id="btnExClearAllFilters">Clear Selection</button>
+    ` : ''}
+  `;
+}
+
+function measureExploreCanvasSize(mountEl) {
+  const rect = mountEl?.getBoundingClientRect();
+  const rawW = rect?.width || (window.innerWidth - 40);
+  const rawH = rect?.height || Math.max(300, window.innerHeight - 280);
+  return {
+    w: Math.max(480, Math.floor(rawW - 12)),
+    h: Math.max(220, Math.floor(rawH - 8)),
+  };
+}
+
+function renderExploreCanvasIntoMount(allSkus, cohort, redTh, yelTh, maxCap) {
+  const mountEl = document.getElementById('exCanvasMount');
+  if (!mountEl) return null;
+  const ex = labExploreState;
+  const { w, h } = measureExploreCanvasSize(mountEl);
+  lastExploreCanvasSize = { w, h };
+
+  const renderRes = buildExploreScatterSvg({
+    width: w,
+    height: h,
+    allSkus,
+    matchedIds: cohort.matchedIds,
+    selectedFgId: ex.selectedFgId,
+    xMetric: ex.xMetric,
+    yMetric: ex.yMetric,
+    sizeMetric: ex.sizeMetric,
+    colorBy: ex.colorBy,
+    xLog: ex.xLog,
+    yLog: ex.yLog,
+    clampOutliers: ex.clampOutliers,
+    showIsoCurves: ex.showIsoCurves,
+    showGhostVectors: ex.showGhostVectors,
+    showLabels: ex.showLabels,
+    redThreshold: redTh,
+    yellowThreshold: yelTh,
+    maxMarginCap: maxCap,
+  });
+  lastExploreRenderMeta = { ...renderRes, brushMode: ex.brushMode, allSkus, cohort };
+  mountEl.innerHTML = renderRes.svg;
+  const legEl = document.getElementById('exLegendMount');
+  if (legEl) {
+    legEl.innerHTML = buildExploreLegendStripHtml(ex.colorBy, redTh, yelTh, renderRes.clampedCount);
+  }
+  attachExploreBrushController();
+  return renderRes;
+}
+
+function resizeExploreCanvasOnly() {
+  const modal = document.getElementById('exploreModal');
+  const mountEl = document.getElementById('exCanvasMount');
+  if (!modal || modal.hidden || !mountEl || !lastExploreRenderMeta?.allSkus) return;
+  const { w, h } = measureExploreCanvasSize(mountEl);
+  if (Math.abs(w - lastExploreCanvasSize.w) < 3 && Math.abs(h - lastExploreCanvasSize.h) < 3) return;
+  const redTh = getPlanningFloorMargin();
+  const yelTh = Math.max(state.settings.yellowThreshold || 45, redTh + 5);
+  const maxCap = getActiveMaxMargin();
+  renderExploreCanvasIntoMount(lastExploreRenderMeta.allSkus, lastExploreRenderMeta.cohort, redTh, yelTh, maxCap);
+}
+
+function ensureExploreResizeObserver() {
+  if (typeof ResizeObserver === 'undefined') return;
+  const mountEl = document.getElementById('exCanvasMount');
+  if (!mountEl) return;
+  if (exploreResizeObserver) exploreResizeObserver.disconnect();
+  exploreResizeObserver = new ResizeObserver(() => {
+    if (exploreResizeRaf) cancelAnimationFrame(exploreResizeRaf);
+    exploreResizeRaf = requestAnimationFrame(() => {
+      exploreResizeRaf = 0;
+      resizeExploreCanvasOnly();
+    });
+  });
+  exploreResizeObserver.observe(mountEl);
+}
+
+function refreshExploreModalLive({ keepSliders = false } = {}) {
+  const modal = document.getElementById('exploreModal');
+  if (!modal || modal.hidden || !planModel) return;
+  if (!document.getElementById('exCanvasMount')) {
+    renderExploreModal();
+    return;
+  }
+
+  renderSimBanner();
+  const subEl = document.getElementById('exploreModalSub');
+  if (subEl) subEl.textContent = buildModalSubtitleText();
+  const kpiEl = document.getElementById('exploreModalKpis');
+  if (kpiEl) kpiEl.innerHTML = buildExploreTopKpisHtml();
+
+  if (!keepSliders) {
+    const ctrlEl = document.getElementById('exControlsMount');
+    if (ctrlEl) ctrlEl.innerHTML = buildExploreControlsBarHtml();
+  }
+
+  const shelfEl = document.getElementById('exShelfMount');
+  if (shelfEl) shelfEl.innerHTML = buildExploreShelfHtml();
+
+  const searchInp = document.getElementById('exSearchInput');
+  if (searchInp && document.activeElement !== searchInp && searchInp.value !== labExploreState.search) {
+    searchInp.value = labExploreState.search;
+  }
+
+  const ex = labExploreState;
+  const redTh = getPlanningFloorMargin();
+  const yelTh = Math.max(state.settings.yellowThreshold || 45, redTh + 5);
+  const maxCap = getActiveMaxMargin();
+  const hiddenAcctIds = prefs.editUnlocked ? [] : [...getAdminOnlyAccountSet()];
+
+  const allSkus = buildExploreSkus(model, planModel, dispersionModel, {
+    simEnabled,
+    floorMargin: redTh,
+    yellowMargin: yelTh,
+    hiddenAccountIds: hiddenAcctIds,
+  });
+  lastExploreSkusById = new Map(allSkus.map((s) => [s.fgId, s]));
+  if (ex.selectedFgId != null && !lastExploreSkusById.has(ex.selectedFgId)) {
+    ex.selectedFgId = null;
+  }
+  const cohort = computeExploreFilteredCohort(allSkus, redTh);
+
+  const qpEl = document.getElementById('exQuickPillsMount');
+  if (qpEl) qpEl.innerHTML = buildExploreQuickPillsHtml(allSkus, cohort, redTh);
+
+  // Update dock first so #exCanvasMount flex height settles to exact remaining height before measuring!
+  const dockEl = document.getElementById('exDockMount');
+  if (dockEl) dockEl.innerHTML = buildExplorePlanningDockHtml(allSkus, cohort, redTh);
+
+  renderExploreCanvasIntoMount(allSkus, cohort, redTh, yelTh, maxCap);
+}
+
+function renderExploreModal() {
+  const bodyEl = document.getElementById('exploreModalBody');
+  if (!bodyEl || !planModel) return;
+  bodyEl.innerHTML = `
+    <div id="exControlsMount"></div>
+    <div class="pg-pane-card ex-studio-card">
+      <div id="exShelfMount"></div>
+      <div class="ex-filter-bar">
+        <div class="ex-filter-left">
+          <div class="search-wrap ex-search-wrap">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="search" id="exSearchInput" class="search-input compact" placeholder="Filter SKU or ingredient…" value="${esc(labExploreState.search)}" autocomplete="off" />
+          </div>
+          <div class="ex-quick-pills-wrap" id="exQuickPillsMount"></div>
+        </div>
+      </div>
+      <div class="pg-canvas-mount ex-canvas-mount" id="exCanvasMount"></div>
+      <div id="exLegendMount"></div>
+      <div id="exDockMount"></div>
+    </div>
+  `;
+  refreshExploreModalLive();
+  ensureExploreResizeObserver();
+}
+
+function openExploreModal() {
+  const modal = document.getElementById('exploreModal');
+  if (!modal) return;
+  modal.hidden = false;
+  renderExploreModal();
+}
+
+function attachExploreBrushController() {
+  const mount = document.getElementById('exCanvasMount');
+  const svg = mount?.querySelector('svg.ex-scatter-svg');
+  const hit = svg?.querySelector('.ex-brush-hit');
+  const overlay = svg?.querySelector('.ex-brush-overlay');
+  if (!svg || !hit || !overlay) return;
+
+  const svgPt = (clientX, clientY) => {
+    const rect = svg.getBoundingClientRect();
+    const vb = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+    const vw = vb[2] || rect.width || 1;
+    const vh = vb[3] || rect.height || 1;
+    return [
+      ((clientX - rect.left) / Math.max(1, rect.width)) * vw,
+      ((clientY - rect.top) / Math.max(1, rect.height)) * vh,
+    ];
+  };
+
+  hit.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !lastExploreRenderMeta) return;
+    e.preventDefault();
+    hit.setPointerCapture(e.pointerId);
+    const start = svgPt(e.clientX, e.clientY);
+    const isLasso = lastExploreRenderMeta.brushMode === 'lasso';
+    const lassoPts = [start];
+    let moved = false;
+
+    const onMove = (ev) => {
+      const cur = svgPt(ev.clientX, ev.clientY);
+      if (Math.hypot(cur[0] - start[0], cur[1] - start[1]) > 4) moved = true;
+      if (!moved) return;
+      if (isLasso) {
+        lassoPts.push(cur);
+        const d = lassoPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(' ') + ' Z';
+        overlay.innerHTML = `<path d="${d}" fill="rgba(39,68,184,0.12)" stroke="#2744b8" stroke-width="1.8" stroke-dasharray="4 3" />`;
+      } else {
+        const rx = Math.min(start[0], cur[0]);
+        const ry = Math.min(start[1], cur[1]);
+        const rw = Math.abs(cur[0] - start[0]);
+        const rh = Math.abs(cur[1] - start[1]);
+        overlay.innerHTML = `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" rx="3" fill="rgba(39,68,184,0.12)" stroke="#2744b8" stroke-width="1.8" stroke-dasharray="4 3" />`;
+      }
+    };
+
+    const onUp = (ev) => {
+      hit.removeEventListener('pointermove', onMove);
+      hit.removeEventListener('pointerup', onUp);
+      hit.removeEventListener('pointercancel', onUp);
+      overlay.innerHTML = '';
+
+      if (!moved) {
+        if (labExploreState.brushedFgIds || labExploreState.selectedFgId != null) {
+          labExploreState.brushedFgIds = null;
+          labExploreState.selectedFgId = null;
+          refreshExploreModalLive({ keepSliders: true });
+        }
+        return;
+      }
+
+      const end = svgPt(ev.clientX, ev.clientY);
+      const pts = lastExploreRenderMeta?.pointPositions || [];
+      const hits = [];
+      if (isLasso && lassoPts.length >= 3) {
+        for (const pt of pts) {
+          if (explorePointInPolygon(pt.cx, pt.cy, lassoPts)) hits.push(pt.fgId);
+        }
+      } else {
+        const xMin = Math.min(start[0], end[0]);
+        const xMax = Math.max(start[0], end[0]);
+        const yMin = Math.min(start[1], end[1]);
+        const yMax = Math.max(start[1], end[1]);
+        for (const pt of pts) {
+          if (pt.cx >= xMin && pt.cx <= xMax && pt.cy >= yMin && pt.cy <= yMax) hits.push(pt.fgId);
+        }
+      }
+
+      if (ev.shiftKey && Array.isArray(labExploreState.brushedFgIds)) {
+        labExploreState.brushedFgIds = [...new Set([...labExploreState.brushedFgIds, ...hits])];
+      } else {
+        labExploreState.brushedFgIds = hits.length ? hits : null;
+      }
+      labExploreState.selectedFgId = hits.length === 1 ? hits[0] : null;
+      refreshExploreModalLive({ keepSliders: true });
+    };
+
+    hit.addEventListener('pointermove', onMove);
+    hit.addEventListener('pointerup', onUp);
+    hit.addEventListener('pointercancel', onUp);
+  });
+}
+
+function applyExploreCohortAction(action) {
+  const cohortSkus = lastExploreRenderMeta?.cohort?.matchedSkus || [];
+  if (!cohortSkus.length) return;
+  const redTh = getPlanningFloorMargin();
+  const maxCap = getActiveMaxMargin();
+  const maxHike = Number(forecastAssumptions.maxHikePct) || 0;
+  const globalE = Number(forecastAssumptions.elasticity) || 0;
+
+  if (action === 'send_checked') {
+    planningSelectedIds = new Set(cohortSkus.map((s) => s.fgId));
+    let draft = customRules.find((r) => !r.applied);
+    if (!draft) {
+      draft = makeDraftCustomRule(redTh);
+      customRules.push(draft);
+    }
+    draft.target = 'selected';
+    const exModal = document.getElementById('exploreModal');
+    if (exModal) exModal.hidden = true;
+    renderPlanningStudio();
+    renderPlanningTable();
+    syncViewportHeights();
+    toast(`Checked ${cohortSkus.length} brushed SKUs in Planning Table & Targeted Rules!`, 'green');
+    return;
+  }
+
+  let touched = 0;
+  for (const s of cohortSkus) {
+    const id = s.fgId;
+    excludedRuleFgIds.delete(id);
+    pausedSimFgIds.delete(id);
+
+    if (action === 'reset_cohort') {
+      if (s.isSimulated || whatIfPriceDeltas[id] != null || forecastAssumptions.itemOverrides[id] != null) {
+        delete whatIfPriceDeltas[id];
+        delete manualPriceDeltas[id];
+        delete forecastAssumptions.itemOverrides[id];
+        delete manualItemOverrides[id];
+        delete playbookBaseDeltas[id];
+        delete playbookBaseOverrides[id];
+        if (customRules.some((r) => r.applied && r.enabled)) excludedRuleFgIds.add(id);
+        touched++;
+      }
+      continue;
+    }
+
+    if (action === 'stop_losers') {
+      if (s.simMargin < 0 || s.simProfit < -0.01) {
+        const nextOv = { ...(forecastAssumptions.itemOverrides[id] || {}), mode: 'drop' };
+        forecastAssumptions.itemOverrides[id] = nextOv;
+        manualItemOverrides[id] = structuredClone(nextOv);
+        touched++;
+      }
+      continue;
+    }
+
+    if (action === 'sens_sticky' || action === 'sens_hold') {
+      const cur = { ...(forecastAssumptions.itemOverrides[id] || {}) };
+      if (cur.mode === 'drop') continue;
+      if (action === 'sens_hold') {
+        cur.mode = 'keep';
+        delete cur.elasticity;
+      } else {
+        delete cur.mode;
+        cur.elasticity = 0.3;
+      }
+      forecastAssumptions.itemOverrides[id] = cur;
+      manualItemOverrides[id] = structuredClone(cur);
+      touched++;
+      continue;
+    }
+
+    let nextPrice = null;
+    if (action === 'lift_floor') {
+      if (s.simMargin < redTh && s.simCost > 0) {
+        const fp = minPriceForMargin(s.simCost, redTh);
+        if (fp != null && fp > s.simPrice + 0.004) {
+          nextPrice = maxHike > 0 ? capUpperPrice(s.basePrice, fp, s.simCost, { maxHikePct: maxHike, maxMarginPct: 0 }) : fp;
+        }
+      }
+    } else if (action === 'opt_profit') {
+      const effE = s.planRow?.effectiveElasticity ?? globalE;
+      const pStar = computeOptimalPriceForItem(s.basePrice, s.simCost, effE, {
+        maxHikePct: maxHike || null,
+        maxMarginPct: maxCap || null,
+        allowCut: false,
+      });
+      if (pStar != null && Math.abs(pStar - s.simPrice) >= 0.02) nextPrice = pStar;
+    } else if (action === 'add_1') {
+      nextPrice = roundTo(s.simPrice + 1, 2);
+    } else if (action === 'pct_3') {
+      nextPrice = roundTo(s.simPrice * 1.03, 2);
+    } else if (action === 'pct_5') {
+      nextPrice = roundTo(s.simPrice * 1.05, 2);
+    } else if (action === 'pct_neg3') {
+      nextPrice = Math.max(0, roundTo(s.simPrice * 0.97, 2));
+    }
+
+    if (nextPrice != null && Number.isFinite(nextPrice)) {
+      const delta = roundTo(nextPrice - s.basePrice, 2);
+      if (Math.abs(delta) < 0.005) {
+        delete whatIfPriceDeltas[id];
+        delete manualPriceDeltas[id];
+      } else {
+        whatIfPriceDeltas[id] = delta;
+        manualPriceDeltas[id] = delta;
+      }
+      if (forecastAssumptions.itemOverrides[id]?.mode === 'drop') {
+        delete forecastAssumptions.itemOverrides[id].mode;
+        if (!Object.keys(forecastAssumptions.itemOverrides[id]).length) delete forecastAssumptions.itemOverrides[id];
+      }
+      touched++;
+    }
+  }
+
+  if (touched === 0) {
+    toast('No items in this selection needed adjustment.');
+    return;
+  }
+  simEnabled = true;
+  recompute();
+  renderAll();
+  toast(`Updated ${touched} ${touched === 1 ? 'SKU' : 'SKUs'} in selection!`, 'green');
 }
 
 function buildPlanningAnalysisPaneHtml(activeTab = 'stress') {
@@ -5413,6 +6534,7 @@ function refreshPlanningModalLive({ keepShockSliders = false } = {}) {
     if (dynEl) dynEl.innerHTML = buildStressDynamicResultsHtml();
     return;
   }
+
   const paneEl = document.getElementById('plModalPaneMount');
   if (paneEl) paneEl.innerHTML = buildPlanningAnalysisPaneHtml(planningModalTab);
 }
@@ -5421,7 +6543,7 @@ function renderPlanningModal() {
   const bodyEl = document.getElementById('planningModalBody');
   const subEl = document.getElementById('planningModalSub');
   if (!bodyEl || !planModel) return;
-  if (planningModalTab === 'frontier') planningModalTab = 'stress';
+  if (planningModalTab === 'frontier' || planningModalTab === 'explore') planningModalTab = 'stress';
 
   if (subEl) {
     subEl.textContent = buildModalSubtitleText();
@@ -5531,6 +6653,8 @@ function renderSnapshotComparison() {
    ========================================================================== */
 
 function getDrawerSimForFg(fgId) {
+  const id = Number(fgId);
+  const dispTiers = dispersionModel?.byFgId?.get(id)?.tiers || null;
   if (!simEnabled) {
     return {
       batchYield: null,
@@ -5539,9 +6663,10 @@ function getDrawerSimForFg(fgId) {
       lineOverrides: {},
       simCases: null,
       priceDelta: 0,
+      accountPriceDeltas: {},
+      dispersionTiers: dispTiers,
     };
   }
-  const id = Number(fgId);
   const ps = whatIfProductSims[id] || {};
   return {
     batchYield: ps.batchYield ?? null,
@@ -5550,6 +6675,8 @@ function getDrawerSimForFg(fgId) {
     lineOverrides: ps.lineOverrides || {},
     simCases: ps.simCases ?? null,
     priceDelta: Number(whatIfPriceDeltas[id]) || 0,
+    accountPriceDeltas: whatIfAccountPriceDeltas[id] || {},
+    dispersionTiers: dispTiers,
   };
 }
 
@@ -5597,7 +6724,14 @@ function buildDrawerPlanText(sb) {
   }
 
   const changes = [];
-  if (sb.priceOverridden) changes.push(`- Price adjustment: ${fmtSignedUsd(sb.priceDelta)} / ${f.uom}`);
+  if (sb.priceOverridden && Math.abs(sb.priceDelta) >= 0.005) changes.push(`- Uniform price adjustment: ${fmtSignedUsd(sb.priceDelta)} / ${f.uom}`);
+  if (sb.hasAnyAccountPriceOverride) {
+    for (const ae of sb.accountEntries || []) {
+      if (Math.abs(ae.accountPriceDelta || 0) >= 0.005) {
+        changes.push(`- Account [${ae.accountName}]: ${fmtUsd(ae.price)} -> ${fmtUsd(ae.simPrice)} (${fmtSignedUsd(ae.totalPriceDelta)}/cs · ${fmtPct(ae.simMargin, 1)} margin)`);
+      }
+    }
+  }
   if (sb.yieldOverridden) changes.push(`- Batch yield: ${fmtQty(sb.baseYield)} -> ${fmtQty(sb.simYield)} ${f.resultUom}`);
   if (sb.bakeryHrsBatchOverridden) changes.push(`- Bakery labor / batch: ${sb.baseBakeryHrsBatch.toFixed(2)}h -> ${sb.simBakeryHrsBatch.toFixed(2)}h`);
   if (sb.pkgHrsBatchOverridden) changes.push(`- Packaging labor / batch: ${sb.basePkgHrsBatch.toFixed(2)}h -> ${sb.simPkgHrsBatch.toFixed(2)}h`);
@@ -5625,9 +6759,11 @@ function buildDrawerPlanText(sb) {
   return lines.join('\n');
 }
 
-function openDrawer(fgId) {
+function openDrawer(fgId, highlightAccountId = null) {
   hideCostPopover();
+  hideDispTooltip();
   openDrawerFgId = Number(fgId);
+  drawerHighlightAccountId = highlightAccountId || null;
   drawerExpandedNodes = new Set();
   renderDrawer(openDrawerFgId);
   document.getElementById('drawerBackdrop').hidden = false;
@@ -5638,7 +6774,9 @@ function openDrawer(fgId) {
 
 function closeDrawer() {
   openDrawerFgId = null;
+  drawerHighlightAccountId = null;
   hideMetricTip();
+  hideDispTooltip();
   const dock = document.getElementById('drawerSandboxDock');
   if (dock) {
     dock.classList.remove('active');
@@ -5649,6 +6787,12 @@ function closeDrawer() {
   drawer.classList.remove('open');
   drawer.setAttribute('aria-hidden', 'true');
   renderActiveTab();
+  if (!document.getElementById('planningModal')?.hidden) {
+    refreshPlanningModalLive();
+  }
+  if (!document.getElementById('exploreModal')?.hidden) {
+    refreshExploreModalLive();
+  }
 }
 
 function renderBomTreeNodes(nodes, nested = false) {
@@ -5780,7 +6924,10 @@ function renderDrawer(fgId) {
   const hasAnyGlobalSim =
     Object.keys(whatIfCosts).length > 0 ||
     Object.keys(whatIfPriceDeltas).length > 0 ||
+    hasSavedAccountPriceSims() ||
     Object.keys(whatIfProductSims).length > 0;
+  const dispItem = dispersionModel?.byFgId?.get(f.id) || null;
+  const redTh = state.settings.redThreshold;
 
   let cushionDotCls = '';
   if (sb.isDirty && sb.basePrimaryProfit != null && sb.basePrimaryProfit > 0.01 && (sb.simPrimaryProfit == null || sb.simPrimaryProfit <= 0.01)) {
@@ -5883,31 +7030,70 @@ function renderDrawer(fgId) {
             : `Shared Std Cost: ${fmtUsd(sb.simCost)}`}
         </span>
       </h4>
-      <table class="data-table">
+
+      ${dispItem?.isMultiAccount ? `
+        <div class="drawer-ma-callout ${dispItem.hasBelowFloor ? 'ma-callout-red' : dispItem.hasPriceGap ? 'ma-callout-amber' : 'ma-callout-even'}">
+          <div class="drawer-ma-head">
+            <span class="drawer-ma-title">
+              Multi-Account Product &middot; ${dispItem.tierCount} Accounts
+              ${dispItem.hasPriceGap
+                ? `<span class="ma-badge ${dispItem.hasBelowFloor ? 'ma-red' : 'ma-amber'}">Δ ${fmtUsd(dispItem.spreadUsd)} / ${dispItem.spreadPts.toFixed(1)} pt</span>`
+                : `<span class="ma-badge ma-even">Aligned (Δ $0.00)</span>`}
+            </span>
+          </div>
+          <div class="drawer-ma-desc">
+            ${dispItem.hasPriceGap
+              ? `<strong>${esc(dispItem.lowestTier.accountName)}</strong> is at <strong>${fmtUsd(dispItem.lowestTier.simPrice)}</strong> (${fmtPct(dispItem.lowestTier.simMargin, 1)}) vs <strong>${esc(dispItem.highestTier.accountName)}</strong> at <strong>${fmtUsd(dispItem.highestTier.simPrice)}</strong> (${fmtPct(dispItem.highestTier.simMargin, 1)}) on the exact same ${fmtUsd(dispItem.simCost)} BOM cost.${dispItem.alignToHighestProfitLift >= 1 ? ` Aligning lower accounts adds <strong>+${fmtCompactUsd(dispItem.alignToHighestProfitLift)}</strong> profit in this window.` : ''}`
+              : `All ${dispItem.tierCount} accounts are currently priced evenly at <strong>${fmtUsd(dispItem.maxPrice)}</strong> (${fmtPct(dispItem.maxMargin, 1)} margin).`}
+          </div>
+          ${buildMiniDispersionBarSvg(dispItem, state.settings)}
+          <div class="drawer-ma-actions">
+            ${dispItem.hasPriceGap ? `<button type="button" class="btn-xs disp-fix-btn" data-disp-fix-one="${f.id}:align_highest" title="Test raising lower-priced accounts to match ${esc(dispItem.highestTier.accountName)} (${fmtUsd(dispItem.maxPrice)})">Align All &rarr; ${fmtUsd(dispItem.maxPrice)}</button>` : ''}
+            ${dispItem.hasBelowFloor && dispItem.floorPrice ? `<button type="button" class="btn-xs disp-fix-btn disp-fix-red" data-disp-fix-one="${f.id}:lift_floor" title="Test lifting under-${redTh}% accounts to ${fmtUsd(dispItem.floorPrice)}">Lift Under ${redTh}%</button>` : ''}
+            ${dispItem.hasPriceGap ? `<button type="button" class="btn-xs" data-disp-copy-one="${f.id}" title="Copy exact Wherefour Price Tier / Item Price update checklist for this product">Copy Price Fix</button>` : ''}
+          </div>
+        </div>
+      ` : ''}
+
+      <table class="data-table drawer-acct-table">
         <thead>
           <tr>
             <th>Account</th>
-            <th class="ctr">Price</th>
+            <th class="ctr">Price (Sim)</th>
             <th class="ctr">Profit</th>
             <th class="ctr">Margin</th>
           </tr>
         </thead>
         <tbody>
           ${sb.accountEntries.filter((ae) => isAccountVisibleInCurrentMode(ae.accountId)).map((ae) => {
-            const pChanged = sb.priceOverridden && ae.price > 0;
+            const pChanged = Math.abs(ae.totalPriceDelta || 0) >= 0.005 && ae.price > 0;
             const profChanged = sb.isDirty && ae.profit != null && ae.simProfit != null && Math.abs(ae.simProfit - ae.profit) >= 0.005;
             const mChanged = sb.isDirty && ae.margin != null && ae.simMargin != null && Math.abs(ae.simMargin - ae.margin) >= 0.05;
+            const isHighlighted = drawerHighlightAccountId && ae.accountId === drawerHighlightAccountId;
+            const srcLbl = ae.priceSource ? priceSourceLabel(ae.priceSource) : (ae.isDefault ? 'Default' : 'Price Tier');
+            const casesTag = ae.cases > 0 ? ` · ${fmtQty(ae.cases)} cs` : '';
+            const driftTag = Math.abs(ae.billedVsCatalog || 0) >= 0.25
+              ? ` · ${fmtSignedUsd(ae.billedVsCatalog)} vs list`
+              : (!ae.isDefault && ae.vsDefault != null && Math.abs(ae.vsDefault) >= 0.05 ? ` · ${fmtSignedUsd(ae.vsDefault)} vs USF` : '');
             return `
-              <tr>
+              <tr class="${pChanged ? 'row-sim-affected' : ''} ${isHighlighted ? 'drawer-acct-focus' : ''}">
                 <td>
-                  <span class="acct-badge">
-                    <span class="acct-dot" style="background:${esc(ae.color)}"></span>
-                    ${esc(ae.accountName)}
-                  </span>
-                  <span class="delta-slot muted" style="font-weight:600">${ae.isDefault ? '&nbsp;' : `${fmtSignedUsd(ae.vsDefault)} vs USF`}</span>
+                  <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                    <span class="acct-badge">
+                      <span class="acct-dot" style="background:${esc(ae.color)}"></span>
+                      ${esc(ae.accountName)}
+                    </span>
+                  </div>
+                  <span class="delta-slot muted" style="font-weight:600">${esc(srcLbl)}${casesTag}${driftTag}</span>
                 </td>
                 <td class="ctr">
-                  <strong class="num">${ae.simPrice > 0 ? fmtUsd(ae.simPrice) : '—'}</strong>
+                  ${dispItem?.isMultiAccount ? `
+                    <div class="drawer-acct-pctrl">
+                      <button type="button" class="btn-lstep" data-acct-pstep="${f.id}:${esc(ae.accountId)}:-1" title="Subtract $1/cs for ${esc(ae.accountName)}">&minus;</button>
+                      <input type="number" step="0.01" min="0" class="inline-input drawer-acct-pin ${pChanged ? 'modified' : ''}" data-acct-price="${f.id}:${esc(ae.accountId)}" value="${ae.simPrice > 0 ? ae.simPrice.toFixed(2) : ''}" aria-label="Simulated price for ${esc(ae.accountName)}" />
+                      <button type="button" class="btn-lstep" data-acct-pstep="${f.id}:${esc(ae.accountId)}:1" title="Add $1/cs for ${esc(ae.accountName)}">+</button>
+                    </div>
+                  ` : `<strong class="num">${ae.simPrice > 0 ? fmtUsd(ae.simPrice) : '—'}</strong>`}
                   <span class="delta-slot muted" style="font-weight:600">${pChanged ? `was ${fmtUsd(ae.price)}` : '&nbsp;'}</span>
                 </td>
                 <td class="ctr">
@@ -6623,6 +7809,8 @@ function bindEvents() {
         prefs.accountView = 'all';
         prefs.marginFilter = 'multi';
       }
+      const mvp = document.getElementById('marginsScrollViewport');
+      if (mvp) mvp.scrollTop = 0;
     } else if (act === 'all') {
       prefs.activeTab = 'margins';
       prefs.marginFilter = 'all';
@@ -7094,10 +8282,201 @@ function bindEvents() {
 
     // Open FG Inspector Drawer on table row/cell OR grouped multi-account card click
     if (!e.target.closest('[data-stop-drawer]') && !e.target.closest('input') && !e.target.closest('select') && !e.target.closest('button') && !e.target.closest('a')) {
+      const dispDot = e.target.closest('.disp-tier-dot[data-disp-fg]');
+      if (dispDot) {
+        openDrawer(Number(dispDot.dataset.dispFg), dispDot.dataset.dispAcct || null);
+        return;
+      }
+      const dispRow = e.target.closest('.disp-tier-row[data-disp-fg]');
+      if (dispRow) {
+        openDrawer(Number(dispRow.dataset.dispFg));
+        return;
+      }
       const fgTarget = e.target.closest('tr[data-fg-id], td[data-fg-id], .multi-group-card[data-fg-id]');
       if (fgTarget) {
         openDrawer(Number(fgTarget.dataset.fgId));
       }
+    }
+  });
+
+  // Delegated Multi-Account Dispersion chart hover tooltips & interactive controls (Margins, Profits & Drawer)
+  document.addEventListener('mousemove', (e) => {
+    const dot = e.target.closest('.disp-tier-dot[data-disp-fg]');
+    if (dot) {
+      showDispTooltip(dot.dataset.dispFg, dot.dataset.dispAcct || null, e.clientX, e.clientY);
+      return;
+    }
+    const row = e.target.closest('.disp-tier-row[data-disp-fg]');
+    if (row) {
+      showDispTooltip(row.dataset.dispFg, null, e.clientX, e.clientY);
+      return;
+    }
+    const exBubble = e.target.closest('circle.pg-bubble[data-ex-fg]');
+    if (exBubble) {
+      const sku = lastExploreSkusById.get(Number(exBubble.dataset.exFg));
+      const tip = document.getElementById('dispTooltip');
+      if (sku && tip) {
+        tip.innerHTML = buildExploreTooltipHtml(sku, getPlanningFloorMargin());
+        tip.hidden = false;
+        tip.setAttribute('aria-hidden', 'false');
+        const pad = 14;
+        const rect = tip.getBoundingClientRect();
+        let left = e.clientX + 14;
+        let top = e.clientY + 14;
+        if (left + rect.width > window.innerWidth - pad) left = Math.max(pad, e.clientX - rect.width - 14);
+        if (top + rect.height > window.innerHeight - pad) top = Math.max(pad, e.clientY - rect.height - 14);
+        tip.style.left = `${Math.round(left)}px`;
+        tip.style.top = `${Math.round(top)}px`;
+        return;
+      }
+    }
+    hideDispTooltip();
+  });
+  window.addEventListener('scroll', hideDispTooltip, { passive: true });
+
+  document.addEventListener('click', (e) => {
+    // Expand/collapse per-row multi-account price chips (keeps table clean until clicked)
+    const maToggleBtn = e.target.closest('button[data-toggle-ma]');
+    if (maToggleBtn) {
+      e.stopPropagation();
+      const key = maToggleBtn.dataset.toggleMa;
+      const nextOpen = !expandedMultiAcctKeys.has(key);
+      if (nextOpen) expandedMultiAcctKeys.add(key);
+      else expandedMultiAcctKeys.delete(key);
+      maToggleBtn.classList.toggle('is-open', nextOpen);
+      maToggleBtn.setAttribute('aria-expanded', String(nextOpen));
+      const chev = maToggleBtn.querySelector('.ma-chev');
+      if (chev) chev.textContent = nextOpen ? '▴' : '▾';
+      const row = maToggleBtn.closest('tr') || maToggleBtn.parentElement?.parentElement;
+      const tray = row?.querySelector(`.ma-expand-tray[data-ma-tray="${CSS.escape(key)}"]`);
+      if (tray) tray.hidden = !nextOpen;
+      return;
+    }
+    const maChipBtn = e.target.closest('button[data-open-ma-acct]');
+    if (maChipBtn) {
+      e.stopPropagation();
+      const [idStr, accId] = maChipBtn.dataset.openMaAcct.split(':');
+      openDrawer(Number(idStr), accId || null);
+      return;
+    }
+    const metricBtn = e.target.closest('[data-disp-metric]');
+    if (metricBtn) {
+      dispUi.metric = metricBtn.dataset.dispMetric;
+      renderActiveTab();
+      return;
+    }
+    const filterBtn = e.target.closest('[data-disp-filter]');
+    if (filterBtn) {
+      dispUi.filterMode = filterBtn.dataset.dispFilter;
+      renderActiveTab();
+      return;
+    }
+    if (e.target.closest('[data-disp-toggle-all]')) {
+      dispUi.showAll = !dispUi.showAll;
+      renderActiveTab();
+      return;
+    }
+    const bulkBtn = e.target.closest('[data-disp-bulk-fix]');
+    if (bulkBtn) {
+      const mode = bulkBtn.dataset.dispBulkFix;
+      const ctx = bulkBtn.dataset.dispCtx;
+      const qStr = ctx === 'profits' ? profitsSearchQuery : (document.getElementById('marginsSearch')?.value || '');
+      let rows = selectDispersionRows(dispersionModel, {
+        filterMode: dispUi.filterMode,
+        sortMode: dispUi.sortMode,
+        search: qStr,
+      });
+      if (prefs.accountView && prefs.accountView !== 'all') {
+        rows = rows.filter((item) => item.tiers.some((t) => t.accountId === prefs.accountView));
+      }
+      applyMultiAccountFix(
+        rows,
+        mode,
+        mode === 'lift_floor' ? `Lifted under-${state.settings.redThreshold}% tiers` : 'Aligned lower accounts to highest price'
+      );
+      return;
+    }
+    const copyPlanBtn = e.target.closest('[data-disp-copy-plan]');
+    if (copyPlanBtn) {
+      const ctx = copyPlanBtn.dataset.dispCopyPlan;
+      const qStr = ctx === 'profits' ? profitsSearchQuery : (document.getElementById('marginsSearch')?.value || '');
+      let rows = selectDispersionRows(dispersionModel, {
+        filterMode: dispUi.filterMode,
+        sortMode: dispUi.sortMode,
+        search: qStr,
+      });
+      if (prefs.accountView && prefs.accountView !== 'all') {
+        rows = rows.filter((item) => item.tiers.some((t) => t.accountId === prefs.accountView));
+      }
+      const txt = buildPriceFixChecklistText(rows, {
+        redThreshold: state.settings.redThreshold,
+        mode: dispUi.filterMode === 'below_floor' ? 'lift_floor' : 'align_highest',
+      });
+      navigator.clipboard?.writeText(txt).catch(() => {});
+      toast('Copied Wherefour multi-account price fix checklist!', 'green');
+      return;
+    }
+    const copyOneBtn = e.target.closest('[data-disp-copy-one]');
+    if (copyOneBtn) {
+      const item = dispersionModel?.byFgId?.get(Number(copyOneBtn.dataset.dispCopyOne));
+      if (item) {
+        const txt = buildPriceFixChecklistText([item], { redThreshold: state.settings.redThreshold, mode: 'align_highest' });
+        navigator.clipboard?.writeText(txt).catch(() => {});
+        toast(`Copied Wherefour price fix checklist for ${item.name}!`, 'green');
+      }
+      return;
+    }
+    const fixOneBtn = e.target.closest('[data-disp-fix-one]');
+    if (fixOneBtn) {
+      e.stopPropagation();
+      const [idStr, mode] = fixOneBtn.dataset.dispFixOne.split(':');
+      const item = dispersionModel?.byFgId?.get(Number(idStr));
+      if (item) {
+        applyMultiAccountFix(
+          [item],
+          mode,
+          mode === 'lift_floor' ? `Lifted ${item.name} tiers to ${state.settings.redThreshold}%` : `Aligned ${item.name} accounts to ${fmtUsd(item.maxPrice)}`
+        );
+      }
+      return;
+    }
+    const acctStepBtn = e.target.closest('[data-acct-pstep]');
+    if (acctStepBtn) {
+      e.stopPropagation();
+      const [idStr, accId, stepStr] = acctStepBtn.dataset.acctPstep.split(':');
+      const fid = Number(idStr);
+      const step = Number(stepStr);
+      const item = dispersionModel?.byFgId?.get(fid);
+      const tier = item?.tiers?.find((t) => t.accountId === accId);
+      if (tier && Number.isFinite(step)) {
+        setAccountTargetPrice(fid, accId, Math.max(0, roundTo(tier.simPrice + step, 2)));
+      }
+      return;
+    }
+  });
+
+  document.addEventListener('change', (e) => {
+    const sortSel = e.target.closest('select[data-disp-sort]');
+    if (sortSel) {
+      dispUi.sortMode = sortSel.value;
+      renderActiveTab();
+      return;
+    }
+    const acctInp = e.target.closest('input[data-acct-price]');
+    if (acctInp) {
+      const [idStr, accId] = acctInp.dataset.acctPrice.split(':');
+      const val = Number(acctInp.value);
+      if (Number.isFinite(val) && val >= 0) {
+        setAccountTargetPrice(Number(idStr), accId, val);
+      }
+      return;
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.closest('input[data-acct-price]')) {
+      e.preventDefault();
+      e.target.blur();
     }
   });
 
@@ -7681,6 +9060,11 @@ function bindEvents() {
     if (e.target.id === 'btnTogglePlanningGuide' || e.target.id === 'btnClosePlanningGuide') {
       showPlanningGuide = !showPlanningGuide;
       renderPlanningGuide();
+      return;
+    }
+    const openExploreBtn = e.target.closest('[data-open-explore]');
+    if (openExploreBtn) {
+      openExploreModal();
       return;
     }
     const openModalBtn = e.target.closest('[data-open-plmodal]');
@@ -8487,6 +9871,254 @@ function bindEvents() {
     }
   });
 
+  // Independent Full-Viewport Explore Studio Window events
+  const exploreModal = document.getElementById('exploreModal');
+  exploreModal?.addEventListener('click', (e) => {
+    if (e.target.closest('.help-dot')) return;
+    if (e.target === exploreModal) {
+      exploreModal.hidden = true;
+      return;
+    }
+    if (e.target.id === 'btnExploreSimReset') {
+      resetAllSimulations();
+      return;
+    }
+    const exDialMode = e.target.closest('button[data-ex-dial-mode]');
+    if (exDialMode) {
+      optState.mode = exDialMode.dataset.exDialMode;
+      if (optState.dialPct > 0) runStrategyDial({ fromExplore: true });
+      else refreshExploreModalLive();
+      return;
+    }
+    if (e.target.id === 'btnExToggleMaxMargin') {
+      prefs.planningMaxMarginEnabled = prefs.planningMaxMarginEnabled === false;
+      saveLocalPrefs(prefs);
+      if (hasActivePlanningLayers()) recomputePlanningLayers();
+      else {
+        recompute();
+        renderAll();
+      }
+      return;
+    }
+    const exBubble = e.target.closest('circle.pg-bubble[data-ex-fg]');
+    if (exBubble) {
+      const fid = Number(exBubble.dataset.exFg);
+      labExploreState.selectedFgId = labExploreState.selectedFgId === fid ? null : fid;
+      hideDispTooltip();
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+    const exPresetBtn = e.target.closest('button[data-ex-preset]');
+    if (exPresetBtn) {
+      const pr = EXPLORE_PRESETS.find((p) => p.id === exPresetBtn.dataset.exPreset);
+      if (pr) {
+        labExploreState.presetId = pr.id;
+        labExploreState.xMetric = pr.x;
+        labExploreState.yMetric = pr.y;
+        labExploreState.sizeMetric = pr.size;
+        labExploreState.colorBy = pr.color;
+        labExploreState.xLog = Boolean(pr.xLog);
+        labExploreState.yLog = Boolean(pr.yLog);
+        labExploreState.showIsoCurves = Boolean(pr.iso);
+        refreshExploreModalLive({ keepSliders: true });
+      }
+      return;
+    }
+    const exTogBtn = e.target.closest('button[data-ex-tog]');
+    if (exTogBtn) {
+      const k = exTogBtn.dataset.exTog;
+      labExploreState[k] = !labExploreState[k];
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+    const exBrushBtn = e.target.closest('button[data-ex-brush]');
+    if (exBrushBtn) {
+      labExploreState.brushMode = exBrushBtn.dataset.exBrush;
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+    if (e.target.id === 'btnExExportPng') {
+      const svgEl = document.querySelector('#exCanvasMount svg.ex-scatter-svg');
+      const presetLbl = EXPLORE_PRESETS.find((p) => p.id === labExploreState.presetId)?.label || `${EXPLORE_METRIC_META[labExploreState.xMetric]?.short} vs ${EXPLORE_METRIC_META[labExploreState.yMetric]?.short}`;
+      exportExploreSvgToPng(svgEl, `The Calculator · Explore Studio (${presetLbl})`).catch(() => {});
+      toast('Exporting 2x PNG snapshot…', 'green');
+      return;
+    }
+    const exQuickBtn = e.target.closest('button[data-ex-qcohort]');
+    if (exQuickBtn) {
+      const qid = exQuickBtn.dataset.exQcohort;
+      labExploreState.quickCohort = labExploreState.quickCohort === qid ? '' : qid;
+      labExploreState.selectedFgId = null;
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+    if (e.target.id === 'btnExClearBrush') {
+      labExploreState.brushedFgIds = null;
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+    if (e.target.id === 'btnExClearAllFilters') {
+      labExploreState.brushedFgIds = null;
+      labExploreState.quickCohort = '';
+      labExploreState.search = '';
+      labExploreState.selectedFgId = null;
+      const sInp = document.getElementById('exSearchInput');
+      if (sInp) sInp.value = '';
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+    if (e.target.id === 'btnExCloseSku') {
+      labExploreState.selectedFgId = null;
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+    const exCohortAct = e.target.closest('button[data-ex-cohort-act]');
+    if (exCohortAct) {
+      applyExploreCohortAction(exCohortAct.dataset.exCohortAct);
+      return;
+    }
+    const exPstep = e.target.closest('button[data-ex-sku-pstep]');
+    if (exPstep) {
+      const [idStr, dStr] = exPstep.dataset.exSkuPstep.split(':');
+      const sku = lastExploreSkusById.get(Number(idStr));
+      if (sku) setPlanningSkuPrice(sku.fgId, Math.max(0, roundTo(sku.simPrice + Number(dStr), 2)));
+      return;
+    }
+    const exMstep = e.target.closest('button[data-ex-sku-mstep]');
+    if (exMstep) {
+      const [idStr, dStr] = exMstep.dataset.exSkuMstep.split(':');
+      const sku = lastExploreSkusById.get(Number(idStr));
+      if (sku && sku.simCost > 0) {
+        const nextM = Math.max(-45, Math.min(92, roundTo(sku.simMargin + Number(dStr), 1)));
+        const tp = minPriceForMargin(sku.simCost, nextM);
+        if (tp != null) setPlanningSkuPrice(sku.fgId, tp);
+      }
+      return;
+    }
+    const exSetPrice = e.target.closest('button[data-ex-sku-setprice]');
+    if (exSetPrice) {
+      const [idStr, pStr] = exSetPrice.dataset.exSkuSetprice.split(':');
+      setPlanningSkuPrice(Number(idStr), Number(pStr));
+      return;
+    }
+    const exStop = e.target.closest('button[data-ex-sku-stop]');
+    if (exStop) {
+      togglePlanningStopSku(Number(exStop.dataset.exSkuStop));
+      return;
+    }
+    const exReset = e.target.closest('button[data-ex-sku-reset]');
+    if (exReset) {
+      resetPlanningOneSku(Number(exReset.dataset.exSkuReset));
+      return;
+    }
+    const exOpenDrawer = e.target.closest('button[data-ex-open-drawer]');
+    if (exOpenDrawer) {
+      openDrawer(Number(exOpenDrawer.dataset.exOpenDrawer));
+      return;
+    }
+  });
+
+  exploreModal?.addEventListener('input', (e) => {
+    if (e.target.id === 'exElasticitySlider') {
+      const v = roundTo(Number(e.target.value) || 0, 1);
+      forecastAssumptions.elasticity = v;
+      recompute();
+      const drop = Math.round(v * 10);
+      const exReadout = document.getElementById('exElasticityVal');
+      if (exReadout) exReadout.textContent = drop === 0 ? '0% drop' : `−${drop}% / +10%`;
+      const mainSlider = document.getElementById('plElasticitySlider');
+      if (mainSlider) mainSlider.value = v.toFixed(1);
+      const mainReadout = document.getElementById('plElasticityVal');
+      if (mainReadout) mainReadout.textContent = drop === 0 ? '0% vol loss' : `−${drop}% vol / +10%`;
+      renderTopBar();
+      renderSimBanner();
+      renderKpis();
+      renderPlanningKpis();
+      renderPlanningTable();
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+    if (e.target.id === 'exDialSlider') {
+      optState.dialPct = Number(e.target.value) || 0;
+      runStrategyDial({ liveDrag: true, fromExplore: true });
+      return;
+    }
+    if (e.target.id === 'exSearchInput') {
+      labExploreState.search = e.target.value;
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+  });
+
+  exploreModal?.addEventListener('change', (e) => {
+    if (e.target.id === 'exElasticitySlider') {
+      if (hasActivePlanningLayers()) recomputePlanningLayers();
+      else renderAll();
+      return;
+    }
+    if (e.target.id === 'exDialSlider') {
+      renderPlanningStudio();
+      syncViewportHeights();
+      return;
+    }
+    if (e.target.id === 'exFloorInput') {
+      const v = Math.max(5, Math.min(80, Math.round(Number(e.target.value) || 40)));
+      prefs.planningFloorMargin = v;
+      if (v > getPlanningCeilingMargin()) prefs.planningMaxMargin = v;
+      saveLocalPrefs(prefs);
+      if (hasActivePlanningLayers()) recomputePlanningLayers();
+      else {
+        recompute();
+        renderAll();
+      }
+      return;
+    }
+    if (e.target.id === 'exCeilingInput') {
+      const floorNow = getPlanningFloorMargin();
+      const v = Math.max(floorNow, Math.min(90, Math.round(Number(e.target.value) || 45)));
+      prefs.planningMaxMargin = v;
+      saveLocalPrefs(prefs);
+      if (hasActivePlanningLayers()) recomputePlanningLayers();
+      else {
+        recompute();
+        renderAll();
+      }
+      return;
+    }
+    const exEncSel = e.target.closest('select[data-ex-enc]');
+    if (exEncSel) {
+      const k = exEncSel.dataset.exEnc;
+      labExploreState[k] = exEncSel.value;
+      labExploreState.presetId = '';
+      if (k === 'xMetric') {
+        labExploreState.xLog = exEncSel.value === 'cases' || exEncSel.value === 'revenue' || exEncSel.value === 'laborHours';
+      }
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
+    const exPriceInp = e.target.closest('input[data-ex-sku-price]');
+    if (exPriceInp) {
+      const val = Number(exPriceInp.value);
+      if (Number.isFinite(val) && val >= 0) setPlanningSkuPrice(Number(exPriceInp.dataset.exSkuPrice), val);
+      return;
+    }
+    const exMarginInp = e.target.closest('input[data-ex-sku-margin]');
+    if (exMarginInp) {
+      const sku = lastExploreSkusById.get(Number(exMarginInp.dataset.exSkuMargin));
+      const val = Number(exMarginInp.value);
+      if (sku && sku.simCost > 0 && Number.isFinite(val)) {
+        const tp = minPriceForMargin(sku.simCost, Math.max(-45, Math.min(92, val)));
+        if (tp != null) setPlanningSkuPrice(sku.fgId, tp);
+      }
+      return;
+    }
+    const exSensSel = e.target.closest('select[data-ex-sku-sens]');
+    if (exSensSel) {
+      setPlanningSkuSensitivity(Number(exSensSel.dataset.exSkuSens), exSensSel.value);
+      return;
+    }
+  });
+
   // Keep fixed-viewport scroll windows sized cleanly across Margins, Profits, Inventory Use & Planning
   const appShell = document.querySelector('.app-shell');
   const topbarEl = document.querySelector('.topbar');
@@ -8520,13 +10152,32 @@ function bindEvents() {
   }, { passive: true });
   document.getElementById('wuTableScroll')?.addEventListener('scroll', hideMetricTip, { passive: true });
 
-  // Escape closes drawer, tooltips, or open modals
+  // Escape closes drawer first, then clears Explore selection, then closes open modals
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     hideMetricTip();
     hideCostPopover();
+    hideDispTooltip();
+    if (openDrawerFgId != null) {
+      closeDrawer();
+      return;
+    }
+    const exEl = document.getElementById('exploreModal');
+    if (
+      exEl &&
+      !exEl.hidden &&
+      (labExploreState.selectedFgId != null || labExploreState.brushedFgIds || labExploreState.quickCohort || labExploreState.search)
+    ) {
+      labExploreState.selectedFgId = null;
+      labExploreState.brushedFgIds = null;
+      labExploreState.quickCohort = '';
+      labExploreState.search = '';
+      const sInp = document.getElementById('exSearchInput');
+      if (sInp) sInp.value = '';
+      refreshExploreModalLive({ keepSliders: true });
+      return;
+    }
     document.querySelectorAll('.modal-backdrop').forEach((m) => { m.hidden = true; });
-    if (openDrawerFgId != null) closeDrawer();
   });
 }
 
